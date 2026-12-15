@@ -23,7 +23,7 @@ import {
   textPart
 } from './parts'
 import { parsePluginCard } from './plugin-card'
-import { storedRendererId, storedRowId } from './stored-ids'
+import { storedRendererId, storedRowId, withUniqueMessageIds } from './stored-ids'
 import {
   applyStoredToolResult,
   applyStoredToolResultToParts,
@@ -940,6 +940,9 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     const contentRefused = contentRefusedField(message)
 
     result.push({
+      // A folded answer keeps the fold anchor's id (the first tool row), so the
+      // row number inside `id` can differ from `rowId`. Identity is `rowId`;
+      // never parse a row out of the renderer id.
       id:
         foldedId ?? storedRendererId(message, displayRole) ?? `${message.timestamp || Date.now()}-${index}-${displayRole}`,
       role: displayRole,
@@ -973,14 +976,16 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       : message
   )
 
-  return withUniqueToolCallIds(
-    withoutGeneratedImageEchoes.filter(
-      m =>
-        chatMessageText(m).trim() ||
-        m.parts.some(part => part.type !== 'text') ||
-        m.attachmentRefs?.length ||
-        m.error ||
-        m.contentRefused
+  return withUniqueMessageIds(
+    withUniqueToolCallIds(
+      withoutGeneratedImageEchoes.filter(
+        m =>
+          chatMessageText(m).trim() ||
+          m.parts.some(part => part.type !== 'text') ||
+          m.attachmentRefs?.length ||
+          m.error ||
+          m.contentRefused
+      )
     )
   )
 }
