@@ -208,14 +208,16 @@ def _headless_linux() -> bool:
     return sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
-def _parallel_webapp_build_allowed() -> bool:
-    """Overlap the Webapp renderer build with the sequential TUI/web/desktop chain?
+def _parallel_builds_allowed() -> bool:
+    """Run the independent product builds (TUI, web UI, Webapp renderer) beside the desktop chain?
 
-    The Webapp build is isolated by design (private pnpm workspace, own build lock, own output
-    ``apps/desktop/dist-webapp``), so it shares nothing with that chain. On by default on
-    Windows with 4+ cores: POSIX custody spawns children with preexec_fn, which is unsafe from
-    a worker thread, so POSIX stays sequential unless ``HERMES_PARALLEL_BUILDS=1`` forces it.
-    ``HERMES_PARALLEL_BUILDS=0`` turns it off everywhere.
+    Each product compiles into its own output and scratch dir; the TUI and web builds only read
+    the shared node_modules that the desktop build may touch (native dep staging lives under
+    apps/desktop/build), and the Webapp renderer has its own private pnpm workspace, build lock
+    and output (apps/desktop/dist-webapp). On by default on Windows with 4+ cores: POSIX custody
+    spawns children with preexec_fn, which is unsafe from a worker thread, so POSIX stays
+    sequential unless ``HERMES_PARALLEL_BUILDS=1`` forces it. ``HERMES_PARALLEL_BUILDS=0`` turns
+    it off everywhere.
     """
     raw = os.environ.get("HERMES_PARALLEL_BUILDS", "").strip().lower()
     if raw in ("0", "false", "no", "off"):
@@ -242,6 +244,7 @@ def build_update_products(project_root: Path, *, desktop: bool, after_dependenci
     failures_lock = threading.Lock()
     webapp_script = project_root / "apps/desktop/scripts/build-webapp.mjs"
     webapp_thread: threading.Thread | None = None
+    parallel_threads: list[threading.Thread] = []
     publish_stage("Building the apps")
 
     def attempt(name: str, step) -> bool:
@@ -289,7 +292,17 @@ def build_update_products(project_root: Path, *, desktop: bool, after_dependenci
             print("  ⓘ If this host never runs the desktop app, `hermes uninstall --gui` removes it "
                   "and future updates stop building it.")
         if prepared:
-            if webapp_thread is None and webapp_script.is_file() and _parallel_webapp_build_allowed():
+            parallel = _parallel_builds_allowed()
+
+            def spawn_build(name: str, stage: str, step) -> None:
+                def run() -> None:
+                    publish_stage(stage)
+                    attempt(name, step)
+                t = threading.Thread(target=run, name=f"hermes-{name.replace(' ', '-')}")
+                parallel_threads.append(t)
+                t.start()
+
+            if webapp_thread is None and webapp_script.is_file() and parallel:
                 # The Webapp compiles in its own private workspace into apps/desktop/dist-webapp
                 # and shares no output, lock or dependency tree with the TUI/web/desktop chain,
                 # so it runs beside the chain instead of after it (overlaps its ~158 s).
@@ -299,6 +312,7 @@ def build_update_products(project_root: Path, *, desktop: bool, after_dependenci
                     name="hermes-webapp-build",
                 )
                 webapp_thread.start()
+                parallel_threads.append(webapp_thread)
             # An update that changed no TUI/web input reuses the receipted output, as the
             # launch path already does; recompiling it produces the same bytes. Desktop
             # additionally needs the packaged app to name HEAD (its baked stamp carries the
@@ -307,29 +321,36 @@ def build_update_products(project_root: Path, *, desktop: bool, after_dependenci
             if "ui-tui" in frontends:
                 if source_product_current(project_root, "tui", project_root / "ui-tui/dist"):
                     print("  ✓ TUI is up to date")
+                elif parallel:
+                    # Own env copy per product: build_source_web mutates the env dict it gets
+                    # (web build limits), and concurrent dict mutation would race the others.
+                    spawn_build("TUI build", "Building the TUI",
+                                lambda e=dict(env): build_source_tui(project_root, env=e))
                 else:
                     publish_stage("Building the TUI")
                     attempt("TUI build", lambda: build_source_tui(project_root, env=env))
             if "web" in frontends:
                 if source_product_current(project_root, "web", project_root / "hermes_cli/web_dist"):
                     print("  ✓ Web UI is up to date")
+                elif parallel:
+                    spawn_build("web UI build", "Building the web UI",
+                                lambda e=dict(env): build_source_web(project_root, env=e))
                 else:
                     publish_stage("Building the web UI")
                     attempt("web UI build", lambda: build_source_web(project_root, env=env))
             if desktop and not desktop_skipped:
                 desktop_built = attempt("desktop app build", lambda: _build_desktop_product(project_root, env, publish_stage))
-                # Not failures[-1]: the Webapp build runs in a sibling thread and may append last.
+                # Not failures[-1]: sibling product threads may append last.
                 desktop_reason = "" if desktop_built else "desktop app build"
         if desktop and not desktop_built:
             # One whole line the Desktop hand-off scripts match: the follow-up text is truncated
             # and names whichever products failed first, so it cannot say if THIS app was rebuilt.
             print(f"  Desktop app build owed: {desktop_reason} failed")
-    if webapp_script.is_file():
+    for t in parallel_threads:
+        t.join()
+    if webapp_script.is_file() and webapp_thread is None:
         # Its dependencies live in a private workspace, so it never waits on the union above.
-        if webapp_thread is not None:
-            webapp_thread.join()
-        else:
-            attempt("Webapp build", lambda: _rebuild_served_webapp(project_root, publish_stage))
+        attempt("Webapp build", lambda: _rebuild_served_webapp(project_root, publish_stage))
     # A configured memory provider that no longer ships in core is installed from the
     # catalog for every profile home sharing this venv (config, data and tool names
     # unchanged). The update must finish even if the migration blows up.
