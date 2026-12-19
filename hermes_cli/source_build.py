@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 
 
 def source_product_current(project_root: Path, product: str, out: Path) -> bool:
@@ -207,6 +208,23 @@ def _headless_linux() -> bool:
     return sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
+def _parallel_webapp_build_allowed() -> bool:
+    """Overlap the Webapp renderer build with the sequential TUI/web/desktop chain?
+
+    The Webapp build is isolated by design (private pnpm workspace, own build lock, own output
+    ``apps/desktop/dist-webapp``), so it shares nothing with that chain. On by default on
+    Windows with 4+ cores: POSIX custody spawns children with preexec_fn, which is unsafe from
+    a worker thread, so POSIX stays sequential unless ``HERMES_PARALLEL_BUILDS=1`` forces it.
+    ``HERMES_PARALLEL_BUILDS=0`` turns it off everywhere.
+    """
+    raw = os.environ.get("HERMES_PARALLEL_BUILDS", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    return sys.platform == "win32" and (os.cpu_count() or 0) >= 4
+
+
 def build_update_products(project_root: Path, *, desktop: bool, after_dependencies=None) -> None:
     """Prepare the selected union once, attempting every independent product.
 
@@ -221,6 +239,9 @@ def build_update_products(project_root: Path, *, desktop: bool, after_dependenci
     from hermes_cli.update_stage import publish_stage
 
     failures: list[tuple[str, BaseException]] = []
+    failures_lock = threading.Lock()
+    webapp_script = project_root / "apps/desktop/scripts/build-webapp.mjs"
+    webapp_thread: threading.Thread | None = None
     publish_stage("Building the apps")
 
     def attempt(name: str, step) -> bool:
@@ -228,8 +249,9 @@ def build_update_products(project_root: Path, *, desktop: bool, after_dependenci
             step()
             return True
         except Exception as exc:  # health: allow BLE001 -- collected and raised after the independent steps
-            print(f"  ⚠ {name} failed: {_failure_text(exc)}")
-            failures.append((name, exc))
+            with failures_lock:
+                print(f"  ⚠ {name} failed: {_failure_text(exc)}")
+                failures.append((name, exc))
             return False
 
     attempt("feature dependencies", lambda: _install_configured_features_missing_deps(project_root))
@@ -267,6 +289,16 @@ def build_update_products(project_root: Path, *, desktop: bool, after_dependenci
             print("  ⓘ If this host never runs the desktop app, `hermes uninstall --gui` removes it "
                   "and future updates stop building it.")
         if prepared:
+            if webapp_thread is None and webapp_script.is_file() and _parallel_webapp_build_allowed():
+                # The Webapp compiles in its own private workspace into apps/desktop/dist-webapp
+                # and shares no output, lock or dependency tree with the TUI/web/desktop chain,
+                # so it runs beside the chain instead of after it (overlaps its ~158 s).
+                webapp_thread = threading.Thread(
+                    target=lambda: attempt("Webapp build",
+                                           lambda: _rebuild_served_webapp(project_root, publish_stage)),
+                    name="hermes-webapp-build",
+                )
+                webapp_thread.start()
             # An update that changed no TUI/web input reuses the receipted output, as the
             # launch path already does; recompiling it produces the same bytes. Desktop
             # additionally needs the packaged app to name HEAD (its baked stamp carries the
@@ -286,14 +318,18 @@ def build_update_products(project_root: Path, *, desktop: bool, after_dependenci
                     attempt("web UI build", lambda: build_source_web(project_root, env=env))
             if desktop and not desktop_skipped:
                 desktop_built = attempt("desktop app build", lambda: _build_desktop_product(project_root, env, publish_stage))
-                desktop_reason = failures[-1][0] if not desktop_built else ""
+                # Not failures[-1]: the Webapp build runs in a sibling thread and may append last.
+                desktop_reason = "" if desktop_built else "desktop app build"
         if desktop and not desktop_built:
             # One whole line the Desktop hand-off scripts match: the follow-up text is truncated
             # and names whichever products failed first, so it cannot say if THIS app was rebuilt.
             print(f"  Desktop app build owed: {desktop_reason} failed")
-    if (project_root / "apps/desktop/scripts/build-webapp.mjs").is_file():
+    if webapp_script.is_file():
         # Its dependencies live in a private workspace, so it never waits on the union above.
-        attempt("Webapp build", lambda: _rebuild_served_webapp(project_root, publish_stage))
+        if webapp_thread is not None:
+            webapp_thread.join()
+        else:
+            attempt("Webapp build", lambda: _rebuild_served_webapp(project_root, publish_stage))
     # A configured memory provider that no longer ships in core is installed from the
     # catalog for every profile home sharing this venv (config, data and tool names
     # unchanged). The update must finish even if the migration blows up.
