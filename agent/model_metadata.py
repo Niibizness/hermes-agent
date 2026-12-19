@@ -878,6 +878,21 @@ def _extract_pricing(payload: dict[str, Any]) -> dict[str, Any]:
     deepinfra_fields = {"prompt": "input_tokens", "completion": "output_tokens", "cache_read": "cache_read_tokens"}
     if isinstance(deepinfra_pricing, dict) and any(k in deepinfra_pricing for k in deepinfra_fields.values()):
         return _per_token(deepinfra_pricing, deepinfra_fields, lambda v: v / 1_000_000)
+    # Venice nests $/MTok rates under ``model_spec.pricing`` as {input, output, cache_input, ...},
+    # each {usd, diem}. The generic walker below would pick those keys up as dict values that
+    # never survive Decimal conversion, so translate the known nesting explicitly.
+    spec = payload.get("model_spec")
+    venice_pricing = spec.get("pricing") if isinstance(spec, dict) else None
+    venice_fields = {"prompt": "input", "completion": "output", "cache_read": "cache_input"}
+    if isinstance(venice_pricing, dict):
+        rates = {}
+        for target, key in venice_fields.items():
+            node = venice_pricing.get(key)
+            rate = node.get("usd") if isinstance(node, dict) else None
+            if isinstance(rate, (int, float)):
+                rates[key] = rate
+        if rates:
+            return _per_token(rates, venice_fields, lambda v: v / 1_000_000)
     alias_map = {
         "prompt": ("prompt", "input", "input_cost_per_token", "prompt_token_cost"),
         "completion": ("completion", "output", "output_cost_per_token", "completion_token_cost"),

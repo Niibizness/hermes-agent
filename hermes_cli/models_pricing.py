@@ -220,6 +220,36 @@ def _per_token(per_mtok: Any) -> str:
     return str(float(per_mtok) / 1_000_000)
 
 
+def _nested_pricing(spec: Any) -> Optional[dict[str, str]]:
+    """Venice-style nested ``model_spec.pricing`` block (``{input, output, cache_input, ...}``, each
+    ``{usd, diem}`` in $/MTok) translated to the OpenRouter-shape per-token strings the picker and
+    cost insights expect. Returns None when the block is absent or unusable, so callers fall through
+    to the plain ``item["pricing"]`` path unchanged."""
+    if not isinstance(spec, dict):
+        return None
+    block = spec.get("pricing")
+    if not isinstance(block, dict):
+        return None
+
+    def usd(*path: str) -> float | None:
+        node: Any = block
+        for key in path:
+            node = node.get(key) if isinstance(node, dict) else None
+        return _price_float(node, positive=False)
+
+    fields = (
+        (("input", "usd"), "prompt"),
+        (("output", "usd"), "completion"),
+        (("cache_input", "usd"), "input_cache_read"),
+        (("cache_output", "usd"), "input_cache_write"),
+    )
+    out: dict[str, str] = {}
+    for path, name in fields:
+        if (value := usd(*path)) is not None:
+            out[name] = _per_token(value)
+    return out or None
+
+
 def _catalog_items(payload: dict) -> list[dict]:
     return [item for item in payload.get("data", []) if isinstance(item, dict)]
 
@@ -262,6 +292,9 @@ def fetch_models_with_pricing(
     result: dict[str, dict[str, Any]] = {}
     for item in payload.get("data", []):
         mid, pricing = item.get("id"), item.get("pricing")
+        if mid and not isinstance(pricing, dict):
+            # Catalogs that nest their prices (Venice ``model_spec.pricing``) still get a shot.
+            pricing = _nested_pricing(item.get("model_spec"))
         if mid and isinstance(pricing, dict):
             entry = _pricing_entry(pricing)
             # Sale chrome is Nous Portal-only; never copy pricing.original for other catalogs.
