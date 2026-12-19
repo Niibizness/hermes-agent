@@ -58,12 +58,21 @@ function productInputs(product) {
   ]
 }
 
-function skipInput(product) {
+// Test files and test trees are never build inputs: no product imports them, yet a test-only
+// commit used to flip the freshness hash and force a full renderer rebuild (a test suite lives
+// under apps/desktop/, which the desktop and webapp products hash whole). Docs (*.md) stay
+// inputs: apps/desktop/src/app/redesign/design-system/sources.ts imports DESIGN.md?raw. And
+// src/test harnesses stay inputs: production components import them (model-controls-revision-
+// fence-harness.tsx). Only real test files and test-only trees (__tests__, e2e) are skipped.
+const testFile = /\.(test|spec)(-d)?\.[cm]?[jt]sx?$/
+const testPath = (parts, name) => parts.includes('__tests__') || parts.includes('e2e') || testFile.test(name)
+
+function skipInput() {
   return name => {
     // Build scripts are inputs; workspace build directories are outputs.
     const parts = name.split('/')
     return (!name.startsWith('scripts/') && parts.some(part => generated.has(part)))
-      || (product === 'tui' && (parts.includes('__tests__') || /\.(test|spec)(-d)?\.[cm]?[jt]sx?$/.test(name)))
+      || testPath(parts, name)
       || parts.some(part => part.startsWith('.dist-') || part.startsWith('.staging-') || part === '__pycache__')
       || name.endsWith('.tsbuildinfo') || name.endsWith('.pyc')
   }
@@ -93,13 +102,13 @@ function treeHash(root, inputs, skip, contents = () => true) {
 }
 
 export function sourceHash(source, product) {
-  return treeHash(source, productInputs(product), skipInput(product))
+  return treeHash(source, productInputs(product), skipInput())
 }
 
 /** The present entries a product's source hash covers, for mirroring a prepared workspace. */
 export function sourceEntries(source, product) {
   const entries = []
-  walkTree(source, productInputs(product), skipInput(product), (name, kind) => {
+  walkTree(source, productInputs(product), skipInput(), (name, kind) => {
     if (kind !== 'missing') entries.push({ name, kind })
   })
   return entries
