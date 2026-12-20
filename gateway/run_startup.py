@@ -26,7 +26,7 @@ from gateway.inbound_reply_context import record_replayed_cron, recording_cron_d
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.relay.obligation_replay import (
-    record_delivered, relay_fronted_platforms, relay_obligation_adapter, relay_refused_before_sending,
+    deliverable_targets, record_delivered, relay_refused_before_sending,
     resolve_obligation_adapter, send_relay_obligation,
 )
 from gateway.session import SessionSource, build_session_key
@@ -405,21 +405,7 @@ class GatewayStartupMixin:
             from gateway.delivery_ledger import ledger_enabled, sweep_recoverable
             if not await asyncio.to_thread(ledger_enabled):
                 return []
-            # Claim only rows whose exact transport owner is connected: platform-only filtering would spend
-            # a disconnected bot's retry budget because another bot on that platform is online.
-            _adapters_map = getattr(self, "adapters", None) or {}
-            _profile_adapters = getattr(self, "_profile_adapters", None) or {}
-            _pval = lambda p: getattr(p, "value", str(p))
-            _deliverable_targets: set[tuple[str, str | None]] = {(_pval(p), "default") for p in _adapters_map}
-            _relay_targets = {str(p.value) for p in relay_fronted_platforms(_adapters_map.get(Platform.RELAY))
-                              if relay_obligation_adapter(self, p) is not None}
-            _deliverable_targets.update((p, "default") for p in _relay_targets)
-            # Legacy rows (no adapter_profile) are unambiguous only without multiplexing; else fail closed.
-            if not _profile_adapters:
-                _deliverable_targets.update((_pval(p), None) for p in _adapters_map)
-                _deliverable_targets.update((p, None) for p in _relay_targets)
-            for _profile, _adapters in _profile_adapters.items():
-                _deliverable_targets.update((_pval(p), _profile) for p in _adapters)
+            _deliverable_targets = deliverable_targets(self)
             claimed = await asyncio.to_thread(
                 sweep_recoverable, None,
                 deliverable_platforms={platform for platform, _ in _deliverable_targets},
@@ -464,21 +450,19 @@ class GatewayStartupMixin:
             try:
                 while getattr(self, "_running", False):
                     wake.clear()
-                    waiting = await asyncio.to_thread(pending_retries)
-                    deadlines = [r["not_before"] for r in waiting
-                                 if (r["platform"], r["profile"]) == key]
-                    if not deadlines:
+                    waiting = await asyncio.to_thread(pending_retries, target=key)
+                    if not waiting:
                         if wake.is_set():
                             continue
                         return
-                    delay = flood_retry_delay(min(deadlines) - time.time())
+                    delay = flood_retry_delay(waiting[0]["not_before"] - time.time())
                     try:
                         await asyncio.wait_for(wake.wait(), timeout=delay)
                         continue  # A shorter sibling may now be due first.
                     except TimeoutError:
                         pass
                     if getattr(self, "_running", False):
-                        await self._redeliver_failed_obligations_for_platform(target, profile=profile)
+                        await self._redeliver_failed_obligations_for_platform(target, profile=profile, timer=True)
             finally:
                 pending.pop(key, None)
                 wakes.pop(key, None)
@@ -490,13 +474,13 @@ class GatewayStartupMixin:
         if background is not None:
             self._track_task_in(background, task)
 
-    async def _arm_flood_timers_for_waiting_rows(self) -> None:
+    async def _arm_flood_timers_for_waiting_rows(self, target=None) -> None:
         """Recover adopted, newly refused/rejected and unsent released rows without blocking the loop."""
         from gateway.delivery_ledger import pending_retries
-        for row in await asyncio.to_thread(pending_retries):
+        for row in await asyncio.to_thread(pending_retries, target=target):
             self._schedule_flood_redelivery(row["platform"], profile=row["profile"])
 
-    async def _redeliver_claimed_obligations(self, claimed: list, *, relay_adapter=None) -> int:
+    async def _redeliver_claimed_obligations(self, claimed: list, *, relay_adapter=None, target=None) -> int:
         """Redeliver final responses for claimed rows (network half of the split): runs inside the
         bounded boot-send task, so a flood-limited send can be abandoned by the restore gate without
         reopening the turn-replay window. Returns the redelivered count."""
@@ -549,7 +533,7 @@ class GatewayStartupMixin:
         # Whatever is still waiting on a flood penalty or a retry backoff (adopted at boot, skipped as not
         # yet due, refused again just now) gets a timer, so no rejected reply waits for the next restart.
         with _log_suppressed(logging.DEBUG, "arming flood redelivery timers failed", exc_info=True):
-            await self._arm_flood_timers_for_waiting_rows()
+            await self._arm_flood_timers_for_waiting_rows(target)
         return redelivered
 
     async def _redeliver_pending_obligations(self) -> int:
@@ -558,21 +542,27 @@ class GatewayStartupMixin:
         return await self._redeliver_claimed_obligations(await self._claim_pending_obligations())
 
     async def _redeliver_failed_obligations_for_platform(
-        self, platform: Platform, *, profile: Optional[str] = None, relay_adapter=None,
+        self, platform: Platform, *, profile: Optional[str] = None, relay_adapter=None, timer: bool = False,
     ) -> int:
-        """Replay one adapter identity's transient failures after reconnect: the startup sweep cannot
-        claim live-owner rows, so ``send_path_degraded`` responses would otherwise stay failed until
-        the next restart. Best-effort; reuses the startup redelivery contract."""
+        """Reconnect recovers this bot's live failures and orphans missed at boot.
+        A deadline timer only needs the live-owner sweep."""
+        target = (platform.value, profile or "default")
         claim, owned = None, []
         try:
             try:
-                from gateway.delivery_ledger import ledger_enabled, sweep_failed_for_runtime
+                from gateway.delivery_ledger import claim_for_adapter, ledger_enabled
                 if not await asyncio.to_thread(ledger_enabled):
                     return 0
                 # Cancelling this task cannot stop the worker thread committing the claim: shield it so
                 # a stop landing mid-claim still learns which rows it now owns.
+                targets = set()
+                if not timer:
+                    eligible = {target}
+                    if target[1] == "default":
+                        eligible.add((platform.value, None))
+                    targets = deliverable_targets(self) & eligible
                 claim = asyncio.ensure_future(asyncio.to_thread(
-                    sweep_failed_for_runtime, platform.value, profile=profile,
+                    claim_for_adapter, platform.value, profile=profile, recoverable_targets=targets,
                     relay_reconnected=relay_adapter is not None,
                 ))
                 claimed = await asyncio.shield(claim)
@@ -590,7 +580,7 @@ class GatewayStartupMixin:
                         row["obligation_id"], "failed to release runtime delivery claim %s",
                         error=row.get("last_error") or "send_path_degraded",
                     )
-            return await self._redeliver_claimed_obligations(sendable, relay_adapter=relay_adapter)
+            return await self._redeliver_claimed_obligations(sendable, relay_adapter=relay_adapter, target=target)
         except asyncio.CancelledError:
             # Cancelled while owning claims (profile stop, adapter replacement): later sweeps only claim
             # 'failed', so release every claim still 'attempting' (the guard skips sent and released

@@ -174,12 +174,14 @@ class ObligationLedger:
 
     # ── reads ────────────────────────────────────────────────────────────
 
-    def list_owned_failed_obligations(self, *, owner: OwnerStamp) -> tuple[FailedObligationRow, ...]:
+    def list_owned_failed_obligations(self, *, owner: OwnerStamp,
+                                      target: Optional[tuple[str, str]] = None) -> tuple[FailedObligationRow, ...]:
         if owner.started_at is None:
             return ()
         return tuple(FailedObligationRow(platform=row["platform"], adapter_profile=row["adapter_profile"], updated_at=row["updated_at"],
                                          last_error=row["last_error"], attempts=row["attempts"], created_at=row["created_at"])
-                     for row in self._obligations().values() if row["state"] == "failed" and _stamped(row, owner))
+                     for row in self._obligations().values() if row["state"] == "failed" and _stamped(row, owner)
+                     and (target is None or (row["platform"], row["adapter_profile"]) == target))
 
     def list_obligation_owners(self) -> frozenset[RecordedOwner]:
         return frozenset(RecordedOwner(row["owner_pid"], row["owner_started_at"]) for row in self._obligations().values()

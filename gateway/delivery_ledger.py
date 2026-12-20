@@ -388,6 +388,19 @@ def sweep_failed_for_runtime(platform: str, now: Optional[float] = None, *,
     return [_claimed_dict(row) for row in claimed]
 
 
+def claim_for_adapter(platform: str, *, profile: Optional[str], relay_reconnected: bool,
+                      recoverable_targets: set[tuple[str, Optional[str]]]) -> list[dict[str, Any]]:
+    """One shielded worker returns every claim so cancellation can refund unsent rows."""
+    rows = sweep_failed_for_runtime(platform, profile=profile, relay_reconnected=relay_reconnected)
+    if recoverable_targets:
+        try:
+            rows.extend(sweep_recoverable(deliverable_platforms={platform}, deliverable_targets=recoverable_targets))
+        except Exception:
+            # The live-owner claim already committed. Never lose it on a second sweep's failure.
+            logger.warning("Dead-owner delivery sweep failed for %s", platform, exc_info=True)
+    return rows
+
+
 def pending_resume_turns() -> set[tuple[str, Optional[str]]]:
     """Turns whose session already has a saved reply that is not delivered yet.
 
@@ -408,7 +421,8 @@ def pending_resume_turns() -> set[tuple[str, Optional[str]]]:
         return set(reader.coordination.list_pending_obligation_turns())
 
 
-def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
+def pending_retries(now: Optional[float] = None, *,
+                    target: Optional[tuple[str, str]] = None) -> list[dict[str, Any]]:
     """This process's failed rows that still await redelivery, one entry per adapter identity with the
     earliest deadline (``not_before``). The runner arms one redelivery timer per entry, so a row adopted
     at boot, skipped because its wait had not passed, or rejected again is never stranded. Rows past the
@@ -417,7 +431,8 @@ def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
     if started is None:
         return []
     with _DB_LOCK, _store() as store:
-        rows = store.coordination.list_owned_failed_obligations(owner=OwnerStamp(pid=pid, started_at=started))
+        rows = store.coordination.list_owned_failed_obligations(owner=OwnerStamp(pid=pid, started_at=started),
+                                                                 target=target)
     earliest: dict[tuple, float] = {}
     for row in rows:
         # Reconnect-only rows (a claim released because the adapter was gone) are re-claimed by the

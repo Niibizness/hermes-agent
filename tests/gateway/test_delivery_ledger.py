@@ -180,6 +180,13 @@ class TestSweep:
 class TestRuntimeFailedSweep:
     """A live gateway may reclaim only its own transient reconnect failures."""
 
+    def test_deadline_query_only_returns_the_requested_bot(self):
+        for oid, profile in (("primary", "default"), ("other", "work")):
+            _record(oid, adapter_profile=profile)
+            dl.mark_failed(oid, "flood_control:60")
+        rows = dl.pending_retries(target=("slack", "work"))
+        assert [(r["platform"], r["profile"]) for r in rows] == [("slack", "work")]
+
     def test_claims_current_process_send_path_degraded_row(self):
         _record(platform="telegram")
         dl.mark_failed("ob-1", "send_path_degraded")
@@ -441,6 +448,26 @@ class TestGatewayRedeliverySweep:
                 with _profile_runtime_scope(tmp_path / "other", hydrate_secrets=False):
                     pointer = reply_pointer(text, replied_to=("slack", "C1", mid))
             assert "a past report" in pointer
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("profile", [None, "work"])
+    async def test_reconnect_claims_only_its_orphans_missed_at_boot(self, profile):
+        from gateway.config import Platform
+
+        runner = self._runner()
+        adapter = self._adapter()
+        for oid, owner in (("owed", profile), ("other", "unrelated")):
+            _record(oid, adapter_profile=owner)
+            _orphan(oid)
+        assert await runner._claim_pending_obligations() == []
+        if profile:
+            runner._profile_adapters[profile] = {Platform.SLACK: adapter}
+        else:
+            runner.adapters[Platform.SLACK] = adapter
+        assert await runner._redeliver_failed_obligations_for_platform(Platform.SLACK, profile=profile) == 1
+        adapter.send.assert_awaited_once()
+        assert _row("owed")["state"] == "delivered"
+        assert _row("other")["attempts"] == 0
 
     @pytest.mark.asyncio
     async def test_pending_redelivers_plain_and_clears_resume(self):

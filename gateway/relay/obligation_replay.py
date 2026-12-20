@@ -42,6 +42,22 @@ def relay_fronted_platforms(adapter):
     return platforms
 
 
+def deliverable_targets(runner) -> set[tuple[str, str | None]]:
+    """Adapter identities eligible for dead-owner recovery at boot or after reconnect."""
+    primary = getattr(runner, "adapters", None) or {}
+    profiles = getattr(runner, "_profile_adapters", None) or {}
+    platforms = {getattr(p, "value", str(p)) for p in primary}
+    platforms.update(p.value for p in relay_fronted_platforms(primary.get(Platform.RELAY))
+                     if relay_obligation_adapter(runner, p) is not None)
+    targets = {(p, "default") for p in platforms}
+    # Without a transport stamp, only a standalone gateway can identify the bot.
+    if not profiles and not getattr(getattr(runner, "config", None), "multiplex_profiles", False):
+        targets.update((p, None) for p in platforms)
+    for profile, adapters in profiles.items():
+        targets.update((getattr(p, "value", str(p)), profile) for p in adapters)
+    return targets
+
+
 def relay_refused_before_sending(adapter, row, result) -> bool:
     """The transport's own guard refused this send and wrote no frame while it ran, so the
     claim's attempt bought nothing and is refunded. The words alone prove nothing: a connector

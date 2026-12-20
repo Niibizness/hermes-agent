@@ -58,6 +58,8 @@ def _ensure_obligations_table(conn) -> None:
         add_column_if_missing(conn, "delivery_obligations", "routing_metadata", "routing_metadata TEXT")
     if "turn_token" not in columns:
         add_column_if_missing(conn, "delivery_obligations", "turn_token", "turn_token TEXT")
+    conn.execute("""CREATE INDEX IF NOT EXISTS delivery_failed_owner_target ON delivery_obligations
+                    (owner_pid, owner_started_at, platform, adapter_profile) WHERE state='failed'""")
 
 
 # Drops settled rows past retention, then the oldest rows over the row cap, settled ones first.
@@ -285,7 +287,9 @@ class DeliveryObligationVerbs:
                           content, attempts, created_at, owner_pid,
                           owner_started_at, last_error, adapter_profile, updated_at, routing_metadata, turn_token
                    FROM delivery_obligations
-                   WHERE state='failed' AND platform=?""", (platform,)).fetchall()
+                   WHERE state='failed' AND platform=? AND adapter_profile=?
+                     AND owner_pid IS ? AND owner_started_at IS ?""",
+                (platform, expected_profile, pid, started)).fetchall()
             current = {row[0]: row for row in rows}
             for item in due:
                 row = current.get(item.obligation_id)
@@ -324,15 +328,18 @@ class DeliveryObligationVerbs:
             return self._obligation_write(_do)
 
     # The read behind the retry schedule; the caller aggregates it per adapter.
-    def list_owned_failed_obligations(self, *, owner: OwnerStamp) -> tuple[FailedObligationRow, ...]:
+    def list_owned_failed_obligations(self, *, owner: OwnerStamp,
+                                      target: Optional[tuple[str, str]] = None) -> tuple[FailedObligationRow, ...]:
         pid, started = owner.pid, owner.started_at
         if started is None:
             return ()
         def _read(conn):
-            return conn.execute(
-                """SELECT platform, adapter_profile, updated_at, last_error, attempts, created_at
-                   FROM delivery_obligations
-                   WHERE state='failed' AND owner_pid IS ? AND owner_started_at IS ?""", (pid, started)).fetchall()
+            query = """SELECT platform, adapter_profile, updated_at, last_error, attempts, created_at
+                       FROM delivery_obligations
+                       WHERE state='failed' AND owner_pid IS ? AND owner_started_at IS ?"""
+            if target is not None:
+                query += " AND platform=? AND adapter_profile=?"
+            return conn.execute(query, (pid, started, *(target or ()))).fetchall()
         with translated():
             rows = self._obligation_read(_read)
         return tuple(FailedObligationRow(platform=platform, adapter_profile=adapter_profile, updated_at=updated_at,
@@ -363,7 +370,9 @@ class DeliveryObligationVerbs:
                           content, attempts, created_at, owner_pid,
                           owner_started_at, last_error, adapter_profile, updated_at
                    FROM delivery_obligations
-                   WHERE state='failed' AND platform=?""", (platform,)).fetchall()
+                   WHERE state='failed' AND platform=? AND adapter_profile=?
+                     AND owner_pid IS ? AND owner_started_at IS ?""",
+                (platform, expected_profile, pid, started)).fetchall()
         with translated():
             rows = self._obligation_read(_read)
         return tuple(RetryCandidate(obligation_id=oid, updated_at=updated_at, last_error=last_error, attempts=attempts)

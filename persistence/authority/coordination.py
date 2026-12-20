@@ -698,8 +698,9 @@ class CoordinationRepository(SubagentLedger, Protocol):
         """Terminal rows matching either selector completed within :data:`DELEGATION_FAILURE_WINDOW_SECONDS`, newest first, at most ``limit``; no selector returns () without a read."""
         ...
 
-    def list_owned_failed_obligations(self, *, owner: OwnerStamp) -> tuple[FailedObligationRow, ...]:
-        """``failed`` rows stamped exactly to ``owner``; ``owner.started_at`` None returns () without a read."""
+    def list_owned_failed_obligations(self, *, owner: OwnerStamp,
+                                      target: Optional[tuple[str, str]] = None) -> tuple[FailedObligationRow, ...]:
+        """``failed`` rows stamped to ``owner``, optionally for one (platform, profile) pair; ``owner.started_at`` None returns () without a read."""
         ...
 
     def list_inflight_delegations(self) -> tuple[InflightDelegation, ...]:

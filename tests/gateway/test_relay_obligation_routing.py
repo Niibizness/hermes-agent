@@ -126,6 +126,19 @@ async def test_failed_send_snapshot_survives_cold_cache_and_session_origin(origi
 
 
 @pytest.mark.asyncio
+async def test_late_relay_handshake_recovers_a_reply_skipped_at_boot():
+    _record(routing_metadata=ROUTING)
+    _orphan("ob-1")
+    runner = _ReplayHarness._runner()
+    assert await runner._claim_pending_obligations() == []
+    adapter, connector = relay()
+    runner.adapters = {Platform.RELAY: adapter}
+    assert await runner._redeliver_failed_obligations_for_platform(Platform.SLACK, relay_adapter=adapter) == 1
+    assert len(connector.sent) == 1
+    assert _row("ob-1")["state"] == "delivered"
+
+
+@pytest.mark.asyncio
 async def test_a_streamed_final_saved_without_a_send_replays_with_its_routing():
     original, _ = relay()
     source = SessionSource(
