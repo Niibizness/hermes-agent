@@ -41,8 +41,7 @@ from agent.context_compressor_prune import (
 from agent.context_compressor_summary import SummaryDispatchMixin
 from agent.context_compressor_sampling import SummaryInputSamplingMixin
 from agent.context_compressor_prompt_rules import EPISTEMIC_STANCE_RULE, UNVERIFIED_HYPOTHESES_SECTION, _today_for_prompt
-from agent.context_compressor_typed_input import TYPED_TURNS_POINTER, typed_summary_messages
-from agent.conversation_compression_scaffolding import HOOK_WAKE_PREFIX, is_user_role_scaffolding
+from agent.conversation_compression_scaffolding import HOOK_WAKE_PREFIX
 from agent.context_compressor_tail import (
     demote_stale_tail_tools, lean_tail_budget, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
@@ -3438,30 +3437,13 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         _pruned_skill_names = list(dict.fromkeys(
             _collect_ghosted_skill_names(turns_to_summarize) + _extract_pruned_skill_names(self._previous_summary or "")
         ))[:_MAX_PRUNED_SKILL_MARKERS]
-        # Lean mode even-samples oversized input (one bounded request, never a second).
-        if getattr(self, "tail_mode", "lean") == "lean":
-            records = self._serialize_records_for_summary(turns_to_summarize)
-            slices: list = []
-            content_to_summarize, coverage = self._sample_summary_records(records, slices)
-            self._record_summary_input_coverage(coverage)
-            # Typed turns (#146750): user, assistant tool_calls and tool output each keep their real role.
-            # Typed rows (async-delegation results, notices; not /steer) and flagged nudges are not user input.
-            typed_turns = typed_summary_messages(
-                turns_to_summarize, records, slices,
-                lambda m: self._is_real_user_turn(m) and not is_user_role_scaffolding(m),
-                self._render_tool_args_for_summary,
-            )
-            content_to_summarize = TYPED_TURNS_POINTER
-        else:
-            typed_turns = []
-            content_to_summarize = self._bound_summary_input(self._serialize_for_summary(turns_to_summarize))
         has_user_turn = getattr(self, "_summary_has_user_turn", None)
         if has_user_turn is None:
             has_user_turn = self._transcript_has_real_user_turn(turns_to_summarize)
-        messages = self._build_summary_prompt(content_to_summarize, summary_budget, focus_topic, memory_context, has_user_turn)
-        messages[1:1] = typed_turns
-        messages[-1]["content"] += self._summary_language_anchor(turns_to_summarize) if has_user_turn else ""
         try:
+            messages = self._bounded_summary_messages(
+                turns_to_summarize, summary_budget, focus_topic, memory_context, has_user_turn,
+            )
             content = self._call_summary_llm(messages, prompt_started_at, data_use_requirement(turns_to_summarize))
             # Strip <think> blocks: they would be stored, injected, and compounded on every iterative update.
             from agent.agent_runtime_helpers import strip_think_blocks
@@ -3498,7 +3480,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
 
     def _build_summary_prompt(
         self, content_to_summarize: str, summary_budget: int, focus_topic: Optional[str],
-        memory_context: str, has_user_turn: bool,
+        memory_context: str, has_user_turn: bool, *, previous_limit: int | None = None,
     ) -> list[dict[str, str]]:
         """Assemble the summarizer request (fresh or iterative-update form) as ``[system, user]``.
 
@@ -3529,7 +3511,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         _template_sections = self._summary_template_sections(_section, summary_budget, _session_log_section)
         if self._previous_summary:
             # Iterative update. Bound the previous summary too: a rehydrated handoff can be huge.
-            _bounded_previous_summary = self._bound_summary_input(self._previous_summary)
+            _bounded_previous_summary = self._bound_summary_input(self._previous_summary, previous_limit)
             instructions = f"""{_summarizer_preamble}
 
 You are updating a context compaction summary. A previous compaction produced the summary below. New conversation turns have occurred since then and need to be incorporated.

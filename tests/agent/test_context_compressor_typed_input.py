@@ -4,7 +4,29 @@ import json
 from itertools import pairwise
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from agent.context_compressor import ContextCompressor
+from agent.model_metadata import estimate_messages_tokens_rough
+
+
+@pytest.mark.parametrize("mode", ["lean", "legacy"])
+def test_summary_request_shares_aux_window_across_dense_history_and_handoff(mode):
+    compressor = ContextCompressor(model="test/model", quiet_mode=True, tail_mode=mode, config_context_length=200_000)
+    compressor._aux_context_ceiling = 64_000
+    compressor._previous_summary = "PREV_HEAD " + "以前" * 50_000 + " PREV_TAIL"
+    turns = [{"role": "user", "content": f"ask-{i} " + "文字" * 2300} for i in range(40)]
+    turns += [{"role": "assistant", "content": "", "tool_calls": [
+        {"id": "call", "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call", "content": "latest result"}]
+    with patch.object(compressor, "_call_summary_llm", return_value="Updated summary") as call:
+        compressor._generate_summary(turns, memory_context="memory " + "記" * 5000)
+    messages = call.call_args.args[0]
+    assert estimate_messages_tokens_rough(messages) + compressor._compute_summary_budget(turns) <= 64_000
+    sent = json.dumps(messages, ensure_ascii=False)
+    assert all(text in sent for text in ("PREV_HEAD", "PREV_TAIL", "ask-0 ", "latest result", "memory "))
+    if mode == "lean":
+        assert any(m["role"] == "tool" and m["tool_call_id"] == "call" for m in messages)
 
 
 def _summarizer_messages(turns):

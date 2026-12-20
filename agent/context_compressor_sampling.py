@@ -1,21 +1,66 @@
 """Bounded, record-preserving summarizer input for context compression.
 
-Pure class-level helpers; ``_SUMMARY_INPUT_MAX_CHARS`` / ``_SAMPLED_INPUT_SLICES`` come from the
+``_SUMMARY_INPUT_MAX_CHARS`` / ``_SAMPLED_INPUT_SLICES`` come from the
 compressor class so subclasses and tests can override them.
 """
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+import json
+from typing import Any, Optional, Sequence
 
 from agent.compression_marker import _elision_marker, elide_middle
+from agent.context_compressor_typed_input import TYPED_TURNS_POINTER, typed_summary_messages
+from agent.conversation_compression_scaffolding import is_user_role_scaffolding
+from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, estimate_tokens_rough
 
 
 class SummaryInputSamplingMixin:
+    def _bounded_summary_messages(
+        self, turns: list[dict[str, Any]], summary_budget: int, focus: str | None, memory: str, has_user: bool,
+    ) -> list[dict[str, Any]]:
+        """Fit one request to the smallest supported auxiliary route, including fallback routes.
+
+        Measure the assembled messages: a typed record may expand into many calls, ids and paired
+        results. Resample from the original records so cuts never split the resulting wire envelopes.
+        """
+        records = self._serialize_records_for_summary(turns)
+        lean = self.tail_mode == "lean"
+        language = self._summary_language_anchor(turns) if has_user else ""
+        limit = self._SUMMARY_INPUT_MAX_CHARS
+        available = MINIMUM_CONTEXT_LENGTH - summary_budget
+        while limit > 0:
+            if lean:
+                slices: list = []
+                _, coverage = self._sample_summary_records(records, slices, limit=limit)
+                typed = typed_summary_messages(
+                    turns, records, slices, lambda m: self._is_real_user_turn(m) and not is_user_role_scaffolding(m),
+                    self._render_tool_args_for_summary,
+                )
+                content = TYPED_TURNS_POINTER
+            else:
+                typed = []
+                content = self._bound_summary_input("\n\n".join(records), limit)
+            messages = self._build_summary_prompt(
+                content, summary_budget, self._bound_summary_input(focus, limit) if focus else None,
+                memory, has_user, previous_limit=limit,
+            )
+            messages[1:1] = typed
+            messages[-1]["content"] += language
+            cost = estimate_tokens_rough(json.dumps(messages, ensure_ascii=False)) + 8 * len(messages)
+            if cost <= available:
+                if lean:
+                    self._record_summary_input_coverage(coverage)
+                return messages
+            # Leave room for fixed instructions and sampling markers, which do not shrink proportionally.
+            limit = int(limit * 0.9 * available / cost)
+        raise ValueError("Summary instructions and tool envelopes exceed the auxiliary input budget")
+
     @classmethod
-    def _bound_summary_input(cls, content: str) -> str:
+    def _bound_summary_input(cls, content: str, limit: int | None = None) -> str:
         """Cap total summarizer input, keeping head and tail and marking the omitted middle."""
-        if len(content) <= cls._SUMMARY_INPUT_MAX_CHARS:
+        limit = cls._SUMMARY_INPUT_MAX_CHARS if limit is None else limit
+        if len(content) <= limit:
             return content
 
         marker_template = (
@@ -26,7 +71,7 @@ class SummaryInputSamplingMixin:
         omitted = len(content)
         for _ in range(2):
             marker = marker_template.format(omitted=omitted)
-            remaining = max(cls._SUMMARY_INPUT_MAX_CHARS - len(marker), 0)
+            remaining = max(limit - len(marker), 0)
             head_chars = int(remaining * 0.45)
             tail_chars = remaining - head_chars
             omitted = max(len(content) - head_chars - tail_chars, 0)
@@ -49,7 +94,7 @@ class SummaryInputSamplingMixin:
 
     @classmethod
     def _sample_summary_records(
-        cls, records: Sequence[str], slices_out: Optional[list] = None,
+        cls, records: Sequence[str], slices_out: Optional[list] = None, *, limit: int | None = None,
     ) -> tuple[str, dict[str, int]]:
         """Sample complete serialized records while retaining the character bound.
         ``slices_out`` receives the kept ``(start, display_records)`` runs for typed input.
@@ -75,7 +120,8 @@ class SummaryInputSamplingMixin:
 
         separator = "\n\n"
         total_len = input_chars + len(separator) * (len(records) - 1)
-        if total_len <= cls._SUMMARY_INPUT_MAX_CHARS:
+        cap = cls._SUMMARY_INPUT_MAX_CHARS if limit is None else limit
+        if total_len <= cap:
             if slices_out is not None:
                 slices_out.append((0, list(records)))
             return separator.join(records), _coverage(input_chars, len(records))
@@ -85,7 +131,7 @@ class SummaryInputSamplingMixin:
             "\n\n...[records {first:,}-{last:,}: {elided:,} chars elided — recover via session_search]...\n\n"
         )
         marker_len = len(marker_template.format(first=len(records), last=len(records), elided=total_len))
-        budget = max(cls._SUMMARY_INPUT_MAX_CHARS - marker_len * (n - 1), 1)
+        budget = max(cap - marker_len * (n - 1), 1)
         target = max(1, budget // n)
 
         # Oversized records are bounded to slice target with explicit intra-record truncation markers
@@ -138,7 +184,6 @@ class SummaryInputSamplingMixin:
         # (5-43% of the cap unused for 8-20K records). Spend the headroom on whole neighbouring
         # records, round-robin one record per slice per round so every region keeps an even share
         # (the newest slice grows backward, older slices grow forward) — never past cap.
-        cap = cls._SUMMARY_INPUT_MAX_CHARS
         rendered_len = len(_render(selected))
         grew = True
         while grew:
