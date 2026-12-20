@@ -45,7 +45,7 @@ def pending_slot(job: dict[str, Any], now: datetime, manual_fire: bool) -> Optio
     return _future_slot(stored, now) if manual_fire else None
 
 
-def _recurring_budget_spent(job: dict[str, Any]) -> bool:
+def recurring_budget_spent(job: dict[str, Any]) -> bool:
     repeat = job.get("repeat") or {}
     times = repeat.get("times") or 0
     return job.get("schedule", {}).get("kind") in {"cron", "interval"} and 0 < times <= repeat.get("completed", 0)
@@ -68,7 +68,7 @@ def claim_slot(job: dict[str, Any], now: datetime, manual_fire: bool, *, save_ma
 
     undo = {key: job[key] for key in _SLOT_FIELDS if key in job} if save_manual_undo else None
     job.pop("pending_slot", None)
-    if queued(job) and _recurring_budget_spent(job):
+    if queued(job) and recurring_budget_spent(job):
         # Queued during the last scheduled run. There is no regular slot left to restore.
         stamp_claim(job, None)
     elif slot := pending_slot(job, now, manual_fire):
@@ -151,7 +151,7 @@ def settle(job: dict[str, Any], now: str) -> None:
 
     if queued(job):
         return
-    if _recurring_budget_spent(job):
+    if recurring_budget_spent(job):
         _complete_job_record(job)
         return
     if _future_slot(job.get("next_run_at"), datetime.fromisoformat(now)):

@@ -126,7 +126,7 @@ def _target_tree_paths(git_cmd: list[str], cwd: Path, refs) -> Optional[tuple[se
     return files, dirs
 
 
-def _check_ignored_collisions(git_cmd: list[str], cwd: Path, target: str) -> None:
+def _check_untracked_collisions(git_cmd: list[str], cwd: Path, target: str) -> None:
     """Refuse before arming recovery, which assumes newly tracked paths belong to the update."""
     added = _git_paths_z(git_cmd, ["diff", "--name-only", "--no-renames", "--diff-filter=A", "-z",
                                    "HEAD", target, "--"], cwd)
@@ -134,22 +134,23 @@ def _check_ignored_collisions(git_cmd: list[str], cwd: Path, target: str) -> Non
         raise OSError("could not check incoming paths")
     if not added:
         return
-    # Collapse ignored directories such as dependency trees unless the update enters one.
-    listing = ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]
-    ignored = _git_paths_z(git_cmd, [*listing, "--directory"], cwd)
-    if ignored is None:
-        raise OSError("could not check ignored files")
+    # Stashing a modified .gitignore can expose files the stash left behind. Check all
+    # remaining paths, collapsing dependency trees unless the update enters one.
+    listing = ["ls-files", "--others", "-z"]
+    untracked = _git_paths_z(git_cmd, [*listing, "--directory"], cwd)
+    if untracked is None:
+        raise OSError("could not check untracked files")
     files = {path.casefold() for path in added}
     dirs = {p.rsplit("/", i)[0] for p in files for i in range(1, p.count("/") + 1)}
-    for entry in ignored:
+    for entry in untracked:
         if not _untracked_collides(entry, files, dirs):
             continue
         paths = _git_paths_z(git_cmd, [*listing, "--", _literal(entry)], cwd) if entry.endswith("/") else {entry}
         if paths is None:
-            raise OSError(f"could not check ignored directory {entry!r}")
+            raise OSError(f"could not check untracked directory {entry!r}")
         for path in paths:
             if _untracked_collides(path, files, dirs):
-                raise OSError(f"move ignored file {path!r} out of the checkout before updating")
+                raise OSError(f"move untracked file {path!r} out of the checkout before updating")
 
 
 def _untracked_collides(entry: str, files: set[str], dirs: set[str]) -> bool:

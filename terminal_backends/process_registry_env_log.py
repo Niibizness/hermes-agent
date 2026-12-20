@@ -1,7 +1,9 @@
 """Incremental sandbox log reads for ProcessRegistry's non-local poller."""
 
 import re
+import shlex
 import time
+from collections.abc import Iterator
 from typing import Any, NamedTuple
 
 _HEADER = re.compile(r"([0-9]{1,20}) ([0-9]{1,20}) (?:(run|more)|exit:([0-9]{0,9}))")
@@ -100,6 +102,35 @@ def fallback_exit_code(env: Any, quoted_pid_path: str, quoted_exit_path: str) ->
         return int(exit_str.splitlines()[-1].strip())
     except (ValueError, IndexError):
         return -1
+
+
+def poll_log_pages(session: Any, env: Any, log_path: str, pid_path: str, exit_path: str) -> Iterator[LogDelta]:
+    """Drain a burst immediately. A failed read backs off without forgetting promised bytes."""
+    log, pid, status = map(shlex.quote, (log_path, pid_path, exit_path))
+    offset = 0
+    draining = immediate = False
+    failed_since = None
+    while not session.exited:
+        if not immediate:
+            time.sleep(2)
+        immediate = False
+        result = env.execute(log_delta_command(log, offset, pid, status), cwd="/", timeout=10)
+        if unreachable_tick(env, result, session):
+            continue
+        reply = parse_log_delta_reply(result.get("output", ""))
+        if reply is None:
+            if draining:
+                # Liveness can establish exit, but cannot supply the unread tail.
+                if failed_since is None:
+                    failed_since = time.monotonic()
+                elif time.monotonic() - failed_since >= UNREACHABLE_GIVE_UP_S:
+                    raise ConnectionError("could not drain the sandbox log")
+                continue
+            reply = LogDelta(offset, offset, fallback_exit_code(env, pid, status), "")
+        yield reply
+        failed_since = None
+        offset = reply.size
+        draining = immediate = reply.more
 
 
 # How long a background command's polls may fail to reach it (the user's computer: app restarting, connection

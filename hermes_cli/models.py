@@ -2512,15 +2512,15 @@ def fetch_api_models(
 
 def _custom_endpoint_fingerprint(
     api_key: Any, api_mode: Optional[str], headers: Optional[dict[str, str]]) -> str:
-    """Custom endpoints have no ``PROVIDER_REGISTRY`` slug, so hash exactly what callers pass to
-    :func:`fetch_api_models`: a rotated ``api_key``, changed ``api_mode`` or edited ``extra_headers``
-    each bust the cache entry. blake2b for the same CodeQL rationale as ``_credential_fingerprint``."""
+    """Hash the key, API mode and headers passed to custom endpoint discovery.
+    Use blake2b for the same CodeQL rationale as ``_credential_fingerprint``."""
     import hashlib
 
     from agent.command_token_source import CommandTokenSource
     identity = api_key.cache_identity if isinstance(api_key, CommandTokenSource) else api_key
     blob = "|".join((identity or "", api_mode or "", json.dumps(headers or {}, sort_keys=True)))
-    return hashlib.blake2b(blob.encode("utf-8", errors="replace"), digest_size=8).hexdigest()
+    # Pre-v2 keys folded the entire URL, so even a lowercase path could hold another tenant's catalog.
+    return "v2-" + hashlib.blake2b(blob.encode("utf-8", errors="replace"), digest_size=8).hexdigest()
 
 
 def _cache_entry_valid(

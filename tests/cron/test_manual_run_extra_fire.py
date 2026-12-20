@@ -176,6 +176,26 @@ def test_trigger_during_scheduled_run_restores_recomputed_interval(clock, repeat
     assert "manual_run_prompt" not in after
 
 
+def test_crash_after_last_repeats_manual_claim_cannot_rearm_interval(clock):
+    jid = create_job("digest", "every 60m", name="digest", repeat=1)["id"]
+    clock["now"] += timedelta(hours=1)
+    claimed = claim_job_for_fire(jid, return_job=True)
+    assert isinstance(claimed, dict) and claim_dispatch(jid)
+    trigger_job(jid, extra_prompt="one more")
+    assert mark_job_run(jid, success=True, expected_fire_owner=claimed["fire_claim"]["by"])
+    assert [job["id"] for job in get_due_jobs()] == [jid]
+    assert claim_job_for_fire(jid) and claim_dispatch(jid)
+    # No settlement. Scan once while the claim is live, then after the next interval.
+    assert get_due_jobs() == []
+    assert get_job(jid)["next_run_at"] is None
+    clock["now"] += timedelta(hours=1)
+    assert get_due_jobs() == []
+    done = get_job(jid)
+    assert (done["state"], done["enabled"], done["next_run_at"]) == ("completed", False, None)
+    assert done["repeat"] == {"times": 1, "completed": 1}
+    assert not claim_job_for_fire(jid)
+
+
 def test_manual_run_before_second_dst_hour_keeps_reminder(clock):
     zone = ZoneInfo("America/New_York")
     clock["now"] = datetime(2026, 11, 1, 1, 45, tzinfo=zone, fold=0)

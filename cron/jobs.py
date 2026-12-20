@@ -2084,6 +2084,7 @@ def _fill_missing_next_run(updated: dict[str, Any]) -> None:
         not updated.get("enabled", True)
         or updated.get("state") == "paused"
         or updated.get("next_run_at")
+        or extra_fire.recurring_budget_spent(updated)
     ):
         return
     next_run = compute_next_run(updated["schedule"], timezone=updated.get("timezone"))
@@ -2962,6 +2963,12 @@ def _recover_missing_next_run(job: dict[str, Any], scan: _DueScan) -> Optional[s
     grace window; recurring jobs get here after a direct jobs.json edit bypassed add_job() or a
     transient croniter ImportError left them in state 'error' (#127182) — re-armed ones go back
     to 'scheduled', otherwise they would be silently skipped forever."""
+    # A queued manual fire can outlive the last repeat. Its empty slot is intentional,
+    # including when the worker dies before it can settle the claim.
+    if extra_fire.recurring_budget_spent(job):
+        if not _claim_is_live(job.get("fire_claim"), scan.now, FIRE_CLAIM_TTL_SECONDS):
+            scan.persist(job["id"], enabled=False, state="completed", next_run_at=None)
+        return None
     schedule = job.get("schedule", {})
     kind = schedule.get("kind")
     zone = jobs_time.zone_for_job(job)

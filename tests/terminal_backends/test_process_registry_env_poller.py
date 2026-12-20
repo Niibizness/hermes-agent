@@ -114,6 +114,29 @@ class TestEnvPollerIncrementalRead:
         assert all(0 < len(page) <= 65536 for page in pages)
         assert session.output_buffer.endswith("done")
 
+    def test_split_watch_match_is_delivered_once_across_pages(self, registry):
+        session = _make_session()
+        session.watch_patterns = ["READY", "much longer pattern"]
+        self._run_poller(registry, session, [
+            {"output": "3 0 more\nREA"},
+            {"output": "5 3 more\nDY"},
+            {"output": "7 5 exit:0\n!\n"},
+        ])
+        assert session.output_buffer == "READY!\n"
+        event = registry.completion_queue.get_nowait()
+        assert (event["type"], event["pattern"], event["output"]) == ("watch_match", "READY", "READY")
+        assert registry.completion_queue.empty() and session._watch_suppressed == 0
+
+    def test_malformed_middle_page_retries_before_publishing_exit(self, registry):
+        session = _make_session()
+        commands = self._run_poller(registry, session, [
+            {"output": "3 0 more\none"},
+            {"output": "garbled"},
+            {"output": "6 3 exit:7\ntwo"},
+        ])
+        assert "O=3;" in commands[1] and "O=3;" in commands[2]
+        assert (session.output_buffer, session.exit_code) == ("onetwo", 7)
+
     def test_delta_is_appended_not_replaced(self, registry):
         session = _make_session(sid="proc_append", output="already here ")
         session.exited = False

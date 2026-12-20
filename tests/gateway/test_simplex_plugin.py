@@ -214,7 +214,7 @@ def test_image_conversion_keeps_sibling_and_cleans_up_after_send(tmp_path):
     sibling.write_bytes(b"unrelated")
     sent = []
 
-    async def send_items(chat, items, error):
+    async def send_items(chat, items, error, **kwargs):
         path = Path(items[0]["filePath"])
         sent.append(path)
         assert path.read_bytes().startswith(b"\x89PNG")
@@ -227,7 +227,8 @@ def test_image_conversion_keeps_sibling_and_cleans_up_after_send(tmp_path):
     assert sibling.read_bytes() == b"unrelated"
 
 
-def test_image_survives_daemon_ack_until_xftp_completion(tmp_path):
+@pytest.mark.parametrize("completion", ["buffered", "later", "lost"])
+def test_image_survives_daemon_ack_until_xftp_completion(tmp_path, monkeypatch, completion):
     from PIL import Image
 
     adapter = _adapter_with_ws()
@@ -235,13 +236,36 @@ def test_image_survives_daemon_ack_until_xftp_completion(tmp_path):
     Image.new("RGB", (4, 4), "red").save(source)
     item = {"chatInfo": {"type": "direct", "contact": {"contactId": 42}},
             "chatItem": {"file": {"fileId": 7, "fileStatus": {"type": "sndStored"}}}}
-    adapter._send_command = AsyncMock(return_value={"type": "newChatItems", "chatItems": [item]})
-    result = asyncio.run(adapter.send_image_file("42", str(source)))
-    assert result.success
-    [png] = tmp_path.glob("*.png")
-    assert png.read_bytes().startswith(b"\x89PNG")
-    asyncio.run(adapter._handle_event({"type": "sndFileComplete", "chatItem": item}))
-    assert not png.exists()
+    finished = {"type": "sndFileComplete", "chatItem": item}
+    sent = []
+
+    async def send(payload):
+        request = json.loads(payload)
+        [png] = tmp_path.glob("*.png")
+        sent.append(png)
+        await adapter._handle_event({"corrId": request["corrId"],
+                                     "resp": {"type": "newChatItems", "chatItems": [item]}})
+        assert png.read_bytes().startswith(b"\x89PNG")
+        if completion == "buffered":
+            await adapter._handle_event(finished)  # sender hasn't resumed from ws.send yet
+
+    async def exercise():
+        adapter._ws.send.side_effect = send
+        if completion == "lost":
+            monkeypatch.setattr(_simplex, "_OUTGOING_IMAGE_TTL", 0)
+        result = await adapter.send_image_file("42", str(source))
+        assert result.success
+        if completion == "later":
+            adapter._max_pending_files = 1
+            assert not (await adapter.send_image_file("42", str(source))).success
+            assert list(tmp_path.glob("*.png")) == sent
+            await adapter._handle_event(finished)
+        elif completion == "lost":
+            from tests.waiting import async_wait_until
+            await async_wait_until(lambda: not sent[0].exists(), timeout=2)
+        assert not sent[0].exists()
+
+    asyncio.run(exercise())
 
 
 def test_failed_imagemagick_conversion_never_sends_sibling(tmp_path, monkeypatch):

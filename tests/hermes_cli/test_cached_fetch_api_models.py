@@ -15,6 +15,7 @@ higher-level picker-shape tests.
 
 from __future__ import annotations
 
+import hashlib
 import time
 from unittest.mock import patch
 
@@ -50,6 +51,15 @@ class TestCachedFetchApiModels:
 
     def _entry(self, models, age_seconds, fp="fp"):
         return {"fp": fp, "at": time.time() - age_seconds, "models": list(models)}
+
+    def test_lowercase_path_ignores_catalog_from_legacy_case_folded_key(self, monkeypatch):
+        from hermes_cli import models
+
+        url = "https://gw.example.com/teama/v1"
+        legacy_fp = hashlib.blake2b(b"key||{}", digest_size=8).hexdigest()
+        cache = {f"custom:{url}#{legacy_fp}": self._entry(["TeamA-only"], 1, legacy_fp)}
+        monkeypatch.setattr(models, "_load_provider_models_cache", lambda: cache)
+        assert models.cached_fetch_api_models("key", url, cache_only=True) is None
 
     def test_fresh_entry_served_without_live_fetch(self):
         import hermes_cli.models as mod

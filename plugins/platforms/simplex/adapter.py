@@ -57,6 +57,7 @@ _TEXT_BEARING_TYPES = ("text", "file", "image", "voice", "link", "video")
 _THUMB_URI_PREFIX = "data:image/jpg;base64,"
 _MEDIA_KIND_PRECEDENCE = (("audio/", MessageType.VOICE), ("image/", MessageType.PHOTO))  # first match wins
 _FILE_WAIT_SECONDS = 45.0  # stalled XFTP transfer: deliver the caption without the file after this
+_OUTGOING_IMAGE_TTL = 3600.0  # bound temporary storage if the daemon loses the terminal event
 _INCOMPLETE_FILE_STATUSES = frozenset({"rcvInvitation", "rcvAccepted", "rcvProgress"})
 _TERMINAL_FAILED_FILE_STATUSES = frozenset({"rcvCancelled", "rcvAborted"})
 
@@ -239,6 +240,7 @@ class SimplexAdapter(BasePlatformAdapter):
         self._max_timed_out_files = 500
         self._file_wait_seconds = _FILE_WAIT_SECONDS
         self._pending_responses: dict[str, asyncio.Future] = {}  # awaited command replies
+        self._image_acks: dict[str, contextlib.ExitStack] = {}
         self._corr_counter = 0
         # SimpleX has no client-side split, so the split delay equals the plain one.
         self._text_batch_delay_seconds = float(os.getenv("HERMES_SIMPLEX_TEXT_BATCH_DELAY", "0.8"))
@@ -291,6 +293,7 @@ class SimplexAdapter(BasePlatformAdapter):
         self._pending_text_batch_tasks.clear()
         self._pending_text_batches.clear()
         self._pending_responses.clear()
+        self._image_acks.clear()
         self._pending_file_timeouts.clear()
         self._pending_file_transfers.clear()
         for cleanup in self._outgoing_images.values():
@@ -351,11 +354,20 @@ class SimplexAdapter(BasePlatformAdapter):
     async def _handle_event(self, event: dict) -> None:
         # Usually {"corrId": ..., "resp": {"type": ...}}, but some daemons put the
         # response fields at top level — normalize both.
-        resp = event.get("resp") if isinstance(event.get("resp"), dict) else event
+        resp = event.get("resp")
+        if not isinstance(resp, dict):
+            resp = event
         corr_id = event.get("corrId")
         if corr_id and corr_id in self._pending_responses:
             fut = self._pending_responses.pop(corr_id)
+            cleanup = self._image_acks.pop(corr_id, None)
             if not fut.done():
+                # The next buffered event can complete XFTP before the sender resumes.
+                if cleanup is not None and (key := _pending_send_key(resp)):
+                    self._release_image(key)
+                    timer = asyncio.get_running_loop().call_later(_OUTGOING_IMAGE_TTL, self._release_image, key)
+                    cleanup.callback(timer.cancel)
+                    self._outgoing_images[key] = cleanup.pop_all()
                 fut.set_result(resp)
             return
         if corr_id and isinstance(corr_id, str) and corr_id.startswith(_CORR_PREFIX):
@@ -525,7 +537,11 @@ class SimplexAdapter(BasePlatformAdapter):
     async def _on_send_finished(self, resp: dict) -> None:
         item = _as_dict(resp.get("chatItem"))
         file_id, _, _ = _file_transfer_details(resp)
-        if file_id is not None and (cleanup := self._outgoing_images.pop(_file_key(item, file_id), None)):
+        if file_id is not None:
+            self._release_image(_file_key(item, file_id))
+
+    def _release_image(self, key: str) -> None:
+        if cleanup := self._outgoing_images.pop(key, None):
             cleanup.close()
 
     _EVENT_HANDLERS = {
@@ -691,7 +707,8 @@ class SimplexAdapter(BasePlatformAdapter):
             return False
         return True
 
-    async def _send_command(self, command: str, timeout: float = 30.0) -> Optional[dict]:
+    async def _send_command(self, command: str, timeout: float = 30.0, *,
+                            image_cleanup: Optional[contextlib.ExitStack] = None) -> Optional[dict]:
         ws = self._ws
         if not ws:
             logger.warning("SimpleX: command sent but WebSocket not connected")
@@ -700,6 +717,8 @@ class SimplexAdapter(BasePlatformAdapter):
         corr_id = self._make_corr_id()
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         self._pending_responses[corr_id] = fut
+        if image_cleanup is not None:
+            self._image_acks[corr_id] = image_cleanup
         try:
             await ws.send(json.dumps({"corrId": corr_id, "cmd": command}))
             return await asyncio.wait_for(fut, timeout=timeout)
@@ -707,7 +726,9 @@ class SimplexAdapter(BasePlatformAdapter):
             logger.warning("SimpleX: command timed out: %s", command[:50])
         except Exception as e:
             logger.warning("SimpleX: command failed: %s — %s", command[:50], e)
-        self._pending_responses.pop(corr_id, None)
+        finally:
+            self._pending_responses.pop(corr_id, None)
+            self._image_acks.pop(corr_id, None)
         return None
 
     async def _send_fire_and_forget(self, command: str) -> bool:
@@ -715,9 +736,10 @@ class SimplexAdapter(BasePlatformAdapter):
         returns whether the WebSocket write succeeded."""
         return await self._send_ws({"corrId": self._make_corr_id(), "cmd": command})
 
-    async def _send_items(self, chat_id: str, items: list, error: str) -> SendResult:
+    async def _send_items(self, chat_id: str, items: list, error: str, *,
+                          image_cleanup: Optional[contextlib.ExitStack] = None) -> SendResult:
         """Send a structured ``/_send`` payload and await the reply."""
-        result = await self._send_command(_send_cmd(chat_id, items))
+        result = await self._send_command(_send_cmd(chat_id, items), image_cleanup=image_cleanup)
         return SendResult(success=True, raw_response=result) if result is not None else SendResult(success=False, error=error)
 
     async def send(
@@ -847,11 +869,11 @@ class SimplexAdapter(BasePlatformAdapter):
         with contextlib.ExitStack() as cleanup:
             if png_path != file_path:
                 cleanup.callback(Path(png_path).unlink, missing_ok=True)
+                if len(self._image_acks) + len(self._outgoing_images) >= self._max_pending_files:
+                    return SendResult(success=False, error="Too many pending image transfers")
             item = {"filePath": png_path, "msgContent": {"type": "image", "image": thumb_uri, "text": caption or ""}}
-            result = await self._send_items(chat_id, [item], "Failed to send image")
-            if png_path != file_path and result.success and (key := _pending_send_key(_as_dict(result.raw_response))):
-                self._outgoing_images[key] = cleanup.pop_all()
-            return result
+            return await self._send_items(chat_id, [item], "Failed to send image",
+                                          image_cleanup=cleanup if png_path != file_path else None)
 
     async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None,
                               reply_to: Optional[str] = None, **kwargs) -> SendResult:

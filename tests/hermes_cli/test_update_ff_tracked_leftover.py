@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 import hermes_cli.main as cli_main
-from hermes_cli import update_cmd, update_cmd_git, update_cmd_stash, update_custody
+from hermes_cli import update_cmd, update_cmd_git, update_custody
 
 _TRACKED = "plugin-catalog/board-insights.yaml"
 _QUOTED = "plugin-catalog/böard insights.yaml"  # git quotes it in plain --name-only output
@@ -27,11 +27,12 @@ def _git(cwd, *args):
     ).stdout
 
 
-@pytest.mark.parametrize("release", [False, True])
-def test_update_refuses_ignored_file_in_incoming_tree(tmp_path, monkeypatch, release):
+@pytest.mark.parametrize("route", ["fast-forward", "release", "diverged"])
+def test_update_refuses_ignored_file_in_incoming_tree(tmp_path, monkeypatch, capsys, route):
     repo = tmp_path / "repo"
     _git(tmp_path, "init", "-q", "-b", "main", str(repo))
-    (repo / ".gitignore").write_bytes(b"cache/\n")
+    ignore = repo / ".gitignore"
+    ignore.write_bytes(b"" if route == "diverged" else b"cache/\n")
     _git(repo, "add", ".gitignore")
     _git(repo, "commit", "-qm", "ignore cache")
     old = _git(repo, "rev-parse", "HEAD").strip()
@@ -41,19 +42,31 @@ def test_update_refuses_ignored_file_in_incoming_tree(tmp_path, monkeypatch, rel
     _git(repo, "add", "-f", "cache/local notes")
     _git(repo, "commit", "-qm", "track notes")
     new = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "update-ref", "refs/remotes/origin/main", new)
     _git(repo, "reset", "--hard", old)
+    if route == "diverged":
+        _git(repo, "commit", "-qm", "local history", "--allow-empty")
+        old = _git(repo, "rev-parse", "HEAD").strip()
+        ignore.write_bytes(b"cache/\n")
     path.parent.mkdir(exist_ok=True)
     path.write_bytes(b"private")
     monkeypatch.setattr(cli_main, "PROJECT_ROOT", repo)
 
-    with pytest.raises(OSError, match="ignored file"):
-        update_cmd_stash._check_ignored_collisions(["git"], repo, new)
-    with pytest.raises((SystemExit, subprocess.CalledProcessError)):
-        update_cmd._move_checkout_to(["git"], "main", new if release else "origin/main", new, old)
+    target = new if route == "release" else "origin/main"
+    plan = update_cmd._prepare_checkout_for_update(
+        ["git"], "main", "main", is_fork=False, assume_yes=True, gateway_mode=False,
+        gw_input_fn=None, switch_branch=False, target_ref=target, _windows_gateway_resume=None)
+    if route == "diverged":
+        assert plan.auto_stash_ref and ignore.read_bytes() == b""
+        assert _git(repo, "ls-files", "--others", "--exclude-standard").strip() == "cache/local notes"
+    with pytest.raises(SystemExit) as stopped:
+        update_cmd._pull_updates(
+            ["git"], "main", plan.auto_stash_ref, prompt_for_restore=False, gw_input_fn=None,
+            discard_local_changes=False, keep_stash=False, target_ref=target)
+    assert stopped.value.code == 1
+    assert "cache/local notes" in capsys.readouterr().out
     assert path.read_bytes() == b"private"
     assert _git(repo, "rev-parse", "HEAD").strip() == old
-    path.rename(path.with_name("unrelated"))
-    update_cmd_stash._check_ignored_collisions(["git"], repo, new)
 
 
 def _checkout(tmp_path, old_bytes: bytes, new_bytes: bytes, tracked_name: str = _TRACKED):

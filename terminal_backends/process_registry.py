@@ -41,8 +41,7 @@ from terminal_backends.process_registry_ownership import ProcessOwnershipMixin
 from terminal_backends.process_registry_termination import ProcessTerminationMixin
 from terminal_backends.process_registry_results import (
     completion_handoff, continued_result, load_completed_results, output_tail, save_completed_result)
-from terminal_backends.process_registry_env_log import (
-    fallback_exit_code, log_delta_command, parse_log_delta_reply, unreachable_tick)
+from terminal_backends.process_registry_env_log import poll_log_pages
 from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
 from terminal_backends.process_registry_wait import ProcessLingerMixin, max_wait_timeout
 from tools.process_registry_stdin import send_pty_eof, write_pty
@@ -391,7 +390,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         with suppress(Exception):
             sink(session, chunk)
 
-    def _check_watch_patterns(self, session: ProcessSession, new_text: str) -> None:
+    def _check_watch_patterns(self, session: ProcessSession, new_text: str, prefix: str = "") -> None:
         """Scan a freshly-read chunk for watch patterns and queue notifications.
         Per-session rate limiting (see WATCH_* constants): one match per cooldown
         window, a match inside the window is one strike, WATCH_STRIKE_LIMIT consecutive
@@ -403,9 +402,16 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # avoids stale notifications minutes after the process ended.
         if session.exited:
             return
-        hits = [  # (first matching pattern, line) — one match per line
-            (next(p for p in session.watch_patterns if p in line), line.rstrip())
-            for line in new_text.splitlines() if any(p in line for p in session.watch_patterns)]
+        hits = []
+        old = len(prefix)
+        for line in (prefix + new_text).splitlines(keepends=True):
+            # Only matches ending in fresh text count, even for shorter patterns in the overlap.
+            content = line.rstrip("\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+            for pattern in session.watch_patterns:
+                if content.find(pattern, max(0, old - len(pattern) + 1)) >= 0:
+                    hits.append((pattern, content.rstrip()))
+                    break
+            old = max(0, old - len(line))
         if not hits:
             return
         matched_pattern = hits[0][0]
@@ -1014,42 +1020,26 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
         Poll every two seconds, draining additional pages immediately while behind.
         Each read also reports status so no separate liveness probe is needed."""
-        q = shlex.quote
-        prev_output_bytes = 0  # byte offset already read from the log (bytes, not chars: the shell counts bytes)
-        more = False
-        while not session.exited:
-            if not more:
-                time.sleep(2)
-            more = False
-            try:
-                result = env.execute(  # new bytes + status; absolute paths: "/" survives the job deleting its cwd
-                    log_delta_command(q(log_path), prev_output_bytes, q(pid_path), q(exit_path)), cwd="/", timeout=10)
-                if unreachable_tick(env, result, session):  # the poll never reached the process: not an exit
-                    continue
-                reply = parse_log_delta_reply(result.get("output", ""))
-                delta = reply.delta if reply else ""
-                if reply:
-                    if reply.offset < prev_output_bytes:  # log rotated/truncated: what we hold no longer lines up
-                        with session._lock:
-                            if session.exited:
-                                return
-                            session.output_buffer = ""
-                            session._scrubber.flush()  # with any value prefix held back from the old log
-                    prev_output_bytes = reply.size
-                    more = reply.more
-                if delta:
-                    self._ingest_output(session, delta, unless_exited=True)
-
-                # Unreadable reply: separate liveness and exit-code reads, as before the combined read.
-                exit_code = reply.exit_code if reply else fallback_exit_code(env, q(pid_path), q(exit_path))
-                if exit_code is not None:
-                    self._finish_exited(session, exit_code)
+        prev_output_bytes, prefix = 0, ""
+        try:
+            for reply in poll_log_pages(session, env, log_path, pid_path, exit_path):
+                if reply.offset < prev_output_bytes:  # rotation invalidates all matching context
+                    with session._lock:
+                        if session.exited:
+                            return
+                        session.output_buffer = prefix = ""
+                        session._scrubber.flush()
+                prev_output_bytes = reply.size
+                if reply.delta:
+                    self._ingest_output(session, reply.delta, unless_exited=True, watch_prefix=prefix)
+                overlap = max(map(len, session.watch_patterns), default=1) - 1
+                prefix = (prefix + reply.delta)[-overlap:] if reply.more and overlap > 0 else ""
+                if reply.exit_code is not None:
+                    self._finish_exited(session, reply.exit_code)
                     return
-            except Exception:
-                # Environment might be gone (sandbox reaped, etc.). A kill that already
-                # settled the session keeps its result.
-                self._finish_exited(session, -1, reason="lost", source="backend_lost")
-                return
+        except Exception:
+            # A kill that already settled the session keeps its result.
+            self._finish_exited(session, -1, reason="lost", source="backend_lost")
 
     def _pty_reader_loop(self, session: ProcessSession):
         """Background thread: read output from a PTY process."""
@@ -1102,14 +1092,15 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             session, decoder, ingest, "PTY",
             pty.wait, lambda: pty.exitstatus if hasattr(pty, 'exitstatus') else -1)
 
-    def _ingest_output(self, session: ProcessSession, text: str, *, unless_exited: bool = False) -> None:
+    def _ingest_output(self, session: ProcessSession, text: str, *, unless_exited: bool = False,
+                       watch_prefix: str = "") -> None:
         """Buffer a freshly-read chunk, then scan watch patterns and stream it live.
         ``unless_exited`` drops the chunk once the session has exited (atomically with a kill)."""
         if not unless_exited:
             session.append_output(text)
         elif not session.append_output_if_running(text):
             return
-        self._check_watch_patterns(session, text)
+        self._check_watch_patterns(session, text, watch_prefix)
         self._emit_output(session, text)
 
     def _finish_exited(self, session: ProcessSession, exit_code, reason: str = "exited", source: str = "") -> bool:
