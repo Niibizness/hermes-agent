@@ -1137,7 +1137,7 @@ class _CodexResponseAssembler:
                 self.terminal_status = rstatus
             if event_type == "response.incomplete":
                 self.terminal_incomplete_details = _event_field(resp_obj, "incomplete_details")
-            elif event_type == "response.failed":
+            elif event_type in {"response.failed", "response.cancelled"}:
                 self.terminal_error = _event_field(resp_obj, "error")
         self.saw_response_completed = self.saw_response_completed or event_type == "response.completed"
         return True

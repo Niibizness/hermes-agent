@@ -12,11 +12,12 @@ CLAUDE_CONFIG_DIR holds the Claude Code login that ``load_pool("anthropic")`` se
 from __future__ import annotations
 
 import json
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from agent.credential_pool import CredentialPool, load_pool
+from agent.credential_pool import STATUS_EXHAUSTED, CredentialPool, PooledCredential, load_pool
 from hermes_cli import runtime_provider as rp
 
 GW_URL = "https://gw.example.test/anthropic"
@@ -65,6 +66,24 @@ def _agent_after_fallback(runtime, fallback_pool):
 def _fallback_pools():
     """A cross-provider fallback's pool, and a same-provider (anthropic) fallback's whole pool."""
     return {"cross-provider": CredentialPool("openrouter", []), "same-provider": load_pool("anthropic")}
+
+
+def test_missing_pool_waits_for_primary_reset(home):
+    endpoint = "https://openrouter.ai/api/v1"
+    row = PooledCredential(
+        provider="openrouter", id="primary", label="primary", auth_type="api_key", priority=0,
+        source="manual", access_token=ENTRY_KEY, base_url=endpoint, last_status=STATUS_EXHAUSTED,
+        last_status_at=time.time(), last_error_code=429, last_error_reset_at=time.time() + 3600,
+    )
+    pool = CredentialPool("openrouter", [row])
+    agent = _agent_after_fallback({
+        "provider": "openrouter", "base_url": endpoint, "api_key": ENTRY_KEY,
+        "api_mode": "chat_completions", "credential_pool": pool,
+    }, None)
+    with patch("agent.credential_pool.load_pool", return_value=pool) as load:
+        assert not agent._restore_primary_runtime()
+    load.assert_called_once_with("openrouter")
+    assert agent._fallback_activated and agent._credential_pool is None
 
 
 @pytest.mark.parametrize("fallback", ["cross-provider", "same-provider"])

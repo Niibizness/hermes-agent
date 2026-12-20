@@ -3500,19 +3500,19 @@ def _prepare_same_provider_retry(
     final_model: Optional[str], messages: list, temperature: Optional[float],
     max_tokens: Optional[int], tools: Optional[list], effective_timeout: float,
     effective_extra_body: dict, reasoning_config: Optional[dict], async_mode: bool,
-    extra_headers: Optional[dict[str, str]] = None, repairs: tuple = (),
+    extra_headers: Optional[dict[str, str]] = None, repairs: tuple = (), bound_loop: Any = None,
 ) -> tuple[Any, dict[str, Any], str]:
     """Rebuild (client, request kwargs, provider) for a same-provider retry after credential recovery. ``repairs``: the
     parameter rungs' strips the failed request already carried, re-applied so a stripped field stays stripped."""
     if task == "vision":
         effective_provider, retry_client, retry_model = resolve_vision_provider_client(
             provider=resolved_provider, model=final_model, base_url=resolved_base_url,
-            api_key=resolved_api_key, async_mode=async_mode,
+            api_key=resolved_api_key, async_mode=async_mode, bound_loop=bound_loop,
         )
     else:
         retry_client, retry_model = _get_cached_client(
             resolved_provider, resolved_model, async_mode=async_mode, base_url=resolved_base_url,
-            api_key=resolved_api_key, api_mode=resolved_api_mode, main_runtime=main_runtime, task=task,
+            api_key=resolved_api_key, api_mode=resolved_api_mode, main_runtime=main_runtime, task=task, bound_loop=bound_loop,
         )
         effective_provider = _effective_provider_for_client(retry_client, resolved_provider)
     if retry_client is None:
@@ -3557,7 +3557,8 @@ def _retry_same_provider_sync(*, resolved_provider: str, resolved_api_mode: Opti
 
 async def _retry_same_provider_async(*, resolved_provider: str, resolved_api_mode: Optional[str], task: Optional[str], **prep) -> Any:
     import asyncio
-    retry_client, retry_kwargs, provider = _prepare_same_provider_retry(
+    retry_client, retry_kwargs, provider = await asyncio.to_thread(
+        _prepare_same_provider_retry, bound_loop=asyncio.get_running_loop(),
         task=task, resolved_provider=resolved_provider, resolved_api_mode=resolved_api_mode, async_mode=True, **prep,
     )
     async def _send() -> Any:
@@ -3845,12 +3846,13 @@ def _plan_fallback_auth_retry(
     refresh_kwargs = {"failed_api_key": failed_api_key} if fb_provider == "anthropic" else {}
     if fb_provider not in {"auto", "", None} and (yield from _recovery_io(
             async_mode, _refresh_provider_credentials, fb_provider, **refresh_kwargs)):
-        retry_client, retry_model = _get_cached_client(
-            fb_provider, destination.model, **({"async_mode": True} if async_mode else {}),
+        retry_client, retry_model = yield from _recovery_io(
+            async_mode, _get_cached_client, fb_provider, destination.model,
+            **({"async_mode": True, "bound_loop": _current_event_loop()} if async_mode else {}),
             base_url=destination.base_url or None, api_mode=destination.api_mode,
         )
         if retry_client is not None:
-            retry_destination, retry_kwargs = rebuild(fb_provider, retry_client, retry_model)
+            retry_destination, retry_kwargs = yield from _recovery_io(async_mode, rebuild, fb_provider, retry_client, retry_model)
             return fb_provider, (retry_client, retry_kwargs, retry_destination)
     return fb_provider, None
 
@@ -5412,7 +5414,7 @@ _ZAI_OPENAI_VISION_URLS = ("https://open.bigmodel.cn/api/paas/v4", "https://api.
 def resolve_vision_provider_client(
     provider: Optional[str] = None, model: Optional[str] = None, *, base_url: Optional[str] = None,
     api_key: Optional[str] = None, async_mode: bool = False,
-    main_runtime: Optional[dict[str, Any]] = None,
+    main_runtime: Optional[dict[str, Any]] = None, bound_loop: Any = None,
 ) -> tuple[Optional[str], Optional[Any], Optional[str]]:
     """Resolve the client actually used for vision tasks.
 
@@ -5443,13 +5445,13 @@ def resolve_vision_provider_client(
             client, final_model = _get_cached_client(
                 requested, resolved_model, async_mode, base_url=_zai_url,
                 api_key=resolved_api_key or None, api_mode="chat_completions", main_runtime=runtime,
-                is_vision=True,
+                is_vision=True, bound_loop=bound_loop,
             )
             if client is not None:
                 return _finalize_vision_client(requested, client, final_model, resolved_model, async_mode)
         # Fallback: try without explicit base_url (old behavior)
     client, final_model = _get_cached_client(
-        raw_requested, resolved_model, async_mode, api_mode=resolved_api_mode, main_runtime=runtime, is_vision=True,
+        raw_requested, resolved_model, async_mode, api_mode=resolved_api_mode, main_runtime=runtime, is_vision=True, bound_loop=bound_loop,
     )
     return requested, client, (final_model if client is not None else None)
 
@@ -5737,16 +5739,12 @@ def _compat_model(client: Any, model: Optional[str], cached_default: Optional[st
 def _get_cached_client(
     provider: str, model: str | None = None, async_mode: bool = False, base_url: str | None = None,
     api_key: str | None = None, api_mode: str | None = None, main_runtime: Optional[dict[str, Any]] = None,
-    is_vision: bool = False, task: Optional[str] = None,
+    is_vision: bool = False, task: Optional[str] = None, bound_loop: Any = None,
 ) -> tuple[Optional[Any], Optional[str]]:
     """Get or create a cached client for the given provider.
 
-    Async clients bind to the loop they were created on, so every async hit validates the cached
-    loop is the current, open loop; stale entries are replaced in place (bounded, no cross-loop reuse).
-
-    This keeps cache size bounded to one entry per unique provider config, preventing the fd-exhaustion that
-    previously occurred in long-running gateways where recycled worker threads created unbounded entries
-    (#10200).
+    Async recovery workers pass the caller's loop explicitly. Replace stale entries in place
+    to keep one entry per provider config across recycled gateway threads (#10200).
     """
     # A bare llama.cpp alias keys on the live local endpoint: a restarted server (new port/key)
     # must not be served the old client, and a stopped one resolves to nothing, not a cloud client.
@@ -5756,7 +5754,7 @@ def _get_cached_client(
         if not local[0]:
             return None, None
         base_url, api_key = local
-    current_loop = _current_event_loop() if async_mode else None
+    current_loop = (bound_loop or _current_event_loop()) if async_mode else None
     runtime = _normalize_main_runtime(main_runtime)
     cache_key = _client_cache_key(
         provider, async_mode=async_mode, base_url=base_url, api_key=api_key, api_mode=api_mode,
@@ -7634,19 +7632,19 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
         if reason == "payment error" and _custom_health_base_url(resolved_provider, route.base_info)
         else None
     )
-    fb_client, fb_model, fb_label = _try_configured_fallback_chain(
+    fb_client, fb_model, fb_label = yield from _recovery_io(route.async_mode, _try_configured_fallback_chain,
         task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
         failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
     if fb_client is None and is_auto:
-        fb_client, fb_model, fb_label = _try_main_fallback_chain(
+        fb_client, fb_model, fb_label = yield from _recovery_io(route.async_mode, _try_main_fallback_chain,
             task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
             failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
         if fb_client is None:
-            fb_client, fb_model, fb_label = _try_payment_fallback(
+            fb_client, fb_model, fb_label = yield from _recovery_io(route.async_mode, _try_payment_fallback,
                 resolved_provider, task, reason=reason, failed_base_url=route.base_info,
                 failure_scope=_chain_failure_scope, main_runtime=route.main_runtime)
     elif fb_client is None and not explicit_auth_with_task_chain:
-        fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
+        fb_client, fb_model, fb_label = yield from _recovery_io(route.async_mode, _try_main_agent_model_fallback,
             resolved_provider, task, reason=reason, failed_model=_chain_failed_model,
             failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
     # Ordered walk: a candidate that returns None was quarantined (dead credential or a capacity error such as
@@ -7668,7 +7666,7 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
                 route.route_info.update(failed_model=route.final_model or "", failure=f"{reason}: {first_err}",
                                         fallback_label=fb_label)
             return fb_resp
-        fb_client, fb_model, fb_label = _next_fallback_after_quarantine(
+        fb_client, fb_model, fb_label = yield from _recovery_io(route.async_mode, _next_fallback_after_quarantine,
             task, resolved_provider, is_auto, route, _chain_failed_model, _chain_failure_scope,
             task_chain_only=explicit_auth_with_task_chain, skip_lanes=tried_lanes)
     # All fallback layers exhausted: one user-visible warning (#26882), then the caller re-raises.

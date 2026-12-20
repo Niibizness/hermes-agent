@@ -1589,7 +1589,6 @@ class TestCodexValidateResponse:
     def test_none_response(self, transport):
         assert transport.validate_response(None) is False
 
-
     def test_valid_output(self, transport):
         r = SimpleNamespace(output=[{"type": "message", "content": []}])
         assert transport.validate_response(r) is True
@@ -1598,9 +1597,6 @@ class TestCodexValidateResponse:
     def test_partial_output_cannot_override_failure(self, transport, status):
         response = SimpleNamespace(status=status, output=[{"type": "message"}], output_text="partial")
         assert transport.validate_response(response) is False
-
-
-
 
     @pytest.mark.parametrize("reason", ["max_output_tokens", "length", "", None])
     def test_empty_output_other_incomplete_reasons_remain_invalid(self, transport, reason):
@@ -1617,9 +1613,6 @@ class TestCodexMapFinishReason:
 
     def test_completed(self, transport):
         assert transport.map_finish_reason("completed") == "stop"
-
-
-
 
 
 class TestCodexNormalizeResponse:

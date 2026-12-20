@@ -104,14 +104,24 @@ def test_terminal_frame_supplies_missing_status_after_partial_output(status):
 
 
 def test_large_streamed_arguments_preserve_initial_fragment_and_done_override():
+    copied = 0
+
+    class Fragment(str):
+        # Count prefix copies during concatenation without timing a busy CI worker.
+        def __radd__(self, prefix):
+            nonlocal copied
+            copied += len(prefix)
+            return prefix + str(self)
+
     events = _stream_completed_without_done()
     events[1].item.arguments = '{"text":"'
     events[2:-1] = [
         {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": part}
-        for part in ["abc"] * 4096 + ['"}']
+        for part in [Fragment("abc")] * 4096 + ['"}']
     ]
     final = _consume_codex_event_stream(events, model="gpt-test")
     assert final.output[0].arguments == '{"text":"' + "abc" * 4096 + '"}'
+    assert copied <= 2 * len(final.output[0].arguments)
     events.insert(-1, {"type": "response.function_call_arguments.done", "item_id": "fc_1", "arguments": "{}"})
     assert _consume_codex_event_stream(events, model="gpt-test").output[0].arguments == "{}"
 

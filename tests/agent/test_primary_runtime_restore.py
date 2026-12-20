@@ -15,6 +15,7 @@ import pytest
 from unittest.mock import MagicMock, patch
 
 
+from agent.credential_pool import CredentialPool
 from run_agent import AIAgent
 
 
@@ -37,6 +38,7 @@ def _make_agent(
     provider="custom",
     base_url="https://my-llm.example.com/v1",
     request_overrides=None,
+    credential_pool=None,
 ):
     """Create a minimal AIAgent with optional fallback config."""
     with (
@@ -63,6 +65,7 @@ def _make_agent(
             skip_memory=True,
             fallback_model=fallback_model,
             request_overrides=dict(request_overrides or {}),
+            credential_pool=credential_pool,
         )
         agent.client = MagicMock()
         return agent
@@ -87,6 +90,22 @@ def _mock_resolve(base_url="https://openrouter.ai/api/v1", api_key="fallback-key
 # =============================================================================
 
 class TestRestorePrimaryRuntime:
+    def test_live_reasoning_survives_multiple_fallbacks(self):
+        agent = _make_agent(fallback_model=[
+            {"provider": "openrouter", "model": "anthropic/claude-sonnet-4"},
+            {"provider": "deepseek", "model": "deepseek-chat"},
+        ])
+        agent.reasoning_config = {"effort": "medium"}
+        with patch("agent.auxiliary_client.resolve_provider_client", side_effect=[
+            (_mock_resolve(), None), (_mock_resolve("https://api.deepseek.com/v1"), None),
+        ]):
+            assert agent._try_activate_fallback()
+            agent.reasoning_config = {"effort": "high"}
+            assert agent._try_activate_fallback()
+        with patch("agent.process_bootstrap.OpenAI"):
+            assert agent._restore_primary_runtime()
+        assert agent.reasoning_config == {"effort": "medium"}
+
     def test_startup_reasoning_and_capabilities_survive_fallback(self):
         agent = _make_agent()
         assert agent.reasoning_config is None
@@ -351,6 +370,8 @@ class TestRestorePrimaryRuntime:
             base_url="https://api.openai.com/v1",
             fallback_model={"provider": "deepseek", "model": "deepseek-v4-flash"},
         )
+        # A subagent gets its shared pool after construction.
+        agent._credential_pool = CredentialPool("openai-api", [])
         primary_base_url = agent.base_url
         primary_provider = agent.provider
         mock_client = _mock_resolve(base_url="https://api.deepseek.com/v1")
@@ -385,6 +406,7 @@ class TestRestorePrimaryRuntime:
         agent = _make_agent(
             provider="openai-api",
             base_url="https://api.openai.com/v1",
+            credential_pool=CredentialPool("openai-api", []),
         )
         agent._fallback_activated = True
         fallback_pool = MagicMock()
@@ -425,7 +447,8 @@ class TestRestorePrimaryRuntime:
             def select(self, **_kwargs):
                 return _Entry()
 
-        agent = _make_agent(provider="custom", base_url="https://my-llm.example.com/v1")
+        agent = _make_agent(provider="custom", base_url="https://my-llm.example.com/v1",
+                            credential_pool=CredentialPool("custom", []))
         agent._fallback_activated = True
         agent._credential_pool = _Pool()
         agent._swap_credential = MagicMock()
@@ -476,6 +499,7 @@ class TestRestorePrimaryRuntime:
             agent = _make_agent(
                 provider="custom:gemini-no-filter",
                 base_url="https://generativelanguage.googleapis.com/v1beta",
+                credential_pool=primary_pool,
             )
         agent._fallback_activated = True
         agent._credential_pool = fallback_pool
@@ -499,6 +523,7 @@ class TestRestorePrimaryRuntime:
         agent = _make_agent(
             provider="gemini-no-filter",
             base_url="https://fallback.example/v1",
+            credential_pool=CredentialPool("gemini-no-filter", []),
         )
         agent._fallback_activated = True
         agent._credential_pool = pool

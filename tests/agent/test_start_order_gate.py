@@ -16,6 +16,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.waiting import wait_until
+
 
 @pytest.fixture(autouse=True)
 def _isolate_hermes(tmp_path, monkeypatch):
@@ -151,6 +153,37 @@ def test_abandon_during_start_callback_prevents_late_dispatch():
             release.set()
         with pytest.raises(_BatchAbandoned):
             start.result(timeout=5)
+
+
+def test_timed_out_start_callback_cannot_invoke_or_publish_again(monkeypatch):
+    import agent.tool_executor as te
+
+    agent = _make_agent(monkeypatch)
+    monkeypatch.setattr(te, "_resolve_concurrent_tool_timeout", lambda: 2.5)
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_start(*args):
+        entered.set()
+        release.wait(30)
+
+    agent.tool_start_callback = blocked_start
+    agent._tool_guardrails = MagicMock()
+    agent._invoke_tool = MagicMock(return_value="late")
+    post = MagicMock()
+    monkeypatch.setattr(te._ToolCallRef, "emit_post", post)
+    messages = []
+    try:
+        msg = _FakeAssistantMsg([_FakeToolCall("write_file", "tc_write")])
+        agent._execute_tool_calls_concurrent(msg, messages, "task")
+        assert entered.is_set()
+    finally:
+        release.set()
+    wait_until(lambda: not agent._tool_worker_threads, what="abandoned worker exited")
+    agent._invoke_tool.assert_not_called()
+    post.assert_called_once()
+    assert post.call_args.kwargs["status"] == "timeout"
+    (result,) = [m for m in messages if m.get("tool_call_id") == "tc_write"]
+    assert "timed out" in result["content"]
 
 
 def test_wedged_dispatch_does_not_starve_later_tools(monkeypatch):

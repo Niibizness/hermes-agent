@@ -1299,9 +1299,7 @@ class _StartOrderGate:
     def begin_in_order(self, order: int, callback=None, *, tool_name: str = "") -> bool:
         """Wait for ``order``, run ``callback``, advance. Returns False if abandoned."""
         with self._condition:
-            # Bounded wait so one wedged dispatch can't starve later-ordered workers; on
-            # expiry proceed out of order (interleaved prompts beat starvation). ``>=`` (not
-            # ``==``) releases every skipped worker at once; abandoned short-circuits.
+            # A stalled dispatch may lose its turn. >= also releases workers skipped on timeout.
             in_order = self._condition.wait_for(
                 lambda: self._next_order >= order or self.abandoned.is_set(), timeout=self._timeout,
             )
@@ -1365,14 +1363,15 @@ class _ConcurrentBatch:
         return self.deadline is not None and time.monotonic() >= self.deadline + self.authorization_gate.excluded_seconds()
 
     def _begin_before_deadline(self, index: int, start_gate: _WorkerStartOnce):
-        """``start_gate.advance`` that refuses a dispatch once the deadline passed: the turn thread may be
-        inside ``on_progress`` then, so a worker freed meanwhile must not start a queued call."""
-        def begin(callback=None):
+        """Check the deadline even while the turn thread is busy in ``on_progress``."""
+        def begin(callback: Callable[[], None] | None = None):
             self.admissions[index].set()  # every path reaches here after before_call decided
+            if callback is None:
+                return start_gate.advance()
             def checked():
                 self._check_deadline(index)
                 callback()
-            start_gate.advance(None if callback is None else checked)
+            start_gate.advance(checked)
         return begin
 
     def _check_deadline(self, index: int) -> None:

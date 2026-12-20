@@ -133,6 +133,55 @@ def test_async_credential_recovery_preserves_context_off_loop(monkeypatch, herme
     assert all(tid != threading.get_ident() and value == "owning-profile" for tid, value in calls)
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_async_refresh_rebuilds_off_loop_and_reuses_client_on_owner_loop(monkeypatch, hermetic, fallback):
+    marker = ContextVar("marker")
+    calls = []
+    endpoint = "https://api.anthropic.com"
+    fresh = _FakeClient()
+    fresh.base_url = endpoint
+
+    def resolve(provider, model, async_mode, **kwargs):
+        calls.append((provider, async_mode, threading.get_ident(), marker.get()))
+        return fresh, model
+
+    async def send(client, *args, **kwargs):
+        assert client is fresh
+        return "ok"
+
+    monkeypatch.setattr(aux, "_client_cache", {})
+    monkeypatch.setattr(aux, "resolve_provider_client", resolve)
+    monkeypatch.setattr(aux, "_refresh_provider_credentials", lambda *a, **kw: True)
+    monkeypatch.setattr(aux, "_relay_async_completion", send)
+    monkeypatch.setattr(aux, "_validate_llm_response", lambda response, task: response)
+
+    async def run():
+        marker.set("owning-profile")
+        if fallback:
+            dest = aux._FallbackDestination("anthropic", endpoint, None, AUX_MODEL)
+            ladder = aux._plan_fallback_auth_retry(dest, lambda *args: (dest, {}), async_mode=True)
+            _, retry = await aux._drive_ladder_async(ladder, lambda step: pytest.fail("unexpected request"))
+            assert retry[0] is fresh
+        else:
+            async def perform(step):
+                provider, model, repairs = step.args
+                return await aux._retry_same_provider_async(
+                    task="compression", resolved_provider=provider, resolved_model=model, repairs=repairs,
+                    resolved_base_url=endpoint, resolved_api_key=None, resolved_api_mode=None, main_runtime=None,
+                    final_model=model, messages=[], temperature=None, max_tokens=None, tools=None,
+                    effective_timeout=10, effective_extra_body={}, reasoning_config=None)
+
+            assert await aux._drive_ladder_async(_ladder(endpoint, "anthropic", async_mode=True), perform) == "ok"
+        cached, _ = aux._get_cached_client("anthropic", AUX_MODEL, async_mode=True, base_url=endpoint,
+                                           task=None if fallback else "compression")
+        assert cached is fresh
+
+    asyncio.run(run())
+    (call,) = calls
+    assert call[:2] == ("anthropic", True)
+    assert call[2] != threading.get_ident() and call[3] == "owning-profile"
+
+
 @pytest.mark.parametrize(
     "rung,retry_succeeds",
     [("nous", False), ("nous", True), ("provider_credential", False)],

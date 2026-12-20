@@ -106,6 +106,7 @@ def _make_agent(fallback_model=None):
             api_key="test-key-12345678",
             base_url="https://my-llm.example.com/v1",
             provider="custom",
+            credential_pool=CredentialPool("custom", []),
             quiet_mode=True,
             skip_context_files=True,
             skip_memory=True,

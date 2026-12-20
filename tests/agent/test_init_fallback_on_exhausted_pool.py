@@ -402,6 +402,8 @@ def test_init_fallback_rung_keeps_its_explicit_key_and_own_timeout(tmp_path, mon
         assert timeout == 300
         assert agent._credential_pool is None
         assert restore_primary_runtime(agent) is True
+        assert agent._credential_pool is None
+        assert agent._credential_pool_entry_id is None
     assert (agent.provider, agent.api_key) == (rung, explicit)
 
 

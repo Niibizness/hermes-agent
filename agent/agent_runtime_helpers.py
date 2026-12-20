@@ -14,6 +14,7 @@ import threading
 import time
 import hermes_time
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from hermes_cli.runtime_provider_missing_key import NO_KEY_PLACEHOLDER
@@ -839,7 +840,7 @@ def _primary_reset_gate_blocks(agent, rt, primary_provider, primary_runtime_base
     prefetched_pool, prefetched = None, False
     try:
         pool = getattr(agent, "_credential_pool", None)
-        if not matches_primary(pool):
+        if pool is None or not matches_primary(pool):
             prefetched_pool = pool = load_primary_pool()
             prefetched = True
         primary_model = str(rt.get("model") or "").strip()
@@ -874,8 +875,7 @@ def _rebind_primary_credential_pool(agent, primary_provider, primary_model, matc
     401/429: reload the primary pool, else clear it. The snapshot api_key may be stale after rotation;
     re-select the best entry serving the snapshot's base_url, else keep the snapshot key (as rotation does)."""
     pool = getattr(agent, "_credential_pool", None)
-    pool_provider = str(getattr(pool, "provider", "") or "").strip().lower()
-    if pool is None or (pool_provider and not matches_primary(pool)):
+    if pool is None or not matches_primary(pool):
         agent._credential_pool = None
         try:
             # Reuse the pool the reset-aware gate already loaded (avoids a second auth.json read).
@@ -890,9 +890,6 @@ def _rebind_primary_credential_pool(agent, primary_provider, primary_model, matc
     if entry is None or not (getattr(entry, "runtime_api_key", None) or getattr(entry, "access_token", "")):
         return
     if matches_primary(entry):
-        # _swap_credential rebuilds the client and reapplies base-url-scoped headers.
-        # ``_swap_credential`` rebuilds the OpenAI/Anthropic client, reapplies base-url-scoped headers, and
-        # carries the accumulated base_url / OAuth-detection fixes (#33163).
         agent._swap_credential(entry)
         logger.info(
             "Restore re-selected pool entry %s (%s)",
@@ -966,12 +963,16 @@ def restore_primary_runtime(agent) -> bool:
         # that was never verified and re-fail every turn. Stay on the fallback.
         return False
     primary_runtime_base_url = str((rt or {}).get("base_url") or "")
+    pool_bound = (rt or {}).get("credential_pool_bound", True)
 
     def _matches_primary(candidate) -> bool:
-        return snapshot_pool_matches(candidate, rt)
+        return pool_bound and snapshot_pool_matches(candidate, rt)
 
+    @cache  # The Codex reopen probe and reset gate must see the same pool.
     def _load_primary_pool():
         """The primary's pool (entry-scoped for a custom entry); None when absent or provider-mismatched."""
+        if not pool_bound:
+            return None
         from agent.custom_entry_pool import load_runtime_pool
         loaded = load_runtime_pool(primary_provider, primary_runtime_base_url, (rt or {}).get("requested_provider"), rt or {})
         return loaded if loaded is not None and _matches_primary(loaded) else None

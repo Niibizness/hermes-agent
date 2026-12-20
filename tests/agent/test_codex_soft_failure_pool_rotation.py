@@ -10,7 +10,10 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from agent.agent_runtime_helpers import recover_with_credential_pool
+from agent.codex_runtime import _consume_codex_event_stream
 from agent.credential_pool import STATUS_EXHAUSTED, CredentialPool, PooledCredential
 from agent.turn_response_check import retry_invalid_response
 from agent.turn_retry_state import TurnRetryState
@@ -72,18 +75,25 @@ def _soft_failure(code: str, message: str) -> SimpleNamespace:
 
 def _run(agent: _Agent, response: SimpleNamespace):
     return retry_invalid_response(
-        agent, response=response, error_details=["response.status=failed"], _retry=TurnRetryState(),
+        agent, response=response, error_details=[f"response.status={response.status}"], _retry=TurnRetryState(),
         thinking_spinner=None, messages=[], api_messages=[], api_kwargs=None, active_system_prompt=None,
         conversation_history=None, retry_count=0, max_retries=3, compression_attempts=0, api_call_count=1,
         api_request_id="r", api_start_time=0.0, api_duration=0.4, effective_task_id="t", turn_id="turn",
     )
 
 
-def test_quota_soft_failure_rotates_pool_before_provider_fallback():
+@pytest.mark.parametrize("stream_cancelled", [False, True])
+def test_quota_soft_failure_rotates_pool_before_provider_fallback(stream_cancelled):
     pool = CredentialPool("openai-codex", [_entry(0), _entry(1)])
     agent = _Agent(pool)
 
-    verdict = _run(agent, _soft_failure("usage_limit_reached", "You've hit your usage limit. Try again at 3:00 PM."))
+    response = _soft_failure("usage_limit_reached", "You've hit your usage limit. Try again at 3:00 PM.")
+    if stream_cancelled:
+        response = _consume_codex_event_stream([
+            {"type": "response.output_text.delta", "delta": "partial"},
+            {"type": "response.cancelled", "response": {"error": vars(response.error)}},
+        ], model=agent.model)
+    verdict = _run(agent, response)
 
     assert verdict.action == "continue"
     assert agent.swapped_to == ["cred-1"] and agent.api_key == "tok-1-1234567890"

@@ -156,6 +156,13 @@ def _capture_pre_swap_route(agent: Any) -> Optional[dict[str, Any]]:
     except Exception:  # health: allow BLE001 -- no record only loses the rollback, never the bind
         logger.debug("Could not record the pre-swap route", exc_info=True)
         return None
+    primary = getattr(agent, "_primary_runtime", None)
+    if isinstance(primary, dict):
+        # Only the first hop leaves the primary. A session can override reasoning, and
+        # subagents can receive their pool after construction.
+        primary["reasoning_config"] = snapshot["reasoning_config"]
+        if snapshot["credential_pool_bound"]:
+            primary["credential_pool_bound"] = True
     fields = (*_INSTALL_ROLLBACK_FIELDS, *ROUTE_VERDICT_FIELDS)
     return {"snapshot": snapshot, "fields": {name: getattr(agent, name, None) for name in fields}}
 

@@ -49,7 +49,8 @@ def _fallback_agent():
             quiet_mode=True, skip_context_files=True, skip_memory=True, fallback_model=FALLBACK,
         )
     agent.client = MagicMock()
-    agent._primary_runtime = {**agent._primary_runtime, "provider": "openai-codex", "base_url": CODEX_URL}
+    agent._primary_runtime = {**agent._primary_runtime, "provider": "openai-codex", "base_url": CODEX_URL,
+                              "credential_pool_bound": True}
     agent._swap_credential = MagicMock()
     _pin_to_fallback(agent)
     return agent
