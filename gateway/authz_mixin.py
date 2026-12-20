@@ -889,16 +889,24 @@ class GatewayAuthorizationMixin:
             )
         return allowed
 
+    def _admit_inbound_bot_event(self, event, *, executing: bool) -> bool:
+        # Busy follow-ups and native FIFO executions paid on arrival. Relay and webhook
+        # producers commit directly (admit_producer), so execution is their first visit.
+        if getattr(event, "_bot_loop_admitted", False):
+            return True
+        source = event.source
+        if executing and source.platform != Platform.WEBHOOK and not getattr(source, "delivered_via_upstream_relay", False):
+            return True
+        return self._admit_bot_message_for_source(source) and self._admit_bot_chain(event)
+
     def _admit_bot_chain(self, event) -> bool:
         """The chain rules for one admitted inbound message (``BotLoopGuard.chain_admit``), read under the
         transport profile like the budget. A human message resets its conversation's chain; a bot message
         past ``max_hops``, a repeat of the same ask, or a bot answering the reply this bot just gave it
         starts no turn (#137027)."""
-        from gateway.session_ingress import executing_admission
         source = event.source
         is_bot = bool(getattr(source, "is_bot", False))
-        # A committed admission re-enters the handler to execute; ingress already judged that message.
-        if executing_admission.get() or getattr(event, "internal", False) or (
+        if getattr(event, "internal", False) or (
                 not is_bot and not self._bot_loop_guard_instance().tracking_chains):
             return True
         allowed, state = self._under_authorization_profile(source, lambda: self._bot_loop_guard_instance().chain_admit(

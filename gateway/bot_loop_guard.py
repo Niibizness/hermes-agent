@@ -115,6 +115,7 @@ class BotLoopGuard:
         self._clock = clock
         self._lock = threading.Lock()
         self._events: dict[Hashable, deque[float]] = {}
+        self._event_expiry: dict[Hashable, float] = {}
         self._cooldown_until: dict[Hashable, float] = {}
         self._last_sweep = 0.0
         self._chains: dict[Hashable, _Chain] = {}
@@ -156,6 +157,7 @@ class BotLoopGuard:
                 events.clear()
                 return False, "tripped"
             events.append(now)
+            self._event_expiry[conversation] = now + settings.window_seconds
             return True, "ok"
 
     def chain_admit(self, conversation: Hashable, sender: str, text: str, *, is_bot: bool) -> tuple[bool, str]:
@@ -175,9 +177,9 @@ class BotLoopGuard:
                 if chain.held_until is None or now < chain.held_until:
                     return False, "held"
                 chain = None  # the limit reset: this message starts a fresh chain
-            if chain is None or now - chain.updated > settings.cooldown_seconds:
+            if chain is None or now > chain.expires:
                 chain = self._chains[conversation] = _Chain()
-            chain.updated = now
+            chain.expires = now + settings.cooldown_seconds
             ask = (sender, hashlib.sha256(" ".join(str(text or "").split()).encode()).hexdigest())
             if ask in chain.asks:
                 return False, "duplicate"
@@ -221,7 +223,7 @@ class BotLoopGuard:
             chain = self._chains.setdefault(conversation, _Chain())
             chain.held = True
             chain.held_until = None if seconds is None else now + seconds
-            chain.updated = now
+            chain.expires = chain.held_until or now
 
     def release(self, conversation: Hashable) -> None:
         """A turn in ``conversation`` succeeded, so the account works again: end any hold. A human
@@ -247,20 +249,21 @@ class BotLoopGuard:
         if now - self._last_sweep < settings.window_seconds:
             return
         self._last_sweep = now
-        idle_cutoff = now - settings.window_seconds
-        for key in [k for k, dq in self._events.items() if not dq or dq[-1] <= idle_cutoff]:
+        # The triggering profile's settings say nothing about another conversation's lifetime.
+        for key in [k for k, dq in self._events.items() if not dq or self._event_expiry[k] <= now]:
             del self._events[key]
+            self._event_expiry.pop(key, None)
         for key in [k for k, until in self._cooldown_until.items() if until <= now]:
             del self._cooldown_until[key]
         for key in [k for k, chain in self._chains.items()
                     if not (chain.held and (chain.held_until is None or now < chain.held_until))
-                    and now - chain.updated > settings.cooldown_seconds]:
+                    and now > chain.expires]:
             del self._chains[key]
 
 
 class _Chain:
     """One bot-to-bot exchange since the last human message in a conversation."""
-    __slots__ = ("asks", "held", "held_until", "hops", "replied_to", "updated")
+    __slots__ = ("asks", "expires", "held", "held_until", "hops", "replied_to")
 
     def __init__(self) -> None:
         self.held = False
@@ -268,4 +271,4 @@ class _Chain:
         self.hops = 0
         self.asks: set[tuple[str, str]] = set()
         self.replied_to: str = ""
-        self.updated = 0.0
+        self.expires = 0.0

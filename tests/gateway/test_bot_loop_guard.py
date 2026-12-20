@@ -249,6 +249,61 @@ def test_rejected_bot_messages_do_not_consume_budget(monkeypatch, runner):
 # --- BotLoopGuard unit ------------------------------------------------------
 
 
+@pytest.mark.asyncio
+async def test_fifo_execution_rechecks_authorization_without_spending_another_event(runner, settings):
+    from gateway.platforms.base import MessageEvent
+    from gateway.session_ingress import executing_admission
+
+    settings["value"] = BotLoopGuardSettings(max_events=1)
+    runner._scale_to_zero_note_real_inbound = lambda: None
+    runner._is_user_authorized_for_source = lambda source: True
+    event = MessageEvent(text="hi", message_id="m1", source=_bot(BOT_A))
+    assert await runner._hm_admit_event(event)
+    token = executing_admission.set(True)
+    try:
+        assert await runner._hm_admit_event(event)
+        runner._is_user_authorized_for_source = lambda source: False
+        assert await runner._hm_admit_event(event) is None
+    finally:
+        executing_admission.reset(token)
+    assert not runner._admit_bot_message(event.source)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relay", [True, False])
+async def test_producer_execution_still_charges_the_first_admission(runner, settings, relay):
+    from gateway.platforms.base import MessageEvent
+    from gateway.session_ingress import executing_admission
+
+    settings["value"] = BotLoopGuardSettings(max_events=1)
+    runner._scale_to_zero_note_real_inbound = lambda: None
+    runner._is_user_authorized_for_source = lambda source: True
+    source = _bot(BOT_A)
+    source.delivered_via_upstream_relay = relay
+    if not relay:
+        source.platform = Platform.WEBHOOK
+    token = executing_admission.set(True)
+    try:
+        assert await runner._hm_admit_event(MessageEvent(text="one", source=source))
+        assert await runner._hm_admit_event(MessageEvent(text="two", source=source)) is None
+    finally:
+        executing_admission.reset(token)
+
+
+def test_short_profile_sweep_preserves_long_profile_budget_and_chain(clock, settings):
+    guard = BotLoopGuard(settings=lambda: settings["value"], clock=clock.now)
+    long = BotLoopGuardSettings(max_events=1, window_seconds=300, cooldown_seconds=600)
+    settings["value"] = long
+    assert guard.admit("long")[0]
+    assert guard.chain_admit("long", BOT_A, "hi", is_bot=True)[0]
+    clock.advance(61)
+    settings["value"] = BotLoopGuardSettings(window_seconds=60, cooldown_seconds=60)
+    assert guard.admit("short")[0]
+    settings["value"] = long
+    assert guard.admit("long") == (False, "tripped")
+    assert guard.chain_admit("long", BOT_A, "hi", is_bot=True) == (False, "duplicate")
+
+
 def test_concurrent_admits_respect_the_budget(clock):
     guard = BotLoopGuard(settings=lambda: BotLoopGuardSettings(max_events=20, window_seconds=60, cooldown_seconds=60), clock=clock.now)
 
