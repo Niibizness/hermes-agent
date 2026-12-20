@@ -13,7 +13,42 @@ account decision, and a rebuilt client would carry the same key anyway.
 
 from __future__ import annotations
 
+import threading
+import weakref
+from collections.abc import Iterator
 from typing import Any
+
+
+class PermitStream(Iterator[Any]):
+    """Own a task permit from stream creation, even when no chunk is ever requested."""
+
+    def __init__(self, stream: Any, semaphore: threading.BoundedSemaphore):
+        self._stream = stream
+        self._iterator = None
+        self._finish = weakref.finalize(self, self._release, stream, semaphore)
+
+    @staticmethod
+    def _release(stream, semaphore) -> None:
+        try:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
+        finally:
+            semaphore.release()
+
+    def close(self) -> None:
+        self._finish()
+
+    def __next__(self) -> Any:
+        if not self._finish.alive:
+            raise StopIteration
+        try:
+            if self._iterator is None:
+                self._iterator = iter(self._stream)
+            return next(self._iterator)
+        except BaseException:
+            self.close()
+            raise
 
 
 def _open(aux: Any, client: Any, kwargs: dict[str, Any], req: Any, task: str | None) -> Any:

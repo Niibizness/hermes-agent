@@ -1,8 +1,10 @@
 """Tests for per-task concurrency limiting on auxiliary LLM calls (#23324)."""
 
 import asyncio
+import gc
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, AsyncMock, patch
 
 import pytest
@@ -171,6 +173,32 @@ class TestSyncCallEnforcesLimit:
                         task="title_generation",
                         messages=[{"role": "user", "content": "hi"}],
                     )
+
+    def test_completed_aggregator_response_releases_permit_immediately(self, monkeypatch):
+        response = SimpleNamespace(choices=[SimpleNamespace(message="answer")])
+        monkeypatch.setattr("agent.auxiliary_client._call_llm_impl", lambda **kw: response)
+        monkeypatch.setattr("agent.auxiliary_client._get_task_max_concurrency", lambda task: 1)
+        result = call_llm(task="moa_aggregator", messages=[], stream=True)
+        assert result is response
+        assert _acquire_sync_aux_semaphore("moa_aggregator").acquire(blocking=False)
+
+    @pytest.mark.parametrize("explicit_close", [True, False])
+    def test_unstarted_stream_returns_permit_once(self, monkeypatch, explicit_close):
+        source = MagicMock(spec=["__iter__", "close"])
+        monkeypatch.setattr("agent.auxiliary_client._call_llm_impl", lambda **kw: source)
+        monkeypatch.setattr("agent.auxiliary_client._get_task_max_concurrency", lambda task: 1)
+        stream = call_llm(task="compression", messages=[], stream=True)
+        permit = _acquire_sync_aux_semaphore("compression")
+        assert not permit.acquire(blocking=False)
+        if explicit_close:
+            stream.close()
+            stream.close()
+        del stream
+        gc.collect()
+        source.__iter__.assert_not_called()
+        source.close.assert_called_once_with()
+        assert permit.acquire(blocking=False)
+        assert not permit.acquire(blocking=False)
 
     def test_stream_holds_permit_until_consumed_and_preserves_options(self):
         client = MagicMock()

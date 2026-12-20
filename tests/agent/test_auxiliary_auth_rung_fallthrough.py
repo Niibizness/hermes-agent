@@ -29,6 +29,7 @@ probe and the runtime-credential fetch are external boundaries).
 """
 
 import asyncio
+from contextvars import ContextVar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import socket
@@ -73,13 +74,13 @@ class _ExplicitProviderClient:
     base_url = "https://vertex.example/v1"
 
 
-def _ladder(base_info=(f"https://{NOUS_HOST}/v1"), resolved_provider="nous"):
+def _ladder(base_info=(f"https://{NOUS_HOST}/v1"), resolved_provider="nous", *, async_mode=False):
     return aux._aux_recovery_ladder(
         _auth_error(),
         client=_FakeClient(),
         kwargs={"model": AUX_MODEL},
         task="compression",
-        async_mode=False,
+        async_mode=async_mode,
         base_info=base_info,
         resolved_provider=resolved_provider,
         resolved_model=AUX_MODEL,
@@ -108,6 +109,28 @@ def hermetic(monkeypatch):
     monkeypatch.setattr(aux, "_nous_portal_account_has_fresh_paid_access", lambda: False)
     monkeypatch.setattr(aux, "_ladder_provider_fallback", _fake_provider_fallback)
     return chain_calls
+
+
+def test_async_credential_recovery_preserves_context_off_loop(monkeypatch, hermetic):
+    marker = ContextVar("marker")
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append((threading.get_ident(), marker.get()))
+        return False
+
+    monkeypatch.setattr(aux, "_refresh_provider_credentials", record)
+    monkeypatch.setattr(aux, "_recoverable_pool_provider", lambda *a, **kw: "anthropic")
+    monkeypatch.setattr(aux, "_recover_provider_pool", record)
+
+    async def run():
+        marker.set("owning-profile")
+        ladder = _ladder("https://api.anthropic.com", "anthropic", async_mode=True)
+        return await aux._drive_ladder_async(ladder, lambda step: pytest.fail("unexpected provider request"))
+
+    assert asyncio.run(run()) == "chain-response"
+    assert len(calls) == 2
+    assert all(tid != threading.get_ident() and value == "owning-profile" for tid, value in calls)
 
 
 @pytest.mark.parametrize(

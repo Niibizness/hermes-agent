@@ -42,6 +42,7 @@ from agent.opencode_affinity import layer_caller_headers
 from agent.auxiliary_fallback_recovery import reapply_repairs
 from agent.auxiliary_managed_local import _is_managed_local_endpoint
 from agent.auxiliary_reasoning_floor import remember_reasoning_floor, with_reasoning_floor
+from agent.auxiliary_stream_recovery import PermitStream, open_stream_with_pool_recovery
 from agent.auxiliary_profile_gates import (
     PROFILE_REASONING_KEYS, contains_profile_reasoning_fields, profile_forwards_max_tokens, resolve_aux_extra_body_reasoning,
 )
@@ -3837,12 +3838,13 @@ def _plan_fallback_auth_retry(
     rebuild: Callable[[str, Any, Optional[str]], tuple[_FallbackDestination, dict[str, Any]]], *,
     async_mode: bool,
     failed_api_key: str = "",
-) -> tuple[str, Optional[tuple[Any, dict[str, Any], _FallbackDestination]]]:
+):
     """After an auth error on a fallback candidate: refresh credentials and rebuild the request.
     Returns ``(refresh_provider, retry)``; ``retry`` = ``(client, kwargs, destination)`` or None."""
     fb_provider = _auth_refresh_provider_for_route(destination.provider, destination.base_url)
     refresh_kwargs = {"failed_api_key": failed_api_key} if fb_provider == "anthropic" else {}
-    if fb_provider not in {"auto", "", None} and _refresh_provider_credentials(fb_provider, **refresh_kwargs):
+    if fb_provider not in {"auto", "", None} and (yield from _recovery_io(
+            async_mode, _refresh_provider_credentials, fb_provider, **refresh_kwargs)):
         retry_client, retry_model = _get_cached_client(
             fb_provider, destination.model, **({"async_mode": True} if async_mode else {}),
             base_url=destination.base_url or None, api_mode=destination.api_mode,
@@ -3862,7 +3864,7 @@ def _fallback_candidate_ladder(fb_client: Any, fb_kwargs: dict[str, Any], destin
     resp, failure, repairs = yield _LadderStep("attempt", (fb_client, fb_kwargs, destination))
     fb_provider = destination.provider
     if failure is not None and aux_errors.auth_refresh(failure.verdict):
-        fb_provider, retry = _plan_fallback_auth_retry(
+        fb_provider, retry = yield from _plan_fallback_auth_retry(
             destination, rebuild, async_mode=async_mode, failed_api_key=getattr(fb_client, "api_key", ""))
         if retry is not None:  # re-apply the first attempt's strips; a failure after any strip is after a spent rung
             resp, failure, more = yield _LadderStep("attempt", (retry[0], reapply_repairs(retry[1], repairs), retry[2]))
@@ -5569,7 +5571,7 @@ def _refresh_nous_auxiliary_client(
     *, cache_provider: str, model: Optional[str], async_mode: bool, base_url: Optional[str] = None,
     api_key: Optional[str] = None, api_mode: Optional[str] = None,
     main_runtime: Optional[dict[str, Any]] = None, is_vision: bool = False,
-    lookup_model: Optional[str] = None, lookup_task: Optional[str] = None,
+    lookup_model: Optional[str] = None, lookup_task: Optional[str] = None, bound_loop: Any = None,
 ) -> tuple[Optional[Any], Optional[str]]:
     """Refresh Nous runtime creds, rebuild the client, and replace the cache entry.
 
@@ -5590,7 +5592,7 @@ def _refresh_nous_auxiliary_client(
         return None, model
     fresh_key, fresh_base_url = runtime
     sync_client = _create_openai_client(api_key=fresh_key, base_url=fresh_base_url)
-    current_loop = _current_event_loop() if async_mode else None
+    current_loop = (bound_loop or _current_event_loop()) if async_mode else None
     if async_mode:
         client, final_model = _to_async_client(sync_client, model or "", is_vision=is_vision)
     else:
@@ -7268,6 +7270,13 @@ class _LadderStep(NamedTuple):
     args: tuple
 
 
+def _recovery_io(offload: bool, call: Callable[..., Any], *args, **kwargs):
+    """Keep synchronous recovery inline and let the async driver offload blocking I/O."""
+    if offload:
+        return (yield _LadderStep("blocking", (functools.partial(call, *args, **kwargs),)))
+    return call(*args, **kwargs)
+
+
 def _rung(step: _LadderStep, accept: Callable[[aux_errors.Failure], bool], route: "_LadderRoute"):
     """One ladder rung: perform ``step``; yields ``(response, None)`` on success,
     ``(None, failure)`` when ``accept(failure)`` lets the next rung handle it, else re-raises."""
@@ -7418,9 +7427,10 @@ def _ladder_parameter_rungs(
     return _ParameterRepair(None, first_err, kwargs, repairs)
 
 
-def _refreshed_nous_step(route: _LadderRoute, kwargs: dict[str, Any], message: str) -> Optional[_LadderStep]:
+def _refreshed_nous_step(route: _LadderRoute, kwargs: dict[str, Any], message: str):
     """Rebuild the Nous client after a credential event; None when nothing refreshed."""
-    refreshed_client, refreshed_model = _refresh_nous_auxiliary_client(
+    refreshed_client, refreshed_model = yield from _recovery_io(
+        route.async_mode, _refresh_nous_auxiliary_client, bound_loop=_current_event_loop() if route.async_mode else None,
         cache_provider=route.resolved_provider or "nous", model=route.final_model,
         lookup_model=route.resolved_model, lookup_task=route.task, async_mode=route.async_mode,
         base_url=route.resolved_base_url, api_key=route.resolved_api_key,
@@ -7447,7 +7457,7 @@ def _ladder_nous_rungs(
     # A long-lived process can pin a Portal model since dropped from the catalog (every call
     # 404s); force a fresh Portal fetch and retry once.
     if first_err.verdict.reason is FailoverReason.model_not_found and client_is_nous:
-        healed_model = _refresh_nous_recommended_model(
+        healed_model = yield from _recovery_io(route.async_mode, _refresh_nous_recommended_model,
             vision=(task == "vision"), stale_model=kwargs.get("model"))
         if healed_model and healed_model != kwargs.get("model"):
             logger.warning("Auxiliary %s%s: model %r no longer in Nous catalog; "
@@ -7459,8 +7469,8 @@ def _ladder_nous_rungs(
                 return resp, None
     # Auth refresh parity with the main agent.
     if (aux_errors.benches_provider(first_err.verdict) and client_is_nous
-            and _nous_portal_account_has_fresh_paid_access()):
-        step = _refreshed_nous_step(
+            and (yield from _recovery_io(route.async_mode, _nous_portal_account_has_fresh_paid_access))):
+        step = yield from _refreshed_nous_step(
             route, kwargs,
             "Auxiliary %s%s: refreshed Nous runtime credentials after paid account check, retrying")
         if step is not None:
@@ -7468,7 +7478,7 @@ def _ladder_nous_rungs(
             if first_err is None:
                 return resp, None
     if aux_errors.auth_refresh(first_err.verdict) and client_is_nous:
-        step = _refreshed_nous_step(
+        step = yield from _refreshed_nous_step(
             route, kwargs, "Auxiliary %s%s: refreshed Nous runtime credentials after 401, retrying")
         if step is not None:
             resp, first_err = yield from _rung(step, accept, route)
@@ -7508,6 +7518,7 @@ def _ladder_credential_rungs(
     rungs' strips, carried into each rebuilt retry; a failure after them is judged as after a spent rung.
     Returns ``(response, None)`` or ``(None, first_err)`` to fall through."""
     client, task, tag, resolved_provider = route.client, route.task, route.tag, route.resolved_provider
+    async_mode = getattr(route, "async_mode", False)
     accept = functools.partial(aux_errors.ladder_accepts, rung_spent=bool(repairs))
     auth_refresh_provider = _auth_refresh_provider_for_route(
         resolved_provider, route.base_info, _effective_provider_for_client(client, ""))
@@ -7515,7 +7526,7 @@ def _ladder_credential_rungs(
             and not client_is_nous):
         refresh_kwargs = ({"failed_api_key": getattr(client, "api_key", "")}
                           if auth_refresh_provider == "anthropic" else {})
-        if _refresh_provider_credentials(auth_refresh_provider, **refresh_kwargs):
+        if (yield from _recovery_io(async_mode, _refresh_provider_credentials, auth_refresh_provider, **refresh_kwargs)):
             if auth_refresh_provider != _normalize_aux_provider(resolved_provider):
                 # The stale client is cached under the route label (e.g. "auto"), not the
                 # concrete backend we refreshed.
@@ -7543,7 +7554,7 @@ def _ladder_credential_rungs(
             resp, first_err = yield from rate_limit_retry_rungs(first_err, route, kwargs, accept)
             if first_err is None:
                 return resp, None
-        if _recover_failure_pool(route, first_err):
+        if (yield from _recovery_io(async_mode, _recover_failure_pool, route, first_err)):
             logger.info("Auxiliary %s%s: recovered %s via credential-pool rotation after %s",
                         task or "call", tag, pool_provider, type(first_err.error).__name__)
             step = _LadderStep("retry_same_provider", (resolved_provider, route.resolved_model, repairs))
@@ -7552,7 +7563,7 @@ def _ladder_credential_rungs(
                 return resp, None
             # Rotated key also hit a wall: mark it now so concurrent processes skip it, then fall back.
             if first_err.verdict.should_rotate_credential:
-                _recover_failure_pool(route, first_err)
+                yield from _recovery_io(async_mode, _recover_failure_pool, route, first_err)
     return None, first_err
 
 
@@ -7740,7 +7751,10 @@ async def _drive_ladder_async(ladder, perform: Callable[[_LadderStep], Any]) -> 
             step = resume(value)
         except StopIteration as stop:
             return stop.value
-        value, exc = await _aoutcome(asyncio.sleep(step.args[0]) if step.kind == "wait" else perform(step))
+        if step.kind == "blocking":
+            value, exc = await _aoutcome(asyncio.to_thread(*step.args))
+        else:
+            value, exc = await _aoutcome(asyncio.sleep(step.args[0]) if step.kind == "wait" else perform(step))
         resume, value = (ladder.send, value) if exc is None else (ladder.throw, exc)
 
 
@@ -7795,28 +7809,14 @@ def call_llm(
                 reasoning_config=reasoning_config, extra_headers=extra_headers, api_mode=api_mode,
                 stream=stream, stream_options=stream_options, route_info=route_info,
             )
-        if stream and semaphore is not None:
-            stream_semaphore = semaphore
+        if stream and semaphore is not None and not hasattr(response, "choices"):
+            response = PermitStream(response, semaphore)
             semaphore = None
-            return _release_sync_semaphore_after_stream(response, stream_semaphore)
         return response
     finally:
         if latency_info is not None:
             latency_info["summary_generation_ms"] = _elapsed_ms(request_started_at)
         if semaphore is not None:
-            semaphore.release()
-
-
-def _release_sync_semaphore_after_stream(stream: Any, semaphore: threading.BoundedSemaphore):
-    """Release a permit only after a streaming response is consumed or closed."""
-    try:
-        yield from stream
-    finally:
-        try:
-            close = getattr(stream, "close", None)
-            if callable(close):
-                close()
-        finally:
             semaphore.release()
 
 
@@ -7925,7 +7925,6 @@ def _call_llm_impl(
         kwargs["stream"] = True
         if stream_options:
             kwargs["stream_options"] = stream_options
-        from agent.auxiliary_stream_recovery import open_stream_with_pool_recovery
         return open_stream_with_pool_recovery(req, retry_kwargs, task=task)
 
     def _primary() -> Any:
