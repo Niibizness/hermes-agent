@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import closing
 from typing import Any, Callable
 
 import pytest
@@ -169,11 +170,11 @@ def test_a_read_on_a_store_without_the_table_creates_it_outside_any_write_then_r
     assert "delivery_obligations" in dump(store_for(scope_a), TABLES)
 
 
-def test_pending_obligation_sessions_probe_creates_no_table_and_keeps_handle_wait(backend, scope_a, monkeypatch):
+def test_pending_obligation_turns_probe_creates_no_table_and_keeps_handle_wait(backend, scope_a, monkeypatch):
     seed_rows(store_for(scope_a), [], table=False)
     coord = backend.open(scope_a).coordination
     writes, reads = _record_patience(monkeypatch)
-    assert coord.list_pending_obligation_sessions() == frozenset()
+    assert coord.list_pending_obligation_turns() == frozenset()
     assert (writes, reads) == ([], [])
     assert "delivery_obligations" not in dump(store_for(scope_a), TABLES)
 
@@ -202,13 +203,15 @@ def test_a_new_writer_connection_runs_the_table_step_again(backend, scope_a):
     store = backend.open(scope_a)
     store.coordination.record_delivery_obligation(obligation_id="a", session_key="k", platform="telegram", chat_id="1",
                                                   thread_id=None, content="x", owner=LIVE)
-    with sqlite3.connect(store_for(scope_a)) as conn:
-        conn.execute("DROP TABLE delivery_obligations")
-    conn.close()
-    holder = store.holder()
-    with holder._lock:
-        holder._close_connection_quietly(holder._conn)
-        holder._conn = None
-    store.coordination.record_delivery_obligation(obligation_id="b", session_key="k", platform="telegram", chat_id="1",
-                                                  thread_id=None, content="y", owner=LIVE)
+    # Keep the WAL generation alive while replacing just the writer. Closing the last
+    # connection removes the WAL and trips the holder's deleted-generation guard.
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        with conn:
+            conn.execute("DROP TABLE delivery_obligations")
+        holder = store.holder()
+        with holder._lock:
+            holder._close_connection_quietly(holder._conn)
+            holder._conn = None
+        store.coordination.record_delivery_obligation(obligation_id="b", session_key="k", platform="telegram", chat_id="1",
+                                                      thread_id=None, content="y", owner=LIVE)
     assert store.coordination.list_obligation_owners() == {RecordedOwner(pid=LIVE.pid, started_at=LIVE.started_at)}

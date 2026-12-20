@@ -777,6 +777,22 @@ class TestGatewayRedeliverySweep:
         assert _row("ob-1")["last_error"] == "send_path_degraded"
 
     @pytest.mark.asyncio
+    async def test_reconnect_retries_orphan_clear_without_another_reconnect(self):
+        from gateway.config import Platform
+
+        _record()
+        _orphan("ob-1")
+        adapter = self._adapter()
+        runner = self._runner(adapter)
+        clear = runner._async_session_store.clear_resume_pending
+        clear.side_effect = [OSError("store busy"), True]
+
+        assert await runner._redeliver_failed_obligations_for_platform(Platform.SLACK) == 1
+        assert clear.await_count == 2
+        adapter.send.assert_awaited_once()
+        assert _row("ob-1")["state"] == "delivered"
+
+    @pytest.mark.asyncio
     async def test_runtime_clear_failure_does_not_send_or_lose_retry(self):
         from gateway.config import Platform
 

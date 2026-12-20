@@ -1489,8 +1489,8 @@ def acquire_scoped_lock(
     try:
         from gateway.status_scoped_locks import scoped_lock_guard
         make_user_dir(lock_path.parent, parents=True, exist_ok=True)
-        with scoped_lock_guard(lock_path):
-            acquired = _acquire_scoped_lock_at(lock_path, scope, identity, metadata)
+        with scoped_lock_guard(lock_path, acquiring=True) as locked:
+            acquired = _acquire_scoped_lock_at(lock_path, scope, identity, metadata) if locked else (False, None)
     except PermissionError as exc:
         raise unusable_lock_dir(lock_path.parent, exc) from exc
     unusable_lock_dir_recovered(lock_path.parent)

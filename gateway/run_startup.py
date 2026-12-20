@@ -26,7 +26,7 @@ from gateway.inbound_reply_context import record_replayed_cron, recording_cron_d
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.relay.obligation_replay import (
-    deliverable_targets, record_delivered, relay_refused_before_sending,
+    SETTLE_RETRY_DELAYS, deliverable_targets, record_delivered, relay_refused_before_sending,
     resolve_obligation_adapter, send_relay_obligation,
 )
 from gateway.session import SessionSource, build_session_key
@@ -106,6 +106,7 @@ class GatewayStartupMixin:
 
     if TYPE_CHECKING:
         config: GatewayConfig
+        adapters: dict[Platform, BasePlatformAdapter]
         session_store: SessionStore
 
     @staticmethod
@@ -388,10 +389,18 @@ class GatewayStartupMixin:
             if not session_key:
                 sendable.append(row)
                 continue
-            try:
-                await self.async_session_store.clear_resume_pending(session_key, expected_turn_token=row.get("turn_token"))
-            except Exception:
-                logger.debug("clear_resume_pending failed for %s", session_key, exc_info=True)
+            # Keep the claim while retrying the store alone. Releasing a pending orphan
+            # as a transport failure would require another reconnect to wake it.
+            for delay in (0, *SETTLE_RETRY_DELAYS):
+                if delay:
+                    await asyncio.sleep(delay)
+                try:
+                    await self.async_session_store.clear_resume_pending(
+                        session_key, expected_turn_token=row.get("turn_token"))
+                    break
+                except Exception:
+                    logger.debug("clear_resume_pending failed for %s", session_key, exc_info=True)
+            else:
                 if require_success:
                     continue
             sendable.append(row)

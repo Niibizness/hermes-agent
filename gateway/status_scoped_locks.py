@@ -5,6 +5,7 @@ The acquire path imports the ownership check lazily to avoid an import cycle.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import time
@@ -121,16 +122,26 @@ def _scoped_lock_record_is_stale(existing: dict[str, Any], existing_pid: Optiona
 
 
 @contextlib.contextmanager
-def scoped_lock_guard(path: Path):
+def scoped_lock_guard(path: Path, *, acquiring: bool = False):
     """Serialize record inspection and replacement on a stable inode, never the removable record."""
     with path.with_suffix(".guard").open("a+", encoding="utf-8") as handle:
         deadline = time.monotonic() + 5.0
         while not _status._try_acquire_file_lock(handle):
+            if acquiring:
+                # Async connect callers already retry contention through the reconnect
+                # watcher. Never inspect a partially published owner or block their loop.
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    acquiring = False  # synchronous caller, wait for the owner record
+                else:
+                    yield False
+                    return
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out locking {path}")
             time.sleep(0.01)
         try:
-            yield
+            yield True
         finally:
             _status._release_file_lock(handle)
 

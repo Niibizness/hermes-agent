@@ -8,8 +8,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import threading
 import time
 from datetime import datetime
+from itertools import count
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -133,9 +135,24 @@ def _report_slack_failure(team_id: str, error_code: Optional[str], detail: str) 
 
 # --- Build / refresh -------------------------------------------------------
 
+_build_sequence = count()
+_published_builds: dict[Path, int] = {}
+_publication_lock = threading.Lock()
+
+
+def _publish_directory(path: Path, generation: int, directory: dict[str, Any]) -> None:
+    # Discovery can outlive startup. Serialize the check and atomic replacement together
+    # in the worker so an earlier adapter snapshot cannot undo a reconnect refresh.
+    with _publication_lock:
+        if generation > _published_builds.get(path, -1):
+            atomic_json_write(path, directory)
+            _published_builds[path] = generation
+
+
 async def build_channel_directory(adapters: dict[Any, Any]) -> dict[str, Any]:
     """Build the directory from connected adapters + session data and persist it."""
     from gateway.config import Platform
+    generation = next(_build_sequence)
     platforms: dict[str, list[dict[str, str]]] = {}
     for platform, adapter in adapters.items():
         try:
@@ -171,7 +188,7 @@ async def build_channel_directory(adapters: dict[Any, Any]) -> dict[str, Any]:
     _apply_channel_aliases(platforms, cache=True)
     directory = {"updated_at": datetime.now().isoformat(), "platforms": platforms}
     try:
-        await asyncio.to_thread(atomic_json_write, _directory_path(), directory)
+        await asyncio.to_thread(_publish_directory, _directory_path(), generation, directory)
     except Exception as e:
         logger.warning("Channel directory: failed to write: %s", e)
     return directory
@@ -428,7 +445,7 @@ def load_directory() -> dict[str, Any]:
     if directory_path.exists():
         with contextlib.suppress(Exception):
             data = _read_json(directory_path)
-            # Undo the last overlay, including alias-only placeholders, before applying edits.
+            # Caches predating _discovered_name retain old aliases until the next rebuild.
             platforms = data.setdefault("platforms", {})
             for entries in platforms.values():
                 entries[:] = [e for e in entries if e.get("_discovered_name", "") is not None]

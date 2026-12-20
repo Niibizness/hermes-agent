@@ -2050,9 +2050,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 raise
 
     def _acquire_platform_lock(self, scope: str, identity: str, resource_desc: str) -> bool:
-        """Acquire a scoped lock for this adapter; True on success. A live cross-HERMES_HOME
-        holder is replaced only when the runner armed this adapter for its initial
-        ``--replace`` connect (the status module validates ownership and terminates)."""
+        """Acquire this adapter's lock. Only an armed initial ``--replace`` connect may
+        replace a live cross-home holder after the status module validates ownership."""
         from gateway.status import acquire_scoped_lock, take_over_scoped_lock_holder
         from gateway.status_lock_dir import ScopedLockDirUnusable
         from gateway.status_scoped_locks import scoped_lock_conflict
@@ -2090,6 +2089,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 if acquired:
                     logger.info("[%s] Acquired %s after taking over PID %d", self.name, resource_desc, owner_pid)
                     return True
+        self._platform_lock_identity = None  # failed connects must not release a contender's lock
         message, own_home = scoped_lock_conflict(existing, resource_desc)
         (logger.warning if own_home else logger.error)('[%s] %s', self.name, message)
         self._platform_lock_own_home_code = f'{scope}_lock' if own_home else None  # #131875

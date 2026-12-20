@@ -268,6 +268,10 @@ class SessionLifecycleMixin(SessionStoreHost):
             candidate["active_turn_token"] = token
             candidate["active_turn_routing"] = routing
             candidate["active_turn_started_at"] = _iso(started_at)
+            # A resume needs a fresh attempt token for CAS cleanup and crash strikes. Move
+            # its pending marker with it so a saved answer owns that same interruption.
+            if token and entry.resume_pending:
+                candidate["resume_turn_token"] = token
             touched = _now() if started_at is not None else None
             if touched is not None:
                 # Keeps the legacy 120s startup heuristic working for an older binary during a
@@ -281,6 +285,8 @@ class SessionLifecycleMixin(SessionStoreHost):
             current.active_turn_token = token
             current.active_turn_routing = routing
             current.active_turn_started_at = started_at
+            if token and current.resume_pending:
+                current.resume_turn_token = token
             if touched is not None:
                 current.updated_at = touched
             return True

@@ -897,7 +897,7 @@ class GatewayAuthorizationMixin:
         source = event.source
         if executing and source.platform != Platform.WEBHOOK and not getattr(source, "delivered_via_upstream_relay", False):
             return True
-        return self._admit_bot_message_for_source(source) and self._admit_bot_chain(event)
+        return self._admit_bot_message_for_source(source) and self._admit_bot_chain(event)  # ty: ignore[missing-attribute]  # GatewayRunner
 
     def _admit_bot_chain(self, event) -> bool:
         """The chain rules for one admitted inbound message (``BotLoopGuard.chain_admit``), read under the

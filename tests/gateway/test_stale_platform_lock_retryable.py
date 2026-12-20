@@ -59,6 +59,24 @@ def adapter():
     obj._status_write_logged = None
     return obj
 
+@pytest.mark.asyncio
+async def test_busy_guard_is_retryable_without_waiting_on_the_event_loop(adapter, tmp_path, monkeypatch):
+    from gateway import status
+    from gateway.status_scoped_locks import scoped_lock_guard
+
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path))
+    path = status._get_scope_lock_path("bot", "test-token")
+    with scoped_lock_guard(path), patch.object(adapter, "_write_runtime_status_safe"), patch(
+        "gateway.status_scoped_locks.time.sleep", side_effect=AssertionError("blocked the loop")
+    ):
+        assert not adapter._acquire_platform_lock("bot", "test-token", "Bot token")
+        assert adapter._fatal_error_retryable
+        adapter._release_platform_lock()
+    assert adapter._acquire_platform_lock("bot", "test-token", "Bot token")
+    adapter._release_platform_lock()
+    assert not path.exists()
+
+
 def test_stale_lock_failure_is_retryable(adapter):
     """Lock failure must be retryable, not permanently fatal (#54167)."""
     with patch(

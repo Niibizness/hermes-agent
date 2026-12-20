@@ -466,6 +466,69 @@ async def test_unclean_restart_resumes_only_the_turn_left_in_flight(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_second_crash_after_resumed_answer_only_redelivers(tmp_path):
+    runner, store = _db_runner(tmp_path)
+    source = _turn(store, "twice", marked=True, reply=None)
+    _close_store_handles(store)
+
+    runner, store = _db_runner(tmp_path)
+    assert await runner._recover_unclean_sessions() == (1, 0)
+    entry = _entry_for(store, source)
+    first = entry.resume_turn_token
+    assert first and store.mark_turn_active(entry.session_key) != first
+    assert not store.clear_turn_active(entry.session_key, first)
+    store.append_to_transcript(entry.session_id, {"role": "assistant", "content": "saved answer"})
+    _close_store_handles(store)
+
+    runner, store = _db_runner(tmp_path)
+    adapter = SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(success=True)))
+    runner.adapters = {Platform.DISCORD: adapter}
+    assert await runner._recover_unclean_sessions() == (0, 1)
+    assert runner._resume_pending_candidates() == []
+    assert await runner._redeliver_pending_obligations() == 1
+    adapter.send.assert_awaited_once()
+    assert not _entry_for(store, source).resume_pending
+    assert runner._resume_pending_candidates() == []
+    _close_store_handles(store)
+
+
+@pytest.mark.asyncio
+async def test_restored_turn_replays_through_fronting_relay(tmp_path):
+    from gateway.platforms.event import MessageEvent
+
+    source = _make_source("restored")
+    source.scope_id = "workspace"
+    source.delivered_via_upstream_relay = True
+    runner, store = _db_runner(tmp_path)
+    entry = store.get_or_create_session(source)
+    _close_store_handles(store)
+
+    relay = SimpleNamespace(
+        platform=Platform.RELAY, fronts_platform=lambda p: p == Platform.DISCORD,
+        _transport=SimpleNamespace(_identities=[("discord", "bot")]),
+        send_for_platform=AsyncMock(return_value=SimpleNamespace(success=True)),
+    )
+    runner, store = _db_runner(tmp_path)
+    runner.adapters, runner.config = {Platform.RELAY: relay}, GatewayConfig()
+    restored = runner._restored_source(_entry_for(store, source))
+    assert restored and not restored.delivered_via_upstream_relay
+    assert runner._delivery_adapter_for(restored) is relay
+    event = MessageEvent(text="question", source=restored)
+    assert await runner._mark_durable_active_turn(event, entry.session_key)
+    store.append_to_transcript(entry.session_id, {"role": "assistant", "content": "answer"})
+    _close_store_handles(store)
+
+    runner, store = _db_runner(tmp_path)
+    runner.adapters, runner.config = {Platform.RELAY: relay}, GatewayConfig()
+    assert await runner._recover_unclean_sessions() == (0, 1)
+    assert await runner._redeliver_pending_obligations() == 1
+    relay.send_for_platform.assert_awaited_once()
+    metadata = relay.send_for_platform.await_args.kwargs["metadata"]
+    assert (metadata["scope_id"], metadata["user_id"]) == ("workspace", "user-1")
+    _close_store_handles(store)
+
+
+@pytest.mark.asyncio
 async def test_crash_replay_uses_the_marked_relay_turn_not_the_first_author(tmp_path):
     from gateway.delivery_ledger import sweep_recoverable
     from gateway.platforms.event import MessageEvent
@@ -477,7 +540,7 @@ async def test_crash_replay_uses_the_marked_relay_turn_not_the_first_author(tmp_
     second.user_id, second.scope_id, second.profile = "second", "workspace", "worker"
     second.delivered_via_upstream_relay = True
     event = MessageEvent(text="question", source=second)
-    runner._reply_is_private = lambda event: False
+    runner.adapters = {}
     assert await runner._mark_durable_active_turn(event, entry.session_key)
     store.append_to_transcript(entry.session_id, {"role": "assistant", "content": "answer"})
     _close_store_handles(store)

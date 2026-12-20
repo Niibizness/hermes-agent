@@ -252,7 +252,7 @@ class GatewayInboundMixin(
                 else:
                     logger.warning("Unauthorized user: %s on %s", source.user_id, source.platform.value)
                 return None
-            if not self._admit_inbound_bot_event(event, executing=executing_admission.get()):
+            if not self._admit_inbound_bot_event(event, executing=executing_admission.get()):  # ty: ignore[missing-attribute]  # GatewayAuthorizationMixin
                 return None
             return event, source, False
 
@@ -1864,10 +1864,11 @@ class GatewayInboundMixin(
 
     async def _mark_durable_active_turn(self, event: MessageEvent, session_key: str) -> bool:
         """Persist the exact resolved routing key for this running turn."""
-        if self._reply_is_private(event):
+        adapter = self._delivery_adapter_for(getattr(event, "source", None))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        if reply_is_private(adapter, event):
             return False
         try:
-            token = await mark_delivery_turn(self.async_session_store, session_key, event)
+            token = await mark_delivery_turn(self.async_session_store, session_key, event, adapter)
         except Exception as exc:
             logger.warning("Could not persist active-turn marker for %s: %s", session_key, exc)
             return False

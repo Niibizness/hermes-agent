@@ -1562,22 +1562,30 @@ async def test_startup_restore_gate_releases_when_resume_turn_outlives_timeout(
 
 
 @pytest.mark.asyncio
-async def test_slow_initial_directory_releases_gate_and_finishes_in_background(monkeypatch):
-    runner, _ = make_restart_runner()
+async def test_slow_initial_directory_cannot_overwrite_reconnect_refresh(monkeypatch, tmp_path):
+    from gateway.channel_directory import build_channel_directory, load_directory
+
+    runner, adapter = make_restart_runner()
     runner._background_tasks = set()
     release = asyncio.Event()
 
-    async def discover(adapters):
+    async def discover():
         await release.wait()
-        return {"platforms": {}}
+        return [{"id": "old"}]
 
-    monkeypatch.setattr("gateway.channel_directory.build_channel_directory", discover)
+    monkeypatch.setattr("gateway.channel_directory.DIRECTORY_PATH", tmp_path / "channels.json")
+    monkeypatch.setattr(adapter, "list_channels", discover, raising=False)
     monkeypatch.setenv("HERMES_STARTUP_RESTORE_DRAIN_TIMEOUT", "0.01")
     await asyncio.wait_for(runner._build_initial_channel_directory(), timeout=5)
     (refresh,) = runner._background_tasks
+    replacement = RestartTestAdapter()
+    monkeypatch.setattr(replacement, "list_channels", AsyncMock(return_value=[{"id": "new"}]), raising=False)
+    runner.adapters[Platform.TELEGRAM] = replacement
+    await build_channel_directory(runner.adapters)
     release.set()
     await refresh
     assert not runner._background_tasks
+    assert [ch["id"] for ch in load_directory()["platforms"]["telegram"]] == ["new"]
 
 
 @pytest.mark.asyncio

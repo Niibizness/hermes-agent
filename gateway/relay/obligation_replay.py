@@ -49,7 +49,7 @@ def deliverable_targets(runner) -> set[tuple[str, str | None]]:
     platforms = {getattr(p, "value", str(p)) for p in primary}
     platforms.update(p.value for p in relay_fronted_platforms(primary.get(Platform.RELAY))
                      if relay_obligation_adapter(runner, p) is not None)
-    targets = {(p, "default") for p in platforms}
+    targets: set[tuple[str, str | None]] = {(p, "default") for p in platforms}
     # Without a transport stamp, only a standalone gateway can identify the bot.
     if not profiles and not getattr(getattr(runner, "config", None), "multiplex_profiles", False):
         targets.update((p, None) for p in platforms)
