@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from collections import deque
 
 logger = logging.getLogger("gateway.run")  # log-record parity with gateway/run.py
 
@@ -109,7 +110,7 @@ class GatewayRuntimeInitMixin:
         # Startup restore gate: while restart-interrupted sessions auto-resume, real inbound messages
         # queue instead of competing with the synthetic resume turns; drained after all resume tasks end.
         self._startup_restore_in_progress = False
-        self._startup_restore_queue: List[MessageEvent] = []
+        self._startup_restore_queue: deque[MessageEvent] = deque()
         self._startup_restore_tasks: List[asyncio.Task] = []
         # Set by start_gateway() only for an explicit ``--replace`` launch; scoped to each adapter's
         # cold-start connect and removed before any reconnect can run.

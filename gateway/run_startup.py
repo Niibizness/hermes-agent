@@ -14,6 +14,7 @@ import logging
 import os
 import signal
 import time
+from collections import deque
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
 from functools import partial
@@ -174,7 +175,7 @@ class GatewayStartupMixin:
     def _queue_startup_restore_event(self, event: MessageEvent) -> None:
         queue = getattr(self, "_startup_restore_queue", None)
         if queue is None:
-            queue = self._startup_restore_queue = []
+            queue = self._startup_restore_queue = deque()
         queue.append(event)
         with suppress(Exception):
             source = event.source
@@ -187,9 +188,9 @@ class GatewayStartupMixin:
     async def _drain_startup_restore_queue(self) -> int:
         """Replay inbound messages queued while startup auto-resume ran."""
         drained = 0
-        queue = getattr(self, "_startup_restore_queue", None) or []
+        queue = getattr(self, "_startup_restore_queue", None)
         while queue:
-            event = queue.pop(0)
+            event = queue.popleft()
             try:
                 source = getattr(event, "source", None)
                 adapter = self._intake_adapter_for(source)
@@ -1535,6 +1536,21 @@ class GatewayStartupMixin:
         )
         return False
 
+    async def _build_initial_channel_directory(self) -> None:
+        from gateway.channel_directory import build_channel_directory
+        from gateway.run import _startup_restore_drain_timeout_secs
+
+        # A late refresh must not iterate a live adapter map during reconnect.
+        task = asyncio.create_task(build_channel_directory(dict(self.adapters)))
+        done = await self._wait_bounded_or_release(
+            {task}, _startup_restore_drain_timeout_secs(),
+            "Channel discovery still running after %.0fs; continuing startup",
+            "Background channel discovery failed", track=True,
+        )
+        if done:
+            count = sum(len(chs) for chs in task.result().get("platforms", {}).values())
+            logger.info("Channel directory built: %d target(s)", count)
+
     async def _start_post_connect_services(self, connected_count: int) -> None:
         """Room worker, heartbeat, gateway:startup hook, channel directory, /update notice."""
         from gateway.run import _hermes_home
@@ -1558,10 +1574,7 @@ class GatewayStartupMixin:
             logger.info("Gateway running with %s platform(s)", connected_count)
         # Initial channel directory for send_message name resolution
         with _log_suppressed(logging.WARNING, "Channel directory build failed: %s"):
-            from gateway.channel_directory import build_channel_directory
-            directory = await build_channel_directory(self.adapters)
-            ch_count = sum(len(chs) for chs in directory.get("platforms", {}).values())
-            logger.info("Channel directory built: %d target(s)", ch_count)
+            await self._build_initial_channel_directory()
         # Restarting after a /update still in progress: keep watching so we notify when it finishes.
         notified = await self._send_update_notification()
         if not notified and any(
@@ -1730,7 +1743,7 @@ class GatewayStartupMixin:
         # Serialize startup restore against inbound: adapters receive as soon as they connect, so inbound
         # queues until every synthetic resume turn has finished.
         self._startup_restore_in_progress = True
-        self._startup_restore_queue = []
+        self._startup_restore_queue = deque()
         self._startup_restore_tasks = []
         # Fresh boot: the gate opens while the turn machinery is still cold (skeleton prompts). Warm NOW
         # to overlap the connects; _finish_startup_restore awaits it (bounded).

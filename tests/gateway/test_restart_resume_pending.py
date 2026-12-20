@@ -28,6 +28,7 @@ import asyncio
 import logging
 import os
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone, UTC
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1040,7 +1041,7 @@ async def test_startup_restore_waits_for_resume_before_draining_inbound():
     """Queued inbound turns replay only after startup resume tasks finish."""
     runner, adapter = make_restart_runner()
     runner._startup_restore_in_progress = True
-    runner._startup_restore_queue = []
+    runner._startup_restore_queue = deque()
     runner._startup_restore_tasks = []
 
     source = make_restart_source(chat_id="restore-chat")
@@ -1082,7 +1083,7 @@ async def test_startup_restore_waits_for_resume_before_draining_inbound():
     assert await runner._handle_message(inbound) is None
     assert scheduled == 1
     assert seen == ["resume-start"]
-    assert runner._startup_restore_queue == [inbound]
+    assert list(runner._startup_restore_queue) == [inbound]
 
     finish_task = asyncio.create_task(runner._finish_startup_restore())
     await asyncio.sleep(0)
@@ -1092,7 +1093,7 @@ async def test_startup_restore_waits_for_resume_before_draining_inbound():
     await finish_task
 
     assert seen == ["resume-start", "inbound:hello"]
-    assert runner._startup_restore_queue == []
+    assert not runner._startup_restore_queue
     assert runner._startup_restore_in_progress is False
 
 
@@ -1102,7 +1103,7 @@ async def test_one_raising_replay_neither_wedges_gate_nor_eats_queue(monkeypatch
     gate closed, must not abort the drain, and must not lose the remaining queue."""
     runner, adapter = make_restart_runner()
     runner._startup_restore_in_progress = True
-    runner._startup_restore_queue = []
+    runner._startup_restore_queue = deque()
     runner._startup_restore_tasks = []
     monkeypatch.setenv("HERMES_STARTUP_WARMUP_TIMEOUT", "0")
     runner._start_startup_warmup()
@@ -1127,7 +1128,7 @@ async def test_one_raising_replay_neither_wedges_gate_nor_eats_queue(monkeypatch
 
     assert runner._startup_restore_in_progress is False
     assert handled == ["second"]
-    assert runner._startup_restore_queue == []
+    assert not runner._startup_restore_queue
 
 
 @pytest.mark.asyncio
@@ -1136,7 +1137,7 @@ async def test_post_drain_inbound_processes_instead_of_queueing(monkeypatch):
     event dispatches instead of queueing into the (drained) restore queue."""
     runner, adapter = make_restart_runner()
     runner._startup_restore_in_progress = True
-    runner._startup_restore_queue = []
+    runner._startup_restore_queue = deque()
     runner._startup_restore_tasks = []
     monkeypatch.setenv("HERMES_STARTUP_WARMUP_TIMEOUT", "0")
     runner._start_startup_warmup()
@@ -1157,7 +1158,7 @@ async def test_post_drain_inbound_processes_instead_of_queueing(monkeypatch):
     late = MessageEvent(text="late", message_type=MessageType.TEXT,
                         source=make_restart_source(chat_id="late-chat"))
     await runner._handle_message(late)
-    assert runner._startup_restore_queue == []
+    assert not runner._startup_restore_queue
 
 
 # ---------------------------------------------------------------------------
@@ -1173,7 +1174,7 @@ async def test_fresh_boot_gate_stays_closed_until_warmup_completes(monkeypatch):
     system prompt (no context tier, no tool schemas)."""
     runner, adapter = make_restart_runner()
     runner._startup_restore_in_progress = True
-    runner._startup_restore_queue = []
+    runner._startup_restore_queue = deque()
     runner._startup_restore_tasks = []  # fresh boot: nothing to resume
 
     monkeypatch.setenv("HERMES_STARTUP_WARMUP_TIMEOUT", "5")
@@ -1194,7 +1195,7 @@ async def test_fresh_boot_gate_stays_closed_until_warmup_completes(monkeypatch):
     )
     # Inbound during the warm-up window queues instead of dispatching.
     assert await runner._handle_message(inbound) is None
-    assert runner._startup_restore_queue == [inbound]
+    assert list(runner._startup_restore_queue) == [inbound]
 
     finish_task = asyncio.create_task(runner._finish_startup_restore())
     for _ in range(5):
@@ -1210,7 +1211,7 @@ async def test_fresh_boot_gate_stays_closed_until_warmup_completes(monkeypatch):
     # Gate opened only after warm-up; the queued message replayed.
     assert runner._startup_restore_in_progress is False
     assert handled == ["early-bird"]
-    assert runner._startup_restore_queue == []
+    assert not runner._startup_restore_queue
 
 
 @pytest.mark.asyncio
@@ -1220,7 +1221,7 @@ async def test_wedged_warmup_cannot_hold_gate_shut_past_timeout(monkeypatch):
     bounded wait and the warm-up continues in the background."""
     runner, _adapter = make_restart_runner()
     runner._startup_restore_in_progress = True
-    runner._startup_restore_queue = []
+    runner._startup_restore_queue = deque()
     runner._startup_restore_tasks = []
 
     monkeypatch.setenv("HERMES_STARTUP_WARMUP_TIMEOUT", "0.1")
@@ -1241,7 +1242,7 @@ async def test_warmup_disabled_by_nonpositive_timeout(monkeypatch):
     """gateway_startup_warmup_timeout <= 0 restores historical lazy init."""
     runner, _adapter = make_restart_runner()
     runner._startup_restore_in_progress = True
-    runner._startup_restore_queue = []
+    runner._startup_restore_queue = deque()
     runner._startup_restore_tasks = []
 
     monkeypatch.setenv("HERMES_STARTUP_WARMUP_TIMEOUT", "0")
@@ -1518,7 +1519,7 @@ async def test_startup_restore_gate_releases_when_resume_turn_outlives_timeout(
 
     runner, adapter = make_restart_runner()
     runner._startup_restore_in_progress = True
-    runner._startup_restore_queue = []
+    runner._startup_restore_queue = deque()
     runner._background_tasks = set()
 
     seen: list[str] = []
@@ -1541,7 +1542,7 @@ async def test_startup_restore_gate_releases_when_resume_turn_outlives_timeout(
         source=make_restart_source(chat_id="restore-chat"),
     )
     assert await runner._handle_message(inbound) is None
-    assert runner._startup_restore_queue == [inbound]
+    assert list(runner._startup_restore_queue) == [inbound]
 
     # The gate must release on the bound even though the resume turn is
     # still running.
@@ -1551,13 +1552,32 @@ async def test_startup_restore_gate_releases_when_resume_turn_outlives_timeout(
         "startup-restore gate never released: queued inbound was not drained "
         "while a slow boot-resume turn was still running"
     )
-    assert runner._startup_restore_queue == []
+    assert not runner._startup_restore_queue
     assert runner._startup_restore_in_progress is False
     # The slow turn is NOT cancelled — it finishes in the background.
     assert not slow_task.done()
 
     never_finishes.set()
     await slow_task
+
+
+@pytest.mark.asyncio
+async def test_slow_initial_directory_releases_gate_and_finishes_in_background(monkeypatch):
+    runner, _ = make_restart_runner()
+    runner._background_tasks = set()
+    release = asyncio.Event()
+
+    async def discover(adapters):
+        await release.wait()
+        return {"platforms": {}}
+
+    monkeypatch.setattr("gateway.channel_directory.build_channel_directory", discover)
+    monkeypatch.setenv("HERMES_STARTUP_RESTORE_DRAIN_TIMEOUT", "0.01")
+    await asyncio.wait_for(runner._build_initial_channel_directory(), timeout=5)
+    (refresh,) = runner._background_tasks
+    release.set()
+    await refresh
+    assert not runner._background_tasks
 
 
 @pytest.mark.asyncio
@@ -1574,7 +1594,7 @@ async def test_startup_restore_gate_releases_when_boot_path_send_hangs(
 
     runner, adapter = make_restart_runner()
     runner._startup_restore_in_progress = True
-    runner._startup_restore_queue = []
+    runner._startup_restore_queue = deque()
     runner._startup_restore_tasks = []
     runner._background_tasks = set()
 
@@ -1600,7 +1620,7 @@ async def test_startup_restore_gate_releases_when_boot_path_send_hangs(
         source=make_restart_source(chat_id="restore-chat"),
     )
     assert await runner._handle_message(inbound) is None
-    assert runner._startup_restore_queue == [inbound]
+    assert list(runner._startup_restore_queue) == [inbound]
 
     await asyncio.wait_for(
         runner._await_startup_boot_sends(
@@ -1614,7 +1634,7 @@ async def test_startup_restore_gate_releases_when_boot_path_send_hangs(
         "startup-restore gate never released: queued inbound was not drained "
         "while a boot-path send was still sleeping"
     )
-    assert runner._startup_restore_queue == []
+    assert not runner._startup_restore_queue
     assert runner._startup_restore_in_progress is False
     # The DB half (claim + resume clear) runs inline BEFORE the abandonable
     # send task, so it must have completed even though the boot send hung;
