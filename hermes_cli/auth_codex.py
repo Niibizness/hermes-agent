@@ -287,7 +287,7 @@ def _recover_codex_tokens_from_cli(
                 reason, _codex_relogin_command())
             return None
         logger.info("Codex auth recovered from Codex CLI auth.json (%s).", reason)
-        _save_codex_tokens(imported)  # nested: the per-path lock is reentrant
+        _save_codex_tokens(imported, set_active=False)  # recovery is not a provider choice
     return dict(imported)
 
 
@@ -563,15 +563,16 @@ def _refresh_codex_auth_tokens(tokens: dict[str, str], timeout_seconds: float) -
     finds root already rotated by its peer adopts the stored pair instead of replaying the
     consumed token. Both locks wait out a full endpoint timeout so the waiter adopts, not times out.
     """
-    from hermes_cli.auth import _provider_state_transaction, _save_codex_tokens, refresh_codex_oauth_pure
+    from hermes_cli.auth import _auth_file_path, _provider_state_transaction, _save_codex_tokens, refresh_codex_oauth_pure
     lock_timeout = max(float(AUTH_LOCK_TIMEOUT_SECONDS), float(timeout_seconds) + 5.0)
-    with _provider_state_transaction("openai-codex", lock_timeout) as (_store, state, _source):
+    with _provider_state_transaction("openai-codex", lock_timeout) as (_store, state, source):
         stored = (state or {}).get("tokens")
         stored = stored if isinstance(stored, dict) else {}
         stored_at, stored_rt = _stripped(stored.get("access_token")), _stripped(stored.get("refresh_token"))
         if stored_at and stored_rt and stored_rt != _stripped(tokens.get("refresh_token")):
             logger.info("Codex refresh token already rotated by a peer — adopting the stored pair.")
             return {**tokens, "access_token": stored_at, "refresh_token": stored_rt}
+        probe_atomic_write(source or _auth_file_path(), 4096)
         try:
             refreshed = refresh_codex_oauth_pure(
                 str(tokens.get("access_token", "") or ""), str(tokens.get("refresh_token", "") or ""),
@@ -595,7 +596,7 @@ def _refresh_codex_auth_tokens(tokens: dict[str, str], timeout_seconds: float) -
             **tokens, "access_token": refreshed["access_token"],
             "refresh_token": refreshed["refresh_token"]}
         # Nested transaction: the per-path lock is reentrant, and it re-reads under the held locks.
-        _save_codex_tokens(updated_tokens, write_through=True)
+        _save_codex_tokens(updated_tokens, set_active=False, write_through=True)
     return updated_tokens
 
 

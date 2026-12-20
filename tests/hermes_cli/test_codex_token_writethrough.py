@@ -62,6 +62,37 @@ def test_profile_refresh_of_root_grant_writes_through_to_root(profile_env):
     assert "openai-codex" not in _read(profile_path).get("providers", {})
 
 
+@pytest.mark.parametrize("recover", [True, False])
+def test_automatic_codex_rotation_preserves_active_provider(profile_env, monkeypatch, recover):
+    profile, _ = profile_env
+    _write(profile, {"version": 1, "active_provider": "nous",
+                     "providers": {"openai-codex": {"tokens": _pair("old")}, "nous": {}}})
+    if recover:
+        monkeypatch.setattr(auth, "_import_codex_cli_tokens", lambda: _pair("new"))
+        auth_codex._recover_codex_tokens_from_cli("expired", "old-at")
+    else:
+        monkeypatch.setattr(auth, "refresh_codex_oauth_pure", lambda *a, **kw: _pair("new"))
+        auth._refresh_codex_auth_tokens(_pair("old"), 1)
+    saved = _read(profile)
+    assert saved["providers"]["openai-codex"]["tokens"] == _pair("new")
+    assert saved["active_provider"] == "nous"
+
+
+def test_unwritable_grant_owner_prevents_refresh(profile_env, monkeypatch):
+    profile, root = profile_env
+    _write(profile, {"version": 1, "providers": {}})
+    _write(root, {"version": 1, "providers": {"openai-codex": {"tokens": _pair("old")}}})
+
+    def full(path, size):
+        assert path == root
+        raise OSError("disk full")
+
+    monkeypatch.setattr(auth_codex, "probe_atomic_write", full)
+    monkeypatch.setattr(auth, "refresh_codex_oauth_pure", lambda *a, **kw: pytest.fail("spent token"))
+    with pytest.raises(OSError, match="disk full"):
+        auth._refresh_codex_auth_tokens(_pair("old"), 1)
+
+
 def test_profile_owned_grant_stays_local(profile_env):
     profile_path, root_path = profile_env
     _write(profile_path, {
