@@ -317,7 +317,7 @@ def compress_after_tool_results(
     else:
         _real_tokens = _midturn_request_pressure_tokens(
             agent, messages, active_system_prompt or "",
-            estimate_request_tokens_rough(messages, tools=agent.tools or None),
+            estimate_request_tokens_rough(messages, system_prompt=active_system_prompt or ""),
         )
 
     if agent.compression_enabled and compression_attempts < max_compression_attempts:

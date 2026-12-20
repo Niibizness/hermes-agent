@@ -19,6 +19,7 @@ from persistence.conversation.messages import (
     TranscriptView,
 )
 from persistence.conversation.sessions import NewSession
+from persistence.core.errors import NotFound
 from persistence.core.identity import MessageId, SessionId
 
 S1 = SessionId("cursor-contract-s1")
@@ -47,6 +48,18 @@ def _seed(backend, scope, session_id: SessionId, count: int, *, prefix: str = "m
         ],
     )
     return store
+
+
+def test_lineage_owner_checks_include_compressed_ancestors(backend, scope_a):
+    store = backend.open(scope_a)
+    store.sessions.create(NewSession(session_id=S1, source="desktop", profile_name="other"))
+    store.sessions.end(S1, reason="compression")
+    store.sessions.create(NewSession(session_id=S2, source="desktop", parent_session_id=S1, profile_name="here"))
+    assert store.lineage.resume_lineage_ids(S2) == (S1, S2)
+    with pytest.raises(NotFound):
+        store.lineage.resume_lineage_ids(S2, owner="here")
+    with pytest.raises(NotFound):
+        store.messages.read_transcript_page(S2, TranscriptRead(include_lineage=True, lineage_owner="here"))
 
 
 def test_single_segment_display_cursor_walk_and_live_appends(backend, scope_a):

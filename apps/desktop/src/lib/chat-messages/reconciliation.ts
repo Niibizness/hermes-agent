@@ -41,6 +41,56 @@ const assistantTimelineMatch = (stored: ChatMessage, local: ChatMessage) => {
   return Boolean(storedText) && storedText === normalizedTimelineText(local)
 }
 
+// The cursor only moves backwards. Each position can fall out of a key's list once.
+function assistantPositions(messages: ChatMessage[], through: number) {
+  const positions = new Map<string, number[]>()
+
+  function keys(message: ChatMessage) {
+    const keys = ['id:' + message.id]
+    const text = normalizedTimelineText(message)
+
+    if (text) {
+      keys.push('text:' + text)
+    }
+
+    for (const part of message.parts) {
+      if (part.type === 'tool-call') {
+        keys.push('tool:' + part.toolCallId)
+      }
+    }
+
+    return keys
+  }
+
+  for (let index = 0; index <= through; index += 1) {
+    for (const key of keys(messages[index])) {
+      const list = positions.get(key)
+
+      if (list) {
+        list.push(index)
+      } else {
+        positions.set(key, [index])
+      }
+    }
+  }
+
+  return (message: ChatMessage, cursor: number) => {
+    let newest = -1
+
+    for (const key of keys(message)) {
+      const list = positions.get(key)
+
+      while (list?.length && list[list.length - 1] > cursor) {
+        list.pop()
+      }
+
+      newest = Math.max(newest, list?.at(-1) ?? -1)
+    }
+
+    return newest
+  }
+}
+
 const userTurnMatch = (stored: ChatMessage, local: ChatMessage) =>
   stored.role === 'user' &&
   local.role === 'user' &&
@@ -279,6 +329,7 @@ export function reconcileLocalAssistantTimeline(
   const localAssistants = currentMessages.filter(message => message.role === 'assistant' && !message.hidden)
   const matches = new Map<number, ChatMessage>()
   let localCursor = localAssistants.length - 1
+  let findMatch: ReturnType<typeof assistantPositions> | undefined
 
   for (let nextIndex = nextMessages.length - 1; nextIndex >= 0; nextIndex -= 1) {
     const message = nextMessages[nextIndex]
@@ -287,15 +338,21 @@ export function reconcileLocalAssistantTimeline(
       continue
     }
 
-    for (let localIndex = localCursor; localIndex >= 0; localIndex -= 1) {
-      const local = localAssistants[localIndex]
+    if (localCursor < 0) {
+      break
+    }
 
-      if (assistantTimelineMatch(message, local)) {
-        matches.set(nextIndex, local)
-        localCursor = localIndex - 1
+    // Aligned live snapshots already match by id without inspecting any parts.
+    let localIndex = localCursor
 
-        break
-      }
+    if (localAssistants[localCursor].id !== message.id) {
+      findMatch ??= assistantPositions(localAssistants, localCursor)
+      localIndex = findMatch(message, localCursor)
+    }
+
+    if (localIndex >= 0) {
+      matches.set(nextIndex, localAssistants[localIndex])
+      localCursor = localIndex - 1
     }
   }
 

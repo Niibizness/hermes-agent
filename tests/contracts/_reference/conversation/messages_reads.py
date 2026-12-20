@@ -100,7 +100,8 @@ class MessageReadsMixin(MessageBase):
 
     def read_transcript_page(self, session_id: SessionId, request: TranscriptRead = TranscriptRead()) -> TranscriptPage:
         scope = self._backend.scope
-        ids = self._ids(scope, session_id, request.include_lineage)
+        ids = (resume_lineage(self._backend, scope, str(session_id), owner=request.lineage_owner)
+               if request.include_lineage else [str(session_id)])
         cursor = request.before_cursor
         if cursor is not None and not cursor.matches_lineage(ids):
             raise ValueError("before_cursor does not belong to this session lineage")

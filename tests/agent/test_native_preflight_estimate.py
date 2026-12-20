@@ -58,6 +58,42 @@ def _history_with_checkpoint():
     return pre + [checkpoint_turn] + tail
 
 
+def test_post_tool_generic_pressure_counts_system_and_tools_once(monkeypatch):
+    from agent.turn_preflight import compress_after_tool_results
+
+    observed = []
+    compressor = SimpleNamespace(last_prompt_tokens=0, should_compress=lambda n: observed.append(n))
+    agent = _codex_agent(api_mode="chat_completions", context_compressor=compressor,
+                         tools=[{"type": "function", "function": {"name": "lookup", "description": "tool" * 50}}])
+    monkeypatch.setattr("agent.turn_preflight.ensure_compression_feasibility_checked", lambda *_: None)
+    messages = [{"role": "user", "content": "ask"}, {"role": "tool", "content": "result"}]
+    system = "system prompt " * 200
+    compress_after_tool_results(
+        agent, messages=messages, active_system_prompt=system, system_message=None, user_message="ask",
+        conversation_history=[], compression_attempts=0, max_compression_attempts=1,
+        effective_task_id=None, final_response=None, turn_exit_reason=None, current_turn_user_idx=0)
+    assert observed == [estimate_request_tokens_rough(messages, system_prompt=system, tools=agent.tools)]
+
+
+def test_usage_anchor_skips_native_history_conversion(monkeypatch):
+    from agent.turn_request_assembly import assemble_api_request
+    from agent.usage_anchor import capture_usage_anchor
+
+    messages = [{"role": "user", "content": "ask"}]
+    agent = _codex_agent(
+        _usage_anchor=capture_usage_anchor(5432, 0, messages), prefill_messages=[], _use_prompt_caching=False,
+        _sanitize_api_messages=lambda rows: rows, _drop_thinking_only_and_merge_users=lambda rows, **kw: rows)
+    monkeypatch.setattr("agent.turn_request_assembly.build_api_messages", lambda *a, **k: ([dict(messages[0])], ""))
+    calls = []
+    monkeypatch.setattr("agent.codex_responses_adapter.estimate_native_responses_preflight_tokens",
+                        lambda *a, **k: calls.append(a))
+    request = assemble_api_request(
+        agent, messages=messages, current_turn_user_idx=0, _ext_prefetch_cache=None, _plugin_user_context=None,
+        active_system_prompt="", pending_moa_prepared_request=None, request_logger=None)
+    assert request.request_pressure_tokens == 5432
+    assert not calls
+
+
 def test_returns_none_when_api_mode_is_not_codex_responses():
     agent = _codex_agent(api_mode="chat_completions")
     assert estimate_native_responses_preflight_tokens(agent, _history_with_checkpoint()) is None

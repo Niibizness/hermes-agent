@@ -240,23 +240,34 @@ class TestBlueBubblesGuidResolution:
 class TestBlueBubblesAttachmentDownload:
     """Verify _download_attachment routes to the correct cache helper."""
 
+    def test_oversize_attachment_stops_before_next_chunk(self, monkeypatch):
+        import asyncio
+
+        adapter = _make_adapter(monkeypatch)
+        chunks = []
+
+        class Body(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for chunk in (b"abc", b"de", b"more"):
+                    chunks.append(chunk)
+                    yield chunk
+
+        async def download():
+            transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=Body()))
+            async with httpx.AsyncClient(transport=transport) as adapter.client:
+                return await adapter._download_attachment("att", {"mimeType": "image/png"})
+
+        monkeypatch.setattr("gateway.platforms.base.get_inbound_media_max_bytes", lambda: 4)
+        assert asyncio.run(download()) is None
+        assert chunks == [b"abc", b"de"]
+
     def test_download_image_uses_image_cache(self, monkeypatch):
         """Image MIME routes to cache_image_from_bytes."""
         adapter = _make_adapter(monkeypatch)
         import asyncio
 
-        # Mock the HTTP client response
-        class MockResponse:
-            status_code = 200
-            content = b"\x89PNG\r\n\x1a\n"
-
-            def raise_for_status(self):
-                pass
-
-        async def mock_get(*args, **kwargs):
-            return MockResponse()
-
-        adapter.client = type("MockClient", (), {"get": mock_get})()
+        adapter.client = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, content=b"\x89PNG\r\n\x1a\n")))
 
         cached_path = None
 
@@ -271,9 +282,11 @@ class TestBlueBubblesAttachmentDownload:
         )
 
         att_meta = {"mimeType": "image/png", "transferName": "photo.png"}
-        result = asyncio.get_event_loop().run_until_complete(
-            adapter._download_attachment("att-guid-123", att_meta)
-        )
+        async def download():
+            async with adapter.client:
+                return await adapter._download_attachment("att-guid-123", att_meta)
+
+        result = asyncio.run(download())
         assert result == "/tmp/test_image.png"
 
     @pytest.mark.asyncio

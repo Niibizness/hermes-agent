@@ -20,6 +20,33 @@ const row = (id: string, role: 'user' | 'assistant', text: string, extra: Partia
   ...extra
 })
 
+it('indexes unmatched replies once and takes the newest eligible match across keys', () => {
+  let reads = 0
+  const cached = Array.from({ length: 200 }, (_, index) => {
+    const message = row(String(index), 'assistant', 'cached ' + index, { timestamp: index + 1 })
+    const parts = message.parts
+
+    return {
+      ...message,
+      get parts() {
+        reads += 1
+
+        return parts
+      }
+    }
+  })
+  const incoming = [
+    row('1', 'assistant', 'unrelated'),
+    row('0', 'assistant', ' cached   42 '),
+    ...Array.from({ length: 40 }, (_, index) => row('new-' + index, 'assistant', 'unseen ' + index))
+  ]
+  const merged = reconcileLocalAssistantTimeline(incoming, cached)
+
+  expect(merged[1].timestamp).toBe(43)
+  expect(merged[0].timestamp).toBe(2)
+  expect(reads).toBeLessThan(cached.length * 5)
+})
+
 it('reconciles only the represented failed tail, retaining its structured error and omitted segments', () => {
   const hydrated = toChatMessages([
     { role: 'user', content: 'read it', timestamp: 1 },

@@ -937,6 +937,24 @@ def _make_consumer() -> GatewayStreamConsumer:
     return GatewayStreamConsumer(adapter, "chat_test")
 
 
+def test_split_ledger_defers_copy_until_final_delivery():
+    consumer = _make_consumer()
+    consumer._turn_split_delivery = True
+    consumer._ceiling_hit = True
+    copied = []
+
+    class Delta(str):
+        def __radd__(self, prefix):
+            copied.append(len(prefix))
+            return prefix + str(self)
+
+    for _ in range(1000):
+        consumer._append_accumulated(Delta("hello "))
+    consumer._record_turn_final_payload("tail")
+    assert consumer.delivered_final_matches("hello " * 1000) is True
+    assert not copied
+
+
 class TestFilterAndAccumulate:
     """Unit tests for _filter_and_accumulate think-block suppression."""
 

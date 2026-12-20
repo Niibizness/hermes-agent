@@ -24,6 +24,7 @@ from persistence.conversation.messages import (
     RowStamp,
     TranscriptRow,
 )
+from persistence.core.errors import NotFound
 from persistence.core.identity import JsonValue, MessageId, SessionId
 
 from .._real_text import real_as_text
@@ -540,10 +541,13 @@ def rows_of(backend: InMemoryBackend, scope: ProfileScope, session_ids: Sequence
     return out
 
 
-def resume_lineage(backend: InMemoryBackend, scope: ProfileScope, session_id: str) -> list[str]:
+def resume_lineage(backend: InMemoryBackend, scope: ProfileScope, session_id: str, *, owner: Optional[str] = None) -> list[str]:
     """The sessions a display resume reads, root first: the session and its verified compression ancestors, or the session alone for a fork child (``SessionMessagesMixin._resume_lineage_ids``)."""
     table: dict[str, dict[str, Any]] = backend.scope_store(scope).get("sessions", {})
-    return list(reversed(backend.sessions._resume_lineage_ids(table, session_id)))
+    ids = list(reversed(backend.sessions._resume_lineage_ids(table, session_id)))
+    if owner is not None and any(sid not in table or table[sid].get("profile_name") not in (None, owner) for sid in ids):
+        raise NotFound("session", session_id)
+    return ids
 
 
 def compression_ancestors(backend: InMemoryBackend, scope: ProfileScope, session_id: str) -> list[str]:

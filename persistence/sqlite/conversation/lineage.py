@@ -154,10 +154,10 @@ class SQLiteLineageRepository:
         with refusals(holder, session_id):
             return SessionId(resolve_resume_session_id(holder, session_id))
 
-    def resume_lineage_ids(self, session_id: SessionId) -> tuple[SessionId, ...]:
+    def resume_lineage_ids(self, session_id: SessionId, *, owner: Optional[str] = None) -> tuple[SessionId, ...]:
         holder = self._store.holder()
         with refusals(holder, session_id):
-            return tuple(SessionId(sid) for sid in _resume_lineage_ids(holder, session_id))
+            return tuple(SessionId(sid) for sid in _resume_lineage_ids(holder, session_id, owner=owner))
 
     def delegated_child_lineage_ids(self, session_id: SessionId) -> tuple[SessionId, ...]:
         holder = self._store.holder()

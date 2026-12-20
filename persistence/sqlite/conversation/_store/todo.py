@@ -101,8 +101,8 @@ def _removed_todo_copies(holder: StoreHolder, conn, session_ids: list[str]) -> d
     for row in conn.execute(
             "SELECT id, role, timestamp, tool_call_id, tool_calls, tool_name, message_uid, absorbed_message_uids, "
             "display_identity, CASE WHEN display_identity IS NULL THEN content END AS content "
-            f"FROM messages WHERE session_id IN ({','.join('?' * len(session_ids))}) AND active = 0 "
-            f"AND compacted = 0 AND role = 'tool' AND {_TODO_TOOLS}", tuple(session_ids)):
+            "FROM messages WHERE session_id IN (SELECT value FROM json_each(?)) AND active = 0 "
+            f"AND compacted = 0 AND role = 'tool' AND {_TODO_TOOLS}", (json.dumps(session_ids),)):
         for copy in _todo_copies(holder, row, row["display_identity"]):
             removed[copy] = max(removed.get(copy, 0), row["id"])
     return removed

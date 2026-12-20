@@ -645,8 +645,13 @@ class TestFetchContentMessageId:
 
         class _Resp:
             status = 200
-            async def read(self):
-                return b"data"
+            headers = {}
+            @property
+            def content(self):
+                return self
+            async def iter_chunked(self, size):
+                yield b"da"
+                yield b"ta"
             async def __aenter__(self):
                 return self
             async def __aexit__(self, *a):
@@ -663,6 +668,12 @@ class TestFetchContentMessageId:
 
         client._session = staticmethod(lambda timeout: _Session())
         return client, seen
+
+    def test_chunked_content_exceeding_limit_is_rejected(self, monkeypatch):
+        monkeypatch.setattr("gateway.platforms.base.get_inbound_media_max_bytes", lambda: 3)
+        client, _ = self._client_with_recorder()
+        with pytest.raises(ValueError, match="too large"):
+            asyncio.run(client.fetch_content("325708"))
 
     def test_numeric_id_fetches_its_content_url(self):
         client, seen = self._client_with_recorder()

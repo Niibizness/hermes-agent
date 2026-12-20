@@ -14,13 +14,14 @@ from persistence.sqlite.conversation._store.compaction_display import (
     display_copy_order_sql, legacy_copy_filter, not_a_later_copy_sql,
 )
 from persistence.sqlite.conversation._store.messages import (
-    _decode_content, _decode_display_metadata, _dedupe_display_generations, _display_set, _encode_content,
+    _decode_content, _decode_display_metadata, _dedupe_display_generations, _encode_content,
     _resume_lineage_ids, _row_to_message_dict,
 )
 from persistence.sqlite.conversation._store.messages_sql import (
-    _DISPLAY_ACTIVE_CLAUSE, DISPLAY_VISIBLE_SQL, _lineage_rows_sql,
+    DISPLAY_VISIBLE_SQL,
 )
-from persistence.sqlite.conversation._store.sql_common import _placeholders
+from persistence.sqlite.conversation._store.lineage_projection import read_identities
+from persistence.sqlite.conversation._store.sql_common import _in_one_read, _placeholders
 from persistence.sqlite.conversation._store.uid_projection import shown_id_sql, slot_sql, uid_admit_sql, with_earliest_timestamps, with_timestamp
 from persistence.sqlite.conversation._store.tool_preview import (
     build_tool_preview_select, fetch_rows_by_ids_with_preview,
@@ -125,21 +126,14 @@ def _display_rows_sql(conn, session_id, *, users_only=False):
     ), display_rows AS (SELECT {shown} AS row_id, sort_id FROM ranked WHERE preference = 1)"""
 
 
-# What the shared display dedupe reads of a row: never reasoning or other payload columns. ``api_content`` only
-# on a steer row, which is keyed on the words in that sidecar (#132165).
-_DEDUPE_COLUMNS = ("id, session_id, role, content, timestamp, tool_call_id, tool_calls, tool_name, display_kind, "
-                   "display_metadata, display_identity, display_order, active, compacted, message_uid, "
-                   "absorbed_message_uids, _compressed_summary, "
-                   f"CASE WHEN display_kind = '{STEER_DISPLAY_KIND}' THEN api_content END AS api_content")
-
-
 def _lineage_display_rows(db, lineage, *, users_only=False):
     """A rotated lineage's display rows, deduped exactly as the /messages lineage read dedupes them, each with
     its message's first durable row id (the cursor no compaction or rotation moves). Per-segment
     ``display_order`` is not comparable across segments, so the single-segment SQL cannot serve a lineage."""
     first_ids = {}
-    sql = _lineage_rows_sql(_DEDUPE_COLUMNS, lineage, _DISPLAY_ACTIVE_CLAUSE + (" AND role = 'user'" if users_only else ""))
-    rows = _dedupe_display_generations(db, _display_set(db, sql, lineage), drop_removed=True, first_ids=first_ids)
+    identities = _in_one_read(db, lambda conn: read_identities(
+        db, conn, lineage, display=True, active_clause="", users_only=users_only))
+    rows = _dedupe_display_generations(db, identities, drop_removed=True, projected=True, first_ids=first_ids)
     return [(row, first_ids.get(row["id"], row["id"])) for row in rows]
 
 
@@ -156,7 +150,7 @@ def _lineage_read(db, session_id, read):
     snapshot). With a pooled reader every statement shares ONE read snapshot. Without one (the web routes'
     read-only store) nothing can be pinned, since a nested read takes the store's lock again, so each read
     is its own: the display list is still one transaction, and the jump page checks its own rows."""
-    if len(_resume_lineage_ids(db, session_id)) < 2:
+    if not db._read_one("SELECT 1 FROM sessions WHERE id = ? AND parent_session_id IS NOT NULL", (session_id,)):
         return None
     with db.transcript_read_snapshot():
         lineage = _resume_lineage_ids(db, session_id)
@@ -177,14 +171,14 @@ def _lineage_prompt_page(db, lineage, row_id, limit, tool_preview_chars=None, ex
     for _ in range(_STABLE_READS):
         shown = [row for row, _ in _lineage_display_rows(db, lineage)]
         at = next((i for i, row in enumerate(shown) if row["id"] == row_id), None)
-        if at is None or shown[at]["role"] != "user" or not _row_preview(db, shown[at]):
+        if at is None or shown[at]["role"] != "user":
             return None
         ids = [row["id"] for row in shown[at:at + limit]]
         with db._read_ctx() as conn:
-            full = {row["id"]: row for row in (conn.execute(
-                f"SELECT * FROM messages WHERE id IN ({_placeholders(ids)})", ids) if tool_preview_chars is None
-                else fetch_rows_by_ids_with_preview(conn, ids, tool_preview_chars=tool_preview_chars,
-                                                    extra_whole_tool_names=extra_whole_tool_names))}
+            full = {row["id"]: row for row in fetch_rows_by_ids_with_preview(
+                conn, ids, tool_preview_chars=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names)}
+        if row_id in full and not _row_preview(db, full[row_id]):
+            return None
         stamps = {row["id"]: row["timestamp"] for row in shown[at:at + limit]}
         if len(full) == len(ids):
             return [with_timestamp(full[i], stamps[i]) for i in ids], at, len(shown)

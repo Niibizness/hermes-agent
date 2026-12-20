@@ -302,6 +302,18 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 if inspect.isawaitable(result):
                     await result
 
+    @property
+    def _stream_ledger(self) -> str:
+        """Materialize the full reply only at a delivery or reconciliation boundary."""
+        if len(self._ledger_parts) > 1:
+            self._ledger_parts = ["".join(self._ledger_parts)]
+        return self._ledger_parts[0] if self._ledger_parts else ""
+
+    @_stream_ledger.setter
+    def _stream_ledger(self, text: str) -> None:
+        self._ledger_parts = [text] if text else []
+        self._ledger_length = len(text)
+
     def _append_accumulated(self, text: str) -> None:
         """Append to the live buffer and the split-stable stream ledger."""
         if not text:
@@ -311,7 +323,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             self._tool_progress_active = False
         if not getattr(self, "_ceiling_hit", False):  # a reply being handed off as a file shows nothing more
             self._accumulated += text
-        self._stream_ledger += text
+        self._ledger_parts.append(text)
+        self._ledger_length += len(text)
 
     def _mark_skip_redundant_finalize(self) -> None:
         """Mark the turn final as delivered by a prior mid-stream edit.  Records what was
@@ -343,7 +356,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         """Record what the user actually saw as this turn's final answer.  On a split ``text``
         is only the trailing chunk, so the un-truncated ``_stream_ledger`` is recorded — else
         the gateway sees a mismatch and re-sends an answer the user already received."""
-        if self._turn_split_delivery and self._stream_ledger:
+        if self._turn_split_delivery and self._ledger_length:
             text = self._stream_ledger
         self._delivered_final_text = self._display_payload(text)
 

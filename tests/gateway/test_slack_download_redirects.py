@@ -1,6 +1,7 @@
 """Authenticated Slack downloads retain the token only on validated CDN hops."""
 import asyncio
 import socket
+import threading
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -49,6 +50,28 @@ def install_transport(monkeypatch):
         # httpx redirect/header handling and the production response hook stay real.
         monkeypatch.setattr("utils.url_safety.create_ssrf_safe_async_client", client)
     return install
+
+
+def test_download_stops_at_cap_and_checks_each_hop_off_loop(adapter, install_transport, monkeypatch):
+    checks = []
+    def check(url):
+        checks.append((url, threading.get_ident()))
+        return True
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"abc"
+            yield b"de"
+            pytest.fail("read past the limit")
+
+    monkeypatch.setattr("utils.url_safety.is_safe_url", check)
+    monkeypatch.setattr("gateway.platforms.base.get_inbound_media_max_bytes", lambda: 4)
+    install_transport(lambda req: httpx.Response(302, headers={"location": ORIGIN})
+                      if str(req.url) == START else httpx.Response(200, stream=Body()))
+    with pytest.raises(ValueError, match="too large"):
+        asyncio.run(adapter._download_slack_file_bytes(START))
+    assert {url for url, _ in checks} == {START, ORIGIN}
+    assert all(worker != threading.get_ident() for _, worker in checks)
 
 
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])

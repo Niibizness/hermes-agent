@@ -39,7 +39,7 @@ from hermes_cli.web_routers._common import (
 )
 from persistence.conversation.messages import TranscriptCursor, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import SessionCountQuery, SessionOrder, SessionQuery, SessionWindow
-from persistence.core.errors import AuthorityRefusal, CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced
+from persistence.core.errors import AuthorityRefusal, CorruptStoreError, NotFound, PersistenceError, SearchIndexCorrupt, StoreReplaced
 from persistence.core.health import StorageState
 from persistence.housekeeping.maintenance import PruneCriteria
 from persistence_assembly import profile_scope, storage_health, store_location
@@ -1029,6 +1029,9 @@ def _bound_local_target(store, sid: str, owner: str) -> Optional[str]:
     Reset ends the logical row, so the generic resume resolver does not follow it.
     An invalid creation receipt must never fall back to that parent's old history.
     """
+    row = store.sessions.get(sid)
+    if row is None or row.profile_name not in (None, owner):
+        raise HTTPException(status_code=404, detail=_NOT_FOUND)
     try:
         if not store.bindings.binding_marks(sid).policy:
             return None
@@ -1039,22 +1042,22 @@ def _bound_local_target(store, sid: str, owner: str) -> Optional[str]:
     except (AuthorityRefusal, ValueError, KeyError, TypeError) as exc:
         _log.warning("invalid local-owner receipt for session %s: %s", sid, exc)
         raise HTTPException(status_code=503, detail="storage_unavailable") from exc
-    for segment in store.lineage.resume_lineage_ids(target):
-        row = store.sessions.get(segment)
-        if row is None or row.profile_name not in (None, owner):
-            raise HTTPException(status_code=404, detail=_NOT_FOUND)
     return target
 
 
-def _history_session_id(store, sid: str, owner: str) -> tuple[str, str]:
-    row = store.sessions.get(sid)
-    if row is None or row.profile_name not in (None, owner):
-        raise HTTPException(status_code=404, detail=_NOT_FOUND)
+def _check_bound_lineage(store, target: str, owner: str) -> None:
+    try:
+        store.lineage.resume_lineage_ids(target, owner=owner)
+    except NotFound:
+        raise HTTPException(status_code=404, detail=_NOT_FOUND) from None
+
+
+def _history_session_id(store, sid: str, owner: str) -> tuple[str, str, Optional[str]]:
     target = _bound_local_target(store, sid, owner)
     if target is not None:
-        return sid, target
+        return sid, target, owner
     sid = store.lineage.resolve_resume_target(sid)
-    return sid, sid
+    return sid, sid, None
 
 
 @manage_router.get("/api/sessions/{session_id}/messages")
@@ -1074,7 +1077,7 @@ async def get_session_messages(
         if not sid:
             return None
         # Keep the logical owner in responses while reading its current transcript.
-        sid, read_sid = _history_session_id(store, sid, _serving_profile(profile))
+        sid, read_sid, lineage_owner = _history_session_id(store, sid, _serving_profile(profile))
         # This read scans an unindexed segment; once it is backfilled the next pages the index.
         heal = read_sid if include_compacted and not store.messages.display_index_complete(read_sid) else None
         # Always page (an omitted limit used to load whole transcripts). Explicit
@@ -1090,13 +1093,15 @@ async def get_session_messages(
         # (#51058).
         page = store.messages.read_transcript_page(read_sid, TranscriptRead(
             view=view, limit=_limit, offset=offset, latest=latest_page,
-            before_cursor=parsed_cursor, include_lineage=True,
+            before_cursor=parsed_cursor, include_lineage=True, lineage_owner=lineage_owner,
             tool_preview_chars=tool_preview_chars))
         rows = [row.as_wire_row() for row in page.rows]
         return sid, _limit, latest_page, rows, page.has_more, page.next_cursor, heal and (store.scope.profile_dir, heal)
 
     try:
         result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
+    except NotFound:
+        raise HTTPException(status_code=404, detail=_NOT_FOUND) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     if result is None:
@@ -1134,12 +1139,9 @@ def _timeline_session_id(store, session_id: str, owner: str) -> tuple[str, str]:
         row = store.sessions.get(sid)
         return row is not None and row.profile_name in (None, owner)
 
-    if not owned(session_id):
-        raise HTTPException(status_code=404, detail=_NOT_FOUND)
     target = _bound_local_target(store, session_id, owner)
     if target is not None:
-        if not owned(target):
-            raise HTTPException(status_code=404, detail=_NOT_FOUND)
+        _check_bound_lineage(store, target, owner)
         return session_id, target
     sid = store.lineage.resolve_resume_target(session_id)
     if not owned(sid):
@@ -1214,7 +1216,9 @@ async def get_session_message(
         sid = _resolve_session_id(store, session_id)
         if not sid:
             return None
-        sid, read_sid = _history_session_id(store, sid, _serving_profile(profile))
+        sid, read_sid, lineage_owner = _history_session_id(store, sid, _serving_profile(profile))
+        if lineage_owner is not None:
+            _check_bound_lineage(store, read_sid, lineage_owner)
         row = store.messages.read_display_message(read_sid, message_id, include_lineage=True)
         if row is None:
             return None

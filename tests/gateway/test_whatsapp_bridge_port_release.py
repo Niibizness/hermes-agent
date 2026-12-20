@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import time
+import threading
 from pathlib import Path
 from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -129,6 +130,25 @@ def _make_adapter(bridge_script: str, session_path: Path, port: int):
     adapter._message_queue = asyncio.Queue()
     adapter._http_session = None
     return adapter
+
+
+def test_listener_probes_run_off_loop(monkeypatch, tmp_path):
+    from plugins.platforms.whatsapp import adapter as whatsapp, bridge_ownership
+
+    adapter = _make_adapter("bridge.js", tmp_path, 1234)
+    probes = []
+    def listeners(port):
+        probes.append((port, threading.get_ident()))
+        return [4242]
+
+    monkeypatch.setattr(whatsapp, "_port_listener_pids", listeners)
+    monkeypatch.setattr(whatsapp, "_BRIDGE_PORT_FREE_TIMEOUT_S", 0)
+    monkeypatch.setattr(bridge_ownership, "port_is_free", lambda port: False)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    assert asyncio.run(adapter._unidentified_holder_remains())
+    assert not asyncio.run(adapter._wait_bridge_port_free())
+    assert [port for port, _ in probes] == [1234, 1234]
+    assert all(worker != threading.get_ident() for _, worker in probes)
 
 
 class _AsyncCM:

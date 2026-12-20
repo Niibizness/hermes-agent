@@ -128,13 +128,13 @@ def transcript_cursor_state(holder: StoreHolder, session_id: str, through_id: in
     id <= *through_id* (only it is appended to) and every live row of its other segments; every inactive row;
     the summed revision."""
     ids = list(lineage_ids) or [session_id]
-    marks = _placeholders(ids)
+    marks = "SELECT value FROM json_each(?1)"
     row = holder._read_one(
         f"SELECT (SELECT COUNT(*) FROM messages WHERE session_id IN ({marks}) AND active = 1"
         " AND (session_id <> ? OR id <= ?)),"
         f" (SELECT COUNT(*) FROM messages WHERE session_id IN ({marks}) AND active = 0),"
         f" (SELECT COALESCE(SUM(transcript_revision), 0) FROM sessions WHERE id IN ({marks}))",
-        (*ids, session_id, int(through_id), *ids, *ids))
+        (json.dumps(ids), session_id, int(through_id)))
     if row is None:
         return 0, 0, 0
     return int(row[0]), int(row[1]), int(row[2])

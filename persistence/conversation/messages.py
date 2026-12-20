@@ -988,6 +988,7 @@ class TranscriptRead:
     """What ``read_transcript`` / ``read_transcript_page`` reads: the ``view``, a page (``limit`` ``None`` reads to the end, ``offset`` skips, ``latest`` pages back from the newest end and still returns chronological order), keyset paging after ``after_id`` or backward before ``before_cursor``, and ``include_lineage`` to read the compression lineage root to tip.
 
     ``after_id`` combines with neither ``latest`` or ``offset``, nor the ``DISPLAY`` view, nor ``include_lineage``.
+    ``lineage_owner`` rejects missing or foreign-owned segments with ``NotFound`` during the lineage read.
     ``before_cursor`` requires ``latest=True``, matching ``view``, and zero ``offset`` / no ``after_id``.
     ``tool_preview_chars`` optionally slices long generic ``tool`` row bodies inside storage (keeping
     structured card tool results whole) and stamps ``content_truncated`` / ``content_bytes`` / ``content_chars``.
@@ -1002,8 +1003,11 @@ class TranscriptRead:
     include_lineage: bool = False
     tool_preview_chars: Optional[int] = None
     extra_whole_tool_names: frozenset[str] = frozenset()
+    lineage_owner: Optional[str] = None
 
     def __post_init__(self) -> None:
+        if self.lineage_owner is not None and not self.include_lineage:
+            raise ValueError("lineage_owner requires include_lineage")
         if self.after_id is not None and (self.latest or self.offset):
             raise ValueError("after_id is incompatible with latest/offset paging")
         if self.after_id is not None and self.view is TranscriptView.DISPLAY:

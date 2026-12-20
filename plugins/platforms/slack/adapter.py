@@ -54,6 +54,7 @@ from gateway.platforms.helpers import (
 from plugins.platforms.slack.adapter_config_readers import (
     _extra_or_env_channel_set_getter, _extra_or_env_flag_getter)
 from gateway.platforms.base import (
+    read_httpx_body_with_limit,
     gateway_trust_env, BasePlatformAdapter, ExecApprovalPrompt,
     SendResult, SUPPORTED_DOCUMENT_TYPES, SUPPORTED_VIDEO_TYPES, _TEXT_INJECT_EXTENSIONS,
     is_host_excluded_by_no_proxy, resolve_proxy_url, safe_proxy_url_for_log, ssrf_redirect_guard, describe_proxy_error,
@@ -141,6 +142,41 @@ def _slack_unfurl_kwargs(extra: Optional[dict[str, Any]]) -> dict[str, bool]:
         elif isinstance(val, str) and val.strip().lower() in _BOOL_WORDS:
             kwargs[key] = val.strip().lower() in {"1", "true", "yes", "on"}
     return kwargs
+
+
+async def _stream_slack_file(client, url: str, bot_token: str, html_label: str) -> bytes:
+    from utils.url_safety import is_safe_url, redirect_target_from_response
+
+    redirects = 0
+    while True:
+        # Enterprise Grid needs the token on files-origin, but never send it off Slack's CDN.
+        async with client.stream("GET", url, headers={"Authorization": f"Bearer {bot_token}"}) as response:
+            target = redirect_target_from_response(response) if response.status_code in (301, 302, 303, 307, 308) else None
+            if not target:
+                response.raise_for_status()
+                ct = response.headers.get("content-type", "")
+                if "text/html" in ct:
+                    raise ValueError(
+                        f"Slack returned HTML instead of {html_label} (content-type: {ct}); "
+                        "check bot token scopes and file permissions, or a cross-origin "
+                        "redirect dropped the token (Enterprise Grid files-origin)")
+                return await read_httpx_body_with_limit(response, media_type="Slack file")
+            if not await asyncio.to_thread(is_safe_url, target):
+                raise ValueError(
+                    "Blocked unsafe Slack file redirect (SSRF protection): "
+                    f"{safe_url_for_log(target)}")
+            if not is_slack_file_url(target):
+                if is_slack_signin_redirect(target):
+                    raise ValueError(
+                        f"Slack returned HTML instead of {html_label} (sign-in redirect); "
+                        "check bot token scopes and file permissions")
+                raise ValueError(
+                    "Blocked non-Slack-CDN file redirect (token-exfiltration protection): "
+                    f"{safe_url_for_log(target)}")
+            if redirects == 3:
+                raise ValueError("Too many Slack file redirects (maximum 3)")
+            url = target
+            redirects += 1
 
 
 async def _read_error_text_limited(
@@ -3402,7 +3438,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if not self._app:
             return SendResult(success=False, error="Not connected")
         from utils.url_safety import create_ssrf_safe_async_client, is_safe_url
-        if not is_safe_url(image_url):
+        if not await asyncio.to_thread(is_safe_url, image_url):
             logger.warning("[Slack] Blocked unsafe image URL (SSRF protection)")
             return await super().send_image(
                 chat_id, image_url, caption, reply_to, metadata=metadata)
@@ -3412,10 +3448,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 """Re-check redirect targets so public URLs cannot bounce into private IPs."""
                 from utils.url_safety import redirect_target_from_response
                 redirect_url = redirect_target_from_response(response)
-                if redirect_url and not is_safe_url(redirect_url):
+                if redirect_url and not await asyncio.to_thread(is_safe_url, redirect_url):
                     raise ValueError("Blocked redirect to private/internal address")
 
-            from gateway.platforms.base import read_httpx_body_with_limit
             # Download the image first
             async with create_ssrf_safe_async_client(
                 timeout=30.0, follow_redirects=True,
@@ -6389,9 +6424,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         re-validated; an HTML body (sign-in page) is rejected so bogus bytes are never cached."""
         import httpx
         from utils.url_safety import (
-            create_ssrf_safe_async_client, is_safe_url, redirect_target_from_response,
+            create_ssrf_safe_async_client, is_safe_url,
         )
-        if not is_safe_url(url):
+        if not await asyncio.to_thread(is_safe_url, url):
             raise ValueError(
                 f"Blocked unsafe Slack file URL (SSRF protection): {safe_url_for_log(url)}")
         if not is_slack_file_url(url):
@@ -6404,42 +6439,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         ) as client:
             for attempt in range(3):
                 try:
-                    download_url = url
-                    redirect_count = 0
-                    while True:
-                        # httpx drops Authorization across origins. Enterprise Grid
-                        # needs it on files-origin, but never send it off Slack's CDN.
-                        response = await client.get(
-                            download_url, headers={"Authorization": f"Bearer {bot_token}"})
-                        if response.status_code not in (301, 302, 303, 307, 308):
-                            break
-                        target = redirect_target_from_response(response)
-                        if not target:
-                            break  # raise_for_status reports the malformed redirect.
-                        if not is_safe_url(target):
-                            raise ValueError(
-                                "Blocked unsafe Slack file redirect (SSRF protection): "
-                                f"{safe_url_for_log(target)}")
-                        if not is_slack_file_url(target):
-                            if is_slack_signin_redirect(target):
-                                raise ValueError(
-                                    f"Slack returned HTML instead of {html_label} (sign-in redirect); "
-                                    "check bot token scopes and file permissions")
-                            raise ValueError(
-                                "Blocked non-Slack-CDN file redirect (token-exfiltration protection): "
-                                f"{safe_url_for_log(target)}")
-                        if redirect_count == 3:
-                            raise ValueError("Too many Slack file redirects (maximum 3)")
-                        download_url = target
-                        redirect_count += 1
-                    response.raise_for_status()
-                    ct = response.headers.get("content-type", "")
-                    if "text/html" in ct:
-                        raise ValueError(
-                            f"Slack returned HTML instead of {html_label} (content-type: {ct}); "
-                            "check bot token scopes and file permissions, or a cross-origin "
-                            "redirect dropped the token (Enterprise Grid files-origin)")
-                    return response.content
+                    return await _stream_slack_file(client, url, bot_token, html_label)
                 except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
                     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 429:
                         raise

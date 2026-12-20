@@ -434,19 +434,6 @@ const ReasoningAccordionGroup: FC<{ children?: ReactNode; endIndex: number; star
         .some(p => p?.type === 'reasoning' && p.status?.type !== 'complete')
   )
 
-  // A reasoning group with no readable text is pure noise — drop the whole
-  // "Thinking" disclosure rather than leave an empty header eating a row. This
-  // applies live too: encrypted/spinner-coerced reasoning (Opus reasoning max)
-  // never carries visible text, and the bottom-of-thread loader already signals
-  // "thinking", so an empty header is never wanted. Real reasoning surfaces the
-  // instant its first token lands. Readable is what the body renders: a part
-  // holding only `<think>` tags or zero-width characters would expand to nothing.
-  const hasContent = useAuiState(s =>
-    s.message.parts
-      .slice(Math.max(0, startIndex), endIndex + 1)
-      .some(p => p?.type === 'reasoning' && typeof p.text === 'string' && hasReadableReasoning(p.text))
-  )
-
   const timestamp = useAuiState(s =>
     s.message.parts.slice(Math.max(0, startIndex), endIndex + 1).reduce<number | undefined>((earliest, part) => {
       const value = part.type === 'reasoning' ? (part as { timestamp?: number }).timestamp : undefined
@@ -463,19 +450,36 @@ const ReasoningAccordionGroup: FC<{ children?: ReactNode; endIndex: number; star
     }, undefined)
   )
 
-  // Live, the newest line of the thought; settled, its opening line.
+  const folded = useWorkFolded(messageId, startIndex)
+  const preview = useMemo(createReasoningPreview, [messageId, startIndex])
   const snippet = useAuiState(s => {
-    const text = s.message.parts
-      .slice(Math.max(0, startIndex), endIndex + 1)
-      .map(part => (part.type === 'reasoning' && typeof part.text === 'string' ? reasoningDisplayText(part.text) : ''))
-      .join('\n')
+    if (!showReasoning || folded) {
+      return null
+    }
 
-    return reasoningSnippet(text, pending)
+    let result: string | null = null
+
+    for (let i = Math.max(0, startIndex); i <= endIndex; i += 1) {
+      const part = s.message.parts[i]
+
+      if (part?.type !== 'reasoning' || typeof part.text !== 'string') {
+        continue
+      }
+
+      const line = preview(i, part.text, pending)
+
+      if (line !== null && (result === null || (pending && line))) {
+        result = line
+      }
+      if (!pending && result) {
+        break
+      }
+    }
+
+    return result
   })
 
-  const folded = useWorkFolded(messageId, startIndex)
-
-  if (!hasContent || !showReasoning || folded) {
+  if (snippet === null) {
     return null
   }
 
@@ -533,7 +537,6 @@ function clipGraphemes(text: string, max: number, end: 'head' | 'tail'): string 
   return ''
 }
 
-
 /** One readable line of reasoning: markdown markers stripped. Settled, the opening of its first
  *  line; live, the TAIL of its newest line, so a model reasoning in one long paragraph visibly
  *  moves as tokens stream instead of freezing on that paragraph's first words. */
@@ -563,6 +566,82 @@ export function reasoningSnippet(text: string, live: boolean): string {
   const boundary = tail.search(/\s\S/)
 
   return `…${boundary >= 0 && boundary < 24 ? tail.slice(boundary + 1) : tail}`
+}
+
+interface ReasoningPreview {
+  text: string
+  live: boolean
+  lineStart: number
+  previous: string | null
+  snippet: string | null
+  tagged: boolean
+}
+
+function previewLine(text: string, live: boolean): string | null {
+  if (!hasReadableReasoning(text)) {
+    return null
+  }
+
+  return reasoningSnippet(reasoningDisplayText(text), live)
+}
+
+function liveReasoningLine(text: string, lineStart: number) {
+  // A plain tail wider than the grapheme window determines the entire excerpt.
+  // Markdown and long whitespace runs still need the start of the line.
+  const windowSize = SNIPPET_MAX_CHARS + CLIP_WINDOW_SLACK
+  const tail = text.slice(Math.max(lineStart, text.length - windowSize * 2))
+  const bounded =
+    tail.length > windowSize &&
+    !/[*_`<]/.test(tail) &&
+    tail.replace(/^[\s#>•-]+/, '').trimEnd().length > windowSize &&
+    hasReadableReasoning(tail)
+
+  return previewLine(bounded ? tail : text.slice(lineStart), true)
+}
+
+// Keep the last complete line while the next one is still blank. A wrapper can span
+// lines, so tagged parts and edits go through the full display normalizer.
+export function createReasoningPreview() {
+  const parts = new Map<number, ReasoningPreview>()
+
+  return (index: number, text: string, live: boolean) => {
+    const cached = parts.get(index)
+
+    if (cached?.text === text && cached.live === live) {
+      return cached.snippet
+    }
+
+    const prior = live && cached?.live && text.startsWith(cached.text) ? cached : undefined
+    const delta = text.slice(prior?.text.length ?? 0)
+    const tagged = Boolean(prior?.tagged || delta.includes('<'))
+    let lineStart = prior?.lineStart ?? 0
+    let previous = prior?.previous ?? null
+    let snippet: string | null
+
+    if (live && !tagged) {
+      const newline = delta.lastIndexOf('\n')
+
+      if (newline >= 0) {
+        const end = text.length - delta.length + newline
+        const complete = previewLine(text.slice(lineStart, end), true)
+
+        if (complete || previous === null) {
+          previous = complete
+        }
+        lineStart = end + 1
+      }
+
+      const current = liveReasoningLine(text, lineStart)
+
+      snippet = current || (previous ?? current)
+    } else {
+      snippet = previewLine(text, live)
+    }
+
+    parts.set(index, { text, live, lineStart, previous, snippet, tagged })
+
+    return snippet
+  }
 }
 
 // Read the part from context, same contract as MarkdownText's

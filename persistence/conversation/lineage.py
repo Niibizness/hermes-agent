@@ -124,8 +124,8 @@ class LineageRepository(Protocol):
         """The session a resume loads: the tip, then the deepest session below it through non-fork children that holds rows. Never raises: a failure returns the id resolved so far."""
         ...
 
-    def resume_lineage_ids(self, session_id: SessionId) -> tuple[SessionId, ...]:
-        """The segments a display resume of the session reads, root first: its verified compression lineage (each hop a compression continuation of a parent ended by compression), or the session alone for a fork, reset or tool child, a plain session and an unknown id."""
+    def resume_lineage_ids(self, session_id: SessionId, *, owner: Optional[str] = None) -> tuple[SessionId, ...]:
+        """The segments a display resume of the session reads, root first: its verified compression lineage (each hop a compression continuation of a parent ended by compression), or the session alone for a fork, reset or tool child, a plain session and an unknown id. With ``owner``, raise ``NotFound`` for a missing session or a segment owned by another profile."""
         ...
 
     def delegated_child_lineage_ids(self, session_id: SessionId) -> tuple[SessionId, ...]:

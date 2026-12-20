@@ -673,7 +673,7 @@ class InMemorySessionRepository(SessionTitlesConfigMixin, SessionDeleteMixin, Se
         if row is None or self._is_fork_child_row(row):
             return [session_id]
         chain = [session_id]
-        while len(chain) < 100 and not self._is_fork_child_row(row, include_reset=True):
+        while len(chain) <= 1000 and not self._is_fork_child_row(row, include_reset=True):
             parent = table.get(row["parent_session_id"]) if row["parent_session_id"] else None
             if parent is None or parent["end_reason"] != END_REASON_COMPRESSION or parent["session_id"] in chain:
                 break

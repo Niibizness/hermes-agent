@@ -12,6 +12,8 @@ import base64
 import io
 import json
 import posixpath
+import threading
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -192,13 +194,45 @@ def test_prepare_image_flattens_jpeg_incompatible_modes(tmp_path, mode, color):
         image.info["transparency"] = 0
     image.save(image_path)
 
-    prepared_path, thumb_uri = SimplexAdapter._prepare_image(str(image_path))
+    prepared_path, thumb_uri = SimplexAdapter._prepare_image(str(image_path), str(tmp_path))
 
     assert prepared_path == str(image_path)
     encoded = thumb_uri.removeprefix(_simplex._THUMB_URI_PREFIX)
     with Image.open(io.BytesIO(base64.b64decode(encoded))) as thumbnail:
         assert thumbnail.mode == "RGB"
         assert thumbnail.size == (128, 64)
+
+
+def test_send_gif_preserves_sibling_and_releases_conversion_on_failure(tmp_path, monkeypatch):
+    from PIL import Image
+
+    adapter = _adapter_with_ws()
+    source = tmp_path / "photo.gif"
+    Image.new("RGB", (4, 4)).save(source)
+    sibling = source.with_suffix(".png")
+    sibling.write_bytes(b"keep")
+    prepared = []
+    workers = []
+    prepare = adapter._prepare_image
+
+    def track_thread(*args):
+        workers.append(threading.get_ident())
+        return prepare(*args)
+
+    async def fail_send(chat_id, items, error):
+        path = Path(items[0]["filePath"])
+        prepared.append(path)
+        with Image.open(path) as converted:
+            assert converted.format == "PNG"
+        return _simplex.SendResult(success=False, error=error)
+
+    monkeypatch.setattr(adapter, "_prepare_image", track_thread)
+    monkeypatch.setattr(adapter, "_send_items", fail_send)
+    result = asyncio.run(adapter.send_image_file("contact-42", str(source)))
+    assert not result.success
+    assert sibling.read_bytes() == b"keep"
+    assert prepared and not prepared[0].exists()
+    assert workers and threading.get_ident() not in workers
 
 
 @pytest.mark.asyncio

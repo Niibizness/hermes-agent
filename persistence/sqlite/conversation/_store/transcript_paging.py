@@ -19,12 +19,11 @@ from persistence.sqlite.conversation._store.messages import (
     _active_clause,
     _dedupe_display_generations,
     _display_rows_from_conn,
-    _display_set,
     _ensure_display_order,
     _resume_lineage_ids,
     _row_to_message_dict,
 )
-from persistence.sqlite.conversation._store.messages_sql import _lineage_rows_sql
+from persistence.sqlite.conversation._store.lineage_projection import read_identities
 from persistence.sqlite.conversation._store.sql_common import _in_one_read
 from persistence.sqlite.conversation._store.stored_reads import (
     _transcript_cursor_slot,
@@ -66,6 +65,7 @@ def _validate_page_args(
 
 def _read_lineage_page(
     holder: StoreHolder,
+    conn,
     session_ids: list[str],
     *,
     view: TranscriptView,
@@ -80,18 +80,17 @@ def _read_lineage_page(
     extra_whole_tool_names: frozenset[str],
 ) -> tuple[list[Any], bool, Optional[TranscriptCursor]]:
     tail_page = read_lineage_tail_page(
-        holder, session_ids, display=display, active_clause=active_clause,
+        holder, conn, session_ids, display=display, active_clause=active_clause,
         limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
     )
     if tail_page is not None:
         selected, first_ids, sort_positions = tail_page
         has_more = True
     else:
-        sql = _lineage_rows_sql("*", session_ids, active_clause)
-        fetched = _display_set(holder, sql, session_ids) if display else holder._read_all(sql, session_ids)
+        fetched = read_identities(holder, conn, session_ids, display=display, active_clause=active_clause)
         first_ids, sort_positions = {}, {}
         deduped = _dedupe_display_generations(
-            holder, fetched, drop_removed=display, first_ids=first_ids, sort_positions=sort_positions,
+            holder, fetched, drop_removed=display, projected=True, first_ids=first_ids, sort_positions=sort_positions,
         )
         selected, has_more = slice_lineage_rows(
             deduped, first_ids, sort_positions,
@@ -106,14 +105,14 @@ def _read_lineage_page(
             view=view,
             lineage_root=SessionId(session_ids[0]),
         )
-    if tool_preview_chars is not None and selected:
+    if selected:
         from persistence.sqlite.conversation._store.uid_projection import with_timestamp
         stamps = {r["id"]: r["timestamp"] for r in selected}
         selected_ids = [int(r["id"]) for r in selected]
-        selected = holder._read_retrying_ioerr(lambda conn: fetch_rows_by_ids_with_preview(
+        selected = fetch_rows_by_ids_with_preview(
             conn, selected_ids, tool_preview_chars=tool_preview_chars,
             extra_whole_tool_names=extra_whole_tool_names,
-        ))
+        )
         selected = [with_timestamp(row, stamps[row["id"]]) for row in selected]
     return selected, has_more if with_pagination else False, next_cursor
 
@@ -224,6 +223,7 @@ def get_messages_page(
     after_id: Optional[int] = None,
     before_cursor: Optional[TranscriptCursor] = None,
     include_ancestors: bool = False,
+    lineage_owner: Optional[str] = None,
     tool_preview_chars: Optional[int] = None,
     extra_whole_tool_names: frozenset[str] = frozenset(),
     with_pagination: bool = True,
@@ -239,7 +239,7 @@ def get_messages_page(
             else (TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE)
         )
     active_clause = _active_clause(include_inactive, include_compacted)
-    session_ids = _resume_lineage_ids(holder, session_id) if include_ancestors else [session_id]
+    session_ids = _resume_lineage_ids(holder, session_id, owner=lineage_owner) if include_ancestors else [session_id]
     _validate_page_args(
         after_id=after_id, latest=latest, offset=offset,
         include_compacted=include_compacted, include_ancestors=include_ancestors,
@@ -250,12 +250,12 @@ def get_messages_page(
         return [], False, None
 
     if len(session_ids) > 1:
-        rows, has_more, next_cursor = _read_lineage_page(
-            holder, session_ids, view=effective_view, display=include_compacted and not include_inactive,
+        rows, has_more, next_cursor = _in_one_read(holder, lambda conn: _read_lineage_page(
+            holder, conn, session_ids, view=effective_view, display=include_compacted and not include_inactive,
             active_clause=active_clause, limit=limit, offset=offset, latest=latest,
             before_cursor=before_cursor, with_pagination=with_pagination,
             tool_preview_chars=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names,
-        )
+        ))
     elif include_compacted and not include_inactive and _ensure_display_order(holder, session_id):
         rows, has_more, next_cursor = _read_indexed_display_page(
             holder, session_id, limit=limit, offset=offset, latest=latest,

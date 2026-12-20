@@ -41,6 +41,7 @@ from gateway.platforms._shared import (
     get_scoped_secret as _get_scoped_secret, secrets_match, seed_extra_from_env as _seed_extra_from_env, send_error
 )
 from gateway.platforms.base import (
+    read_httpx_body_with_limit,
     gateway_trust_env, BasePlatformAdapter, SendResult, describe_proxy_error, env_proxy_for_redaction,
     cache_audio_from_bytes_async, cache_document_from_bytes_async, cache_image_from_bytes_async,
     cache_video_from_bytes_async,
@@ -270,7 +271,8 @@ class _LineClient:
             async with session.get(url, headers={"Authorization": f"Bearer {self._token}"}) as resp:
                 if resp.status >= 400:
                     raise RuntimeError(f"LINE content {resp.status}")
-                return await resp.read()
+                return await read_httpx_body_with_limit(
+                    resp, media_type="LINE attachment", body=resp.content.iter_chunked(65536))
 
     async def get_bot_user_id(self) -> Optional[str]:
         """Fetch this channel's own userId so we can filter self-messages."""

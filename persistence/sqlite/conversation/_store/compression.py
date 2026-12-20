@@ -713,6 +713,35 @@ def get_compression_chain(holder: ReadHolder, session_id: str) -> list[str]:
     return _walk_compression_chain(session_id, step)
 
 
+def compression_chains(holder: ReadHolder, roots: list[str]) -> dict[str, list[str]]:
+    """One preferred-child query per depth, using the single-chain walk's tie breaks."""
+    chains = {root: [root] for root in roots}
+    seen = {root: {root} for root in roots}
+    frontier = {root: root for root in roots}
+    step = _CHAIN_STEP_SQL.replace("parent.id = ?", "parent.id = roots.value")
+    for _ in range(_CHAIN_CAP):
+        if not frontier:
+            break
+        params = (json.dumps(sorted(set(frontier.values()))),)
+        try:
+            rows = holder._read_all(f"SELECT value, ({step}) FROM json_each(?) roots", params)
+        except sqlite3.OperationalError as exc:
+            if "created_source" not in str(exc):
+                raise
+            step = step.replace(_SUBAGENT_CHILD_CLAUSE, "")
+            rows = holder._read_all(f"SELECT value, ({step}) FROM json_each(?) roots", params)
+        children = {row[0]: row[1] for row in rows}
+        following = {}
+        for root, parent in frontier.items():
+            child = children.get(parent)
+            if child and child not in seen[root]:
+                chains[root].append(child)
+                seen[root].add(child)
+                following[root] = child
+        frontier = following
+    return chains
+
+
 def get_compression_tip(holder: ReadHolder, session_id: str) -> Optional[str]:
     """Live tip of a compression chain (``get_compression_chain`` semantics); the input
     id when no continuation exists."""

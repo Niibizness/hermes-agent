@@ -21,6 +21,7 @@ import os
 import posixpath
 import random
 import re
+import tempfile
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone, UTC
@@ -748,23 +749,22 @@ class SimplexAdapter(BasePlatformAdapter):
         return channels
 
     @staticmethod
-    def _prepare_image(file_path: str) -> tuple[str, str]:
+    def _prepare_image(file_path: str, work_dir: str) -> tuple[str, str]:
         """Ensure *file_path* is PNG/JPEG and return ``(png_path, thumb_data_uri)``. SimpleX clients
         can't show WebP etc. inline, so convert to PNG when needed and build a 128px JPEG thumbnail for
         the ``image`` field. Uses Pillow when available, else ImageMagick ``convert``."""
         import subprocess
-        import tempfile
         p = Path(file_path)
         needs_png = p.suffix.lower() not in (".png", ".jpg", ".jpeg")
-        png_path = str(p.with_suffix(".png")) if needs_png else file_path
+        png_path = str(Path(work_dir) / "image.png") if needs_png else file_path
         thumb_uri = ""
         try:
             from PIL import Image
             import io
-            img = Image.open(file_path)
-            if needs_png:
-                img.save(png_path, "PNG")
-            thumb = img.copy()
+            with Image.open(file_path) as img:
+                if needs_png:
+                    img.save(png_path, "PNG")
+                thumb = img.copy()
             thumb.thumbnail((128, 128))
             if thumb.mode not in ("RGB", "L"):
                 if thumb.mode in ("RGBA", "LA", "P"):
@@ -780,16 +780,16 @@ class SimplexAdapter(BasePlatformAdapter):
         except ImportError:
             try:
                 if needs_png:
-                    subprocess.run(["convert", file_path, png_path],
+                    subprocess.run(["convert", file_path + "[0]", png_path],
                                    check=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
-                with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
-                    tmp_path = tmp.name
-                subprocess.run(["convert", file_path, "-resize", "128x128", "-quality", "70", tmp_path],
+                tmp_path = str(Path(work_dir) / "thumb.jpg")
+                subprocess.run(["convert", file_path + "[0]", "-resize", "128x128", "-quality", "70", tmp_path],
                                check=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
                 with open(tmp_path, "rb") as f:
                     thumb_uri = _THUMB_URI_PREFIX + base64.b64encode(f.read()).decode()
-                os.remove(tmp_path)
             except (FileNotFoundError, subprocess.SubprocessError) as exc:
+                if needs_png and not Path(png_path).is_file():
+                    raise
                 logger.warning("SimpleX: image conversion unavailable: %s", exc)
         return png_path, thumb_uri
 
@@ -805,14 +805,15 @@ class SimplexAdapter(BasePlatformAdapter):
                 return SendResult(success=False, error=str(e))
         if not file_path or not Path(file_path).exists():
             return SendResult(success=False, error="Image file not found")
-        try:
-            png_path, thumb_uri = self._prepare_image(file_path)
-        except Exception as exc:
-            logger.warning("SimpleX: failed to prepare image: %s", exc)
-            return SendResult(success=False, error=f"Failed to prepare image: {exc}")
-        # /_send addresses by numeric ID; /f only accepts display names.
-        item = {"filePath": png_path, "msgContent": {"type": "image", "image": thumb_uri, "text": caption or ""}}
-        return await self._send_items(chat_id, [item], "Failed to send image")
+        with tempfile.TemporaryDirectory(prefix="simplex-") as work_dir:
+            try:
+                png_path, thumb_uri = await asyncio.to_thread(self._prepare_image, file_path, work_dir)
+            except Exception as exc:
+                logger.warning("SimpleX: failed to prepare image: %s", exc)
+                return SendResult(success=False, error=f"Failed to prepare image: {exc}")
+            # /_send addresses by numeric ID; /f only accepts display names.
+            item = {"filePath": png_path, "msgContent": {"type": "image", "image": thumb_uri, "text": caption or ""}}
+            return await self._send_items(chat_id, [item], "Failed to send image")
 
     async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None,
                               reply_to: Optional[str] = None, **kwargs) -> SendResult:

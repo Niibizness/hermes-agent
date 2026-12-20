@@ -24,6 +24,7 @@ from gateway.platforms._shared import extra_or_secret as _extra_or_secret, get_s
 from gateway.platforms._shared import config_connected_extra
 from gateway.platforms._shared import secrets_match
 from gateway.platforms.base import (
+    read_httpx_body_with_limit,
     BasePlatformAdapter, SendResult, describe_proxy_error, env_proxy_for_redaction,
     cache_image_from_bytes_async, cache_audio_from_bytes_async, cache_document_from_bytes_async,
 )
@@ -564,10 +565,10 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         if not self.client or att_guid in {".", ".."}:
             return None
         try:
-            resp = await self.client.get(self._api_url(f"/api/v1/attachment/{quote(att_guid, safe='')}/download"),
-                                         timeout=60, follow_redirects=True)
-            resp.raise_for_status()
-            data = resp.content
+            url = self._api_url(f"/api/v1/attachment/{quote(att_guid, safe='')}/download")
+            async with self.client.stream("GET", url, timeout=60, follow_redirects=True) as resp:
+                resp.raise_for_status()
+                data = await read_httpx_body_with_limit(resp, media_type="BlueBubbles attachment")
             mime = (att_meta.get("mimeType") or "").lower()
             if mime.startswith("image/"):
                 return await cache_image_from_bytes_async(data, _closed_ext(mime, _BLUEBUBBLES_IMAGE_EXT_OVERRIDES, ".jpg"))

@@ -10,6 +10,7 @@ whole.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Optional, Sequence
 
 from persistence.conversation.messages import (
@@ -205,14 +206,16 @@ def fetch_rows_by_ids_with_preview(
     conn,
     row_ids: Sequence[int],
     *,
-    tool_preview_chars: int,
+    tool_preview_chars: Optional[int],
     extra_whole_tool_names: frozenset[str],
 ) -> list[Any]:
     """Fetch *row_ids* in order with SQL tool-output preview slicing applied."""
     if not row_ids:
         return []
-    cols_sql, preview_params = build_tool_preview_select(
-        conn, "messages", limit=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names)
+    cols_sql, preview_params = "*", []
+    if tool_preview_chars is not None:
+        cols_sql, preview_params = build_tool_preview_select(
+            conn, "messages", limit=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names)
     selected: dict[int, Any] = {}
     for start in range(0, len(row_ids), 900):
         chunk = row_ids[start:start + 900]
@@ -275,11 +278,10 @@ def get_display_message(
     session_ids = _resume_lineage_ids(holder, session_id) if include_ancestors else [session_id]
     if not session_ids:
         return None
-    placeholders = ", ".join("?" for _ in session_ids)
     row = holder._read_one(
-        f"SELECT * FROM messages WHERE id = ? AND session_id IN ({placeholders})"
+        "SELECT * FROM messages WHERE id = ? AND session_id IN (SELECT value FROM json_each(?))"
         f"{_DISPLAY_ACTIVE_CLAUSE}{DISPLAY_VISIBLE_SQL}",
-        [message_id, *session_ids],
+        [message_id, json.dumps(session_ids)],
     )
     if row is None:
         return None

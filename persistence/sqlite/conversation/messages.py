@@ -594,6 +594,7 @@ class SQLiteMessageRepository:
                 after_id=None if request.after_id is None else int(request.after_id),
                 before_cursor=request.before_cursor,
                 include_ancestors=request.include_lineage,
+                lineage_owner=request.lineage_owner,
                 tool_preview_chars=request.tool_preview_chars,
                 extra_whole_tool_names=request.extra_whole_tool_names,
             )

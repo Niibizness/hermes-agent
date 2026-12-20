@@ -227,8 +227,8 @@ class InMemoryLineageRepository:
             seen.add(current)
         return SessionId(best if best is not None else start)
 
-    def resume_lineage_ids(self, session_id: SessionId) -> tuple[SessionId, ...]:
-        return tuple(SessionId(sid) for sid in resume_lineage(self._backend, self._backend.scope, str(session_id)))
+    def resume_lineage_ids(self, session_id: SessionId, *, owner: Optional[str] = None) -> tuple[SessionId, ...]:
+        return tuple(SessionId(sid) for sid in resume_lineage(self._backend, self._backend.scope, str(session_id), owner=owner))
 
     def delegated_child_lineage_ids(self, session_id: SessionId) -> tuple[SessionId, ...]:
         row = _sessions_table(self._backend, self._backend.scope).get(str(session_id))

@@ -1119,7 +1119,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         bridge was just reaped by its pidfile, so a holder that remains is left running → True with a named fatal."""
         await asyncio.sleep(1)
         try:
-            held = bool(_port_listener_pids(self._bridge_port))
+            held = bool(await asyncio.to_thread(_port_listener_pids, self._bridge_port))
         except (OSError, subprocess.SubprocessError, ValueError):  # netstat/lsof missing, timed out, or unparseable
             held = True  # listeners could not be listed: still no evidence to kill on
         if not held:
@@ -1161,7 +1161,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             if time.monotonic() >= deadline:
                 holders: list = []
                 with suppress(Exception):
-                    holders = _port_listener_pids(self._bridge_port)
+                    holders = await asyncio.to_thread(_port_listener_pids, self._bridge_port)
                 self._set_fatal_error(
                     "whatsapp_bridge_port_busy",
                     f"Port {self._bridge_port} is still held by PID(s) {holders or 'unknown'} after the previous "

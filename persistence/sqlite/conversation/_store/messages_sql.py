@@ -13,7 +13,7 @@ from persistence.sqlite._schema_ddl import _sql_json_extract
 from persistence.sqlite.conversation._store.rules import (
     _sanitize_surrogates, coerce_epoch,
 )
-from persistence.sqlite.conversation._store.sql_common import _placeholders
+from persistence.sqlite.conversation._store.sql_common import _SQL_IN_CHUNK, _placeholders
 
 
 logger = logging.getLogger("hermes_state")  # caplog tests pin the origin module's name
@@ -53,8 +53,8 @@ _DELETE_COMPRESSION_LOCK_SQL = "DELETE FROM compression_locks WHERE session_id =
 _DISPLAY_ACTIVE_CLAUSE = " AND (active = 1 OR compacted = 1)"
 
 
-def _lineage_rows_sql(columns: str, session_ids, row_filter: str = "") -> str:
-    """``SELECT <columns>`` of the rows of *session_ids* (one ``?`` each) that match *row_filter* (``""`` or
+def _lineage_rows_sql(columns: str, session_ids, row_filter: str = "") -> tuple[str, tuple]:
+    """``SELECT <columns>`` of the rows of *session_ids* (one JSON parameter for long chains) that match *row_filter* (``""`` or
     ``" AND ..."``), in id order, without sorting the rows.
 
     ``session_id IN (a, b) ORDER BY id`` has no index in that order, so SQLite copies every selected column
@@ -62,8 +62,12 @@ def _lineage_rows_sql(columns: str, session_ids, row_filter: str = "") -> str:
     written for each 120-row Desktop transcript page of a 15-segment lineage. Selecting the ids first (an
     index read) and fetching the rows by rowid returns the same rows in the same order, because the id list
     is itself a b-tree that hands the rowids back in ascending order."""
+    if len(session_ids) > _SQL_IN_CHUNK:
+        marks, params = "SELECT value FROM json_each(?)", (json.dumps(session_ids),)
+    else:
+        marks, params = _placeholders(session_ids), tuple(session_ids)
     return (f"SELECT {columns} FROM messages WHERE id IN (SELECT id FROM messages "
-            f"WHERE session_id IN ({_placeholders(session_ids)}){row_filter}) ORDER BY id")
+            f"WHERE session_id IN ({marks}){row_filter}) ORDER BY id", params)
 
 
 DISPLAY_VISIBLE_SQL = (

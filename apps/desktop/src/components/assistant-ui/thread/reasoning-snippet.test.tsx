@@ -1,8 +1,50 @@
 import { expect, it, vi } from 'vitest'
 
-import { reasoningSnippet } from './message-parts'
+import { createReasoningPreview, reasoningSnippet } from './message-parts'
+
+import { hasReadableReasoning, reasoningDisplayText } from '@/lib/reasoning-blocks'
 
 const words = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => `word${from + i}`).join(' ')
+
+it('tracks streamed lines, rewrites, wrappers and settlement independently for each part', () => {
+  const preview = createReasoningPreview()
+  let text = ''
+
+  for (const delta of ['First line', '\n', '\n**Title**', '\n', words(0, 100), ' next', '\n\u200b', '\nlast']) {
+    text += delta
+    expect(preview(0, text, true)).toBe(reasoningSnippet(reasoningDisplayText(text), true))
+  }
+
+  expect(preview(1, '<think>\u200b</think>', true)).toBeNull()
+  expect(preview(0, text, false)).toBe('First line')
+  for (const replacement of ['edited', '<think>new\nthought', '<think>new\nthought</think>', '']) {
+    const expected = hasReadableReasoning(replacement)
+      ? reasoningSnippet(reasoningDisplayText(replacement), true)
+      : null
+
+    expect(preview(0, replacement, true)).toBe(expected)
+  }
+})
+
+it('does not resplit completed reasoning or a growing plain paragraph', () => {
+  const preview = createReasoningPreview()
+  const paragraph = words(0, 5000)
+
+  preview(0, paragraph, true)
+  preview(1, paragraph, true)
+  const split = vi.spyOn(String.prototype, 'split')
+  let longest = 0
+
+  try {
+    preview(0, paragraph, true)
+    preview(1, paragraph + ' latest', true)
+    longest = Math.max(0, ...split.mock.contexts.map(value => String(value).length))
+  } finally {
+    split.mockRestore()
+  }
+
+  expect(longest).toBeLessThan(500)
+})
 
 // A model that reasons in one long paragraph streams no newline for seconds. The collapsed
 // "Thinking" line must follow the newest tokens, or it reads as frozen while they arrive.
