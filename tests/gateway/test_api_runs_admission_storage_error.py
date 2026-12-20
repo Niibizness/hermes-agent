@@ -81,6 +81,48 @@ def test_failed_status_write_rolls_back_for_next_reservation(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_disconnect_leaves_contended_status_writes_to_background_closer(tmp_path, monkeypatch):
+    from gateway.platforms import api_server_drain as drain
+
+    adapter = _make_adapter()
+    path = tmp_path / "idem.db"
+    _use_idempotency_db(adapter, path)
+    store = adapter._run_idempotency_store
+    store.reserve("s", "key", "fp", "run", {"status": "queued"})
+    adapter._run_idempotency_ids.add("run")
+    started, closed = threading.Event(), threading.Event()
+    close = store.close
+
+    def observe_close():
+        close()
+        closed.set()
+
+    def trace(statement):
+        if statement.startswith("UPDATE run_idempotency"):
+            started.set()
+
+    monkeypatch.setattr(drain, "STORE_CLOSE_WAIT_S", 0.0)
+    monkeypatch.setattr(store, "close", observe_close)
+    store._conn.set_trace_callback(trace)
+    holder = sqlite3.connect(path, isolation_level=None)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        adapter._set_run_status("run", "running")
+        adapter._set_run_status("run", "completed")
+        assert await asyncio.to_thread(started.wait, 10)
+        try:
+            await asyncio.wait_for(adapter.disconnect(), 5)
+            assert not closed.is_set()
+        finally:
+            holder.execute("ROLLBACK")
+        assert await asyncio.to_thread(closed.wait, 10)
+        assert holder.execute("SELECT json_extract(status_json, '$.status') FROM run_idempotency").fetchone() == (
+            "completed",)
+    finally:
+        holder.close()
+
+
+@pytest.mark.asyncio
 async def test_keyed_run_storage_leaves_event_loop_free(tmp_path, monkeypatch):
     adapter = _make_adapter()
     _use_idempotency_db(adapter, tmp_path / "idem.db")

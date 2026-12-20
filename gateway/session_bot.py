@@ -553,7 +553,13 @@ def peer_wait_admission(authority, record):
     if status in {'queued', 'claimed'}:
         return record['admission_id'], False
     if status == 'failed':
-        saved = read_delivery_result(record['profile_home'], record['delivery_id']) or record
+        # A failed publication can leave only the pre-admission pin. Once the
+        # watcher has exited without repairing it, no receipt can drive a retry.
+        projecting = record['delivery_id'] in getattr(authority, '_bot_reply_watchers', {})
+        saved = read_delivery_result(record['profile_home'], record['delivery_id'])
+        if not projecting and not (saved or {}).get('admission_id'):
+            return None, False
+        saved = saved or record
         if _retry_eligible(authority, {**record, 'retry': saved.get('retry')}):
             return record['admission_id'], True
     return None, False
@@ -644,7 +650,7 @@ async def _maybe_retry(authority, home, path, record):
     remember_receipt(authority, home, record)
 
 
-async def _record_reply(authority, home, key, future):
+async def _record_reply(authority, home, key, admission_id, future):
     paused = False
     try:
         await asyncio.shield(future)
@@ -657,6 +663,12 @@ async def _record_reply(authority, home, key, future):
         if record is None:
             return
         path = root / f'{key}.json'
+        # Publication can fail after commit, leaving only the original pin. The
+        # watcher's committed id repairs it without losing the principal or author.
+        if not record.get('admission_id'):
+            if _admission_at(authority, record['session_id'], 'bot:' + key) != admission_id:
+                raise AuthorityRefusal('admission_conflict')
+            record['admission_id'] = admission_id
         record.update(_result(authority, record))
         if not paused:
             await _maybe_retry(authority, home, path, record)
@@ -789,7 +801,7 @@ def _watch_reply(authority, home, key, admission_id):
     if previous is not None and previous[0] == admission_id and not previous[2].done():
         return
     future = authority.waiters.setdefault(admission_id, asyncio.get_running_loop().create_future())
-    task = asyncio.create_task(_record_reply(authority, home, key, future))
+    task = asyncio.create_task(_record_reply(authority, home, key, admission_id, future))
     watchers[key] = (admission_id, task, future)
     def done(finished):
         if watchers.get(key) == (admission_id, finished, future):

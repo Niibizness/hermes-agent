@@ -14,8 +14,9 @@ import sqlite3
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -310,6 +311,8 @@ def _initialize_run_state(self, *, store_factory) -> None:
     # hence the separate stopping set), pollable statuses, and approval session keys
     # (approval core resolves by session key, clients by run_id).
     self._run_idempotency_ids: set[str] = set()
+    self._run_key_locks = weakref.WeakValueDictionary()
+    self._unreleased_runs = {}
     self._stopping_run_ids: set[str] = set()
     self._shutdown_interrupted_run_ids: set[str] = set()
     self._run_shutdown_requested_at: Optional[float] = None
@@ -374,7 +377,7 @@ def _set_run_status(self, run_id: str, status: str, **fields: Any) -> dict[str, 
             "output", "error", "usage", "pending_steer", "session_id", "shutdown_requested_at"}))
     if run_id in self._run_idempotency_ids and should_persist:
         try:
-            self._run_idempotency_store.queue_status(run_id, current)
+            self._run_idempotency_store.queue_status(run_id, current, api_server_drain.drain_gate(self))
         except Exception:
             logger.exception("[api_server] failed to persist idempotent run status %s", run_id)
     return current
@@ -772,10 +775,13 @@ def _run_user_message(raw_input, _openai_error) -> tuple:
 
 
 async def _release_unadmitted_run(self, run_id, scope, key):
+    if key:
+        # A failed DELETE must be retried before this key can answer a replay.
+        self._unreleased_runs[scope, key] = run_id
+        await _store_call(self, self._run_idempotency_store.forget, scope, key, run_id=run_id)
+        self._unreleased_runs.pop((scope, key))
     _forget_run(self, run_id, self._run_streams, self._run_streams_created, self._run_approval_sessions,
                 self._run_statuses, self._run_owners, self._run_idempotency_ids)
-    if key:
-        await _store_call(self, self._run_idempotency_store.forget, scope, key, run_id=run_id)
 
 
 async def _check_run_key(self, request, scope, key, fingerprint, session_key, openai_error, *, initial=None):
@@ -887,10 +893,6 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
     body, room_error = await self._normalize_room_dispatch(request, body)
     if room_error is not None:
         return room_error
-    room_dispatch, room_execution_policy = (
-        v if isinstance(v, dict) else None for v in (
-            (body.get("hosted_room_dispatch"), body.get("_room_execution_policy"))
-            if isinstance(body, dict) else (None, None)))
     idempotency_key = request.headers.get("Idempotency-Key", "").strip()
     if len(idempotency_key) > 255 or any(ord(ch) < 33 or ord(ch) > 126 for ch in idempotency_key):
         return _json_error(
@@ -898,6 +900,27 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
             code="invalid_idempotency_key", status=400)
     idempotency_scope, idempotency_fingerprint = _run_idempotency_identity(
         self, request, body, gateway_session_key, idempotency_key)
+    # A simultaneous retry must not replay an INSERT whose admission can still be refused.
+    identity = (idempotency_scope, idempotency_key)
+    lock = self._run_key_locks.setdefault(identity, asyncio.Lock()) if idempotency_key else nullcontext()
+    async with lock:
+        try:
+            if stale := self._unreleased_runs.get(identity):
+                await _release_unadmitted_run(self, stale, *identity)
+            return await _prepare_run(self, request, body, gateway_session_key, *identity,
+                                      idempotency_fingerprint, _api_server)
+        except (sqlite3.Error, OSError) as exc:
+            from gateway.platforms.api_server_authority_runs import store_error_response
+            return store_error_response(_openai_error, exc)
+
+
+async def _prepare_run(self, request, body, gateway_session_key, idempotency_scope, idempotency_key,
+                       idempotency_fingerprint, _api_server):
+    _openai_error = _api_server._openai_error
+    room_dispatch, room_execution_policy = (
+        v if isinstance(v, dict) else None for v in (
+            (body.get("hosted_room_dispatch"), body.get("_room_execution_policy"))
+            if isinstance(body, dict) else (None, None)))
     raw_input = body.get("input")
     user_message, input_err = _run_user_message(raw_input, _openai_error)
     if input_err is not None:
@@ -976,6 +999,27 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
             **{k: agent_overrides.get(k) for k in ("requested_model", "requested_provider", "model_options")}),
         request_profile=_api_server._api_request_profile.get(),
         turn_author=turn_author, walked_from=walked_from if session_id == stored_session_id else None)
+    admission = _finish_run_admission(self, launch, selected_session_id, idempotency_scope,
+                                      idempotency_key, _api_server)
+    if not idempotency_key:
+        return await admission
+    # Delivery itself is shielded by the authority. Keep ownership of the key until
+    # the worker is installed or the refusal is reconciled, even on repeated cancellation.
+    pending = asyncio.create_task(admission)
+    cancelled = None
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    response = pending.result()
+    if cancelled is not None:
+        raise cancelled
+    return response
+
+
+async def _finish_run_admission(self, launch, selected_session_id, idempotency_scope, idempotency_key, _api_server):
+    _openai_error = _api_server._openai_error
     # A canonical Bot Chat that a Desktop holds live is that Desktop's to run: executing here would
     # be a second writer beside its lease (#114959). The owner's mailbox takes the turn and its
     # receipt drives this run's status, so `peer run` keeps its run_id and `peer status` still works.
@@ -988,12 +1032,12 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
     _retarget_to_delivered_chat(self, launch, admitted)
     if admitted is None and getattr(self.gateway_runner, 'session_authority', None) is not None:
         refused = await _admit_run_to_authority(
-            self, launch, run_id, session_history_delivery, _declared_selected,
+            self, launch, launch.run_id, launch.session_history_delivery, launch.declared_selected,
             idempotency_scope, idempotency_key, _openai_error)
         if refused is not None:
             return refused
     _start_admitted_run(self, launch, admitted, _api_server)
-    return _accepted_response(run_id, "started", gateway_session_key, replayed=False)
+    return _accepted_response(launch.run_id, "started", launch.gateway_session_key, replayed=False)
 
 
 def _start_admitted_run(self, launch, admitted, _api_server):

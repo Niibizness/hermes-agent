@@ -8,11 +8,12 @@ receipt. Binding the chat as an API conversation would be a second writer (``per
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
@@ -104,6 +105,107 @@ async def test_peer_run_reconciles_mailbox_failure(peer, monkeypatch, committed)
     status = await (await peer.cli.get("/v1/runs/" + result["run_id"])).json()
     assert status["status"] == "completed" and status["output"] == "pong"
     assert [turn[2] for turn in peer.executed] == ["once"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [False, True])
+async def test_cancelled_peer_admission_reconciles_before_key_reuse(peer, monkeypatch, committed):
+    from gateway import session_bot
+
+    entered, resume = asyncio.Event(), asyncio.Event()
+    publish = session_bot._publish_result
+
+    async def blocked(*args):
+        entered.set()
+        await resume.wait()
+        if committed:
+            return await publish(*args)
+        raise PermissionError("mailbox unavailable")
+
+    headers = {"Idempotency-Key": "cancel-admission"}
+    body = {"input": "once", "session_id": peer.chat}
+    request = make_mocked_request("POST", "/v1/runs", headers=headers)
+    request.json = AsyncMock(return_value=body)
+    with monkeypatch.context() as patch:
+        patch.setattr(session_bot, "_publish_result" if committed else "read_receipt", blocked)
+        handler = asyncio.create_task(peer.adapter._handle_runs(request))
+        await asyncio.wait_for(entered.wait(), 10)
+        handler.cancel()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(handler, 10)
+    retry = await peer.cli.post("/v1/runs", json=body, headers=headers)
+    assert retry.status == 202, await retry.text()
+    result = await retry.json()
+    assert result["replayed"] is committed
+    await asyncio.wait_for(asyncio.gather(*peer.adapter._active_run_tasks.values()), 10)
+    assert peer.adapter._run_statuses[result["run_id"]]["status"] == "completed"
+    assert [turn[2] for turn in peer.executed] == ["once"]
+
+
+@pytest.mark.asyncio
+async def test_refused_peer_retries_failed_reservation_delete(peer, monkeypatch):
+    store = peer.adapter._run_idempotency_store
+    store._conn.execute("CREATE TRIGGER reject_delete BEFORE DELETE ON run_idempotency "
+                        "BEGIN SELECT RAISE(ABORT, 'delete failed'); END")
+    headers = {"Idempotency-Key": "retry-delete"}
+    body = {"input": "once", "session_id": peer.chat}
+    with monkeypatch.context() as patch:
+        patch.setattr("gateway.session_bot.read_receipt", AsyncMock(side_effect=PermissionError()))
+        first = await peer.cli.post("/v1/runs", json=body, headers=headers)
+        assert first.status == 503 and first.headers.get("Retry-After")
+    blocked = await peer.cli.post("/v1/runs", json=body, headers=headers)
+    assert blocked.status == 503 and not peer.executed
+    store._conn.execute("DROP TRIGGER reject_delete")
+    retry = await peer.cli.post("/v1/runs", json=body, headers=headers)
+    assert retry.status == 202 and not (await retry.json())["replayed"]
+    await asyncio.wait_for(asyncio.gather(*peer.adapter._active_run_tasks.values()), 10)
+    assert [turn[2] for turn in peer.executed] == ["once"]
+    assert len(peer.adapter._run_statuses) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_peer_recovers_unpublished_admission_and_follows_transient_retry(peer, monkeypatch, persistent):
+    from gateway import session_bot
+
+    attempts = []
+
+    async def transient(authority, ref, row):
+        attempts.append(row["request_id"])
+        if len(attempts) == 1:
+            authority.pending_results[row["admission_id"]] = {
+                "result": {"final_response": "", "failed": True, "error": "HTTP 503 server error"}, "usage": {}}
+            return ""
+        return "pong"
+
+    monkeypatch.setattr("gateway.session_finite.execute_finite_admission", transient)
+    if persistent:
+        write = session_bot.write_receipt
+
+        async def pin_only(home, record, **kwargs):
+            if record.get("admission_id"):
+                raise PermissionError("cannot publish any receipt")
+            return await write(home, record, **kwargs)
+
+        monkeypatch.setattr(session_bot, "write_receipt", pin_only)
+    else:
+        monkeypatch.setattr(session_bot, "_publish_result", AsyncMock(side_effect=PermissionError()))
+    response = await peer.cli.post("/v1/runs", json={"input": "once", "session_id": peer.chat},
+                                   headers={"Idempotency-Key": "transient"})
+    assert response.status == 202, await response.text()
+    run_id = (await response.json())["run_id"]
+    await asyncio.wait_for(asyncio.gather(*peer.adapter._active_run_tasks.values()), 5)
+    status = peer.adapter._run_statuses[run_id]
+    identity = "bot:" + status["delivery_id"]
+    if persistent:
+        assert status["status"] == "failed" and "503" in status["error"]
+        assert attempts == [identity]
+        return
+    assert status["status"] == "completed" and status["output"] == "pong"
+    assert attempts == [identity, identity + ":retry"]
+    receipt = peer.home / "runtime" / "bot_live_delivery" / (status["delivery_id"] + ".json")
+    assert json.loads(receipt.read_text())["retry_admission_id"]
 
 
 @pytest.mark.asyncio

@@ -233,8 +233,8 @@ class CodexAppServerClient:
         try:
             self._send({"id": rid, "method": method, "params": params or {}}, deadline=deadline)
             msg = q.get(timeout=max(0.0, deadline - time.monotonic()))
-        except (queue.Empty, TimeoutError) as exc:
-            self.close()
+        except queue.Empty as exc:
+            # A transmitted control request may go unanswered while the turn is healthy.
             raise TimeoutError(f"codex app-server method {method!r} timed out after {timeout}s") from exc
         finally:
             with self._pending_lock:
@@ -294,7 +294,8 @@ class CodexAppServerClient:
             lambda: self._write(obj), remaining, label="codex-stdin"
         ).timed_out:
             self.close()
-            raise TimeoutError("codex app-server stdin write timed out")
+            raise CodexAppServerTransportError(
+                code=_TRANSPORT_LOST_CODE, message="codex app-server stdin write timed out")
 
     def _write(self, obj: dict) -> None:
         with self._write_lock:

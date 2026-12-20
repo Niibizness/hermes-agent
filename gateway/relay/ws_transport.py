@@ -1299,7 +1299,13 @@ class WebSocketRelayTransport:
             # Same authenticated-reader proof as _on_inbound, bound to the forward; the
             # adapter moves it onto the event it decodes from this forward.
             with relay_callback(self, fwd):
-                await self._passthrough_handler(fwd, frame.get("bufferId"))
+                admitting = await self._passthrough_handler(fwd, frame.get("bufferId"))
+            buffer_id = frame.get("bufferId")
+            if admitting is not None:
+                admitting.add_done_callback(lambda done: self._ack_admitted(done, buffer_id))
+            elif buffer_id:
+                # A completed replay has no pending task to acknowledge it.
+                await self._send_inbound_ack(str(buffer_id))
 
     _FRAME_HANDLERS = {
         "descriptor": _on_descriptor,

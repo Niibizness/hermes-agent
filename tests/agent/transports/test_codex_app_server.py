@@ -42,12 +42,31 @@ def test_stalled_stdin_expires_and_retires_child(monkeypatch):
     client._proc.terminate.side_effect = released.set
     monkeypatch.setattr("agent.transports.codex_app_server._snapshot_descendants", lambda pid: [])
     try:
-        with pytest.raises(TimeoutError):
+        with pytest.raises(CodexAppServerTransportError, match="write timed out"):
             client.request("turn/start", {"input": "hello"}, timeout=0.5)
         assert blocked.is_set() and released.is_set()
         assert not client._pending
     finally:
         released.set()
+
+
+def test_unanswered_steer_preserves_transport():
+    client = _bare_client()
+    client._send = Mock()
+    with pytest.raises(TimeoutError, match="turn/steer"):
+        client.request("turn/steer", timeout=0)
+    assert not client._closed and not client._pending
+    client._proc.terminate.assert_not_called()
+
+
+def test_approval_write_timeout_is_transport_loss(monkeypatch):
+    client = _bare_client()
+    monkeypatch.setattr("agent.transports.codex_app_server.run_bounded_sync",
+                        lambda *args, **kwargs: Mock(timed_out=True))
+    monkeypatch.setattr("agent.transports.codex_app_server._snapshot_descendants", lambda pid: [])
+    with pytest.raises(CodexAppServerTransportError, match="write timed out"):
+        client.respond(17, {"decision": "accept"})
+    assert client._closed
 
 
 def test_close_fails_in_flight_request_immediately():

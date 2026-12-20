@@ -231,7 +231,7 @@ class RunIdempotencyStore:
                 "SELECT 1 FROM run_idempotency WHERE scope=? AND run_id=?", (scope, run_id)).fetchone()
         return row is not None
 
-    def queue_status(self, run_id: str, status: dict[str, Any]) -> None:
+    def queue_status(self, run_id: str, status: dict[str, Any], gate) -> None:
         """Snapshot mutable poll state before the next callback changes it."""
         snapshot = dict(status)
 
@@ -241,7 +241,13 @@ class RunIdempotencyStore:
             except Exception:
                 logger.exception("[api_server] failed to persist idempotent run status %s", run_id)
 
-        self.executor.submit(contextvars.copy_context().run, persist)
+        gate.acquire()
+        try:
+            write = self.executor.submit(contextvars.copy_context().run, persist)
+        except BaseException:
+            gate.release()
+            raise
+        write.add_done_callback(lambda _: gate.release())
 
     def update_status(self, run_id: str, status: dict[str, Any]) -> None:
         with self._lock, self._conn:

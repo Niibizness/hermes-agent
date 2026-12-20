@@ -22,8 +22,8 @@ InboundHandler = Callable[[MessageEvent], Awaitable[Optional["asyncio.Task[None]
 # Callback for each forwarded passthrough request (§5.1): ``(forward, buffer_id)``.
 # ``forward`` is a ws_transport.PassthroughForward, typed Any here because
 # ws_transport imports FROM this module; ``buffer_id`` (§5.3 buffered flip) is
-# acked by the handler after durable handoff.
-PassthroughHandler = Callable[[Any, Optional[str]], Awaitable[None]]
+# acknowledged after the returned admission task succeeds, as for inbound events.
+PassthroughHandler = Callable[[Any, Optional[str]], Awaitable[Optional["asyncio.Task[None]"]]]
 
 
 class RelayCredentialsMissing(ConnectionError):

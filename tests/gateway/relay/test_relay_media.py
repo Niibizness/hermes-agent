@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import http.client
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -76,7 +77,7 @@ class FakeMediaClient:
         self.downloads.append(url)
         return self.download_result
 
-    async def download_with_name(self, url, *, suggested_name=None):
+    async def download_with_name(self, url, *, suggested_name=None, timeout=None):
         path = await self.download(url, suggested_name=suggested_name)
         return (path, suggested_name or "") if path else None
 
@@ -329,6 +330,40 @@ async def test_download_budget_is_shared_across_attachments(monkeypatch):
     assert event.media_urls == ["saved.png"]
     assert event.media_filenames == ["photo.png"]
     assert event.text.count("could not be retrieved") == 2
+
+
+@pytest.mark.asyncio
+async def test_real_download_timeout_discards_late_temp_file(tmp_path, monkeypatch):
+    from gateway.relay import adapter_inbound_media, media
+
+    entered, release = threading.Event(), threading.Event()
+    mkstemp = media.tempfile.mkstemp
+
+    def hold_file(**kwargs):
+        entered.set()
+        assert release.wait(10)
+        return mkstemp(dir=tmp_path, **kwargs)
+
+    async def serve(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    monkeypatch.setattr(media.tempfile, "mkstemp", hold_file)
+    monkeypatch.setattr(adapter_inbound_media, "_DOWNLOAD_BUDGET_S", 1.0)
+    async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+        base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        client = RelayMediaClient(base, "gateway", "secret")
+        event = _make_event([base + "/relay/media/file"])
+        try:
+            await asyncio.wait_for(adapter_inbound_media.localize_inbound_media(event, lambda: client), 5)
+            assert entered.is_set() and not event.media_urls
+        finally:
+            release.set()
+            await asyncio.to_thread(client._downloads.shutdown)
+    assert not list(tmp_path.glob("relay_media_*"))
 
 
 @pytest.mark.asyncio

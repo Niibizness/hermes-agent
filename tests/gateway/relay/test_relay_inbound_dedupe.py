@@ -133,6 +133,37 @@ class TestInboundReplayDedupe:
             loop.run_until_complete(adapter._on_inbound(self._event(f"ts.{i}")))
         assert len(adapter._seen_inbound) <= adapter._SEEN_INBOUND_MAX
 
+    @pytest.mark.asyncio
+    async def test_pending_replay_survives_completed_history_eviction(self):
+        from gateway.session_ingress_context import relay_callback
+
+        adapter, transport = _connected_adapter()
+        adapter._SEEN_INBOUND_MAX = 1
+        release = asyncio.Event()
+        calls = []
+
+        async def hold(event):
+            calls.append(event.message_id)
+            if event.message_id == "pending":
+                await release.wait()
+
+        adapter.handle_message = hold
+
+        async def dispatch(mid):
+            event = self._event(mid, chat_id=mid, text="/help")
+            with relay_callback(transport, event):
+                return await adapter._on_inbound(event)
+
+        first = await dispatch("pending")
+        try:
+            for mid in ("newer", "newest"):
+                await (await dispatch(mid))
+            assert await dispatch("pending") is first
+        finally:
+            release.set()
+            await first
+        assert calls.count("pending") == 1
+
 
 class TestWireLevelReplayDedupe:
     """The full production inbound path: a connector wire frame decoded by

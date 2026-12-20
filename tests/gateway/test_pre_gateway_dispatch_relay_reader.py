@@ -3,6 +3,7 @@ relay socket reader: a hook may await ``adapter.send()``, whose ``outbound_resul
 delivers, or wait for another inbound message. A cancelled admission releases the media its
 preparation copied unless the admission write already began (that write may still commit)."""
 import asyncio
+import base64
 import json
 import threading
 from contextlib import asynccontextmanager
@@ -32,7 +33,7 @@ def _inbound(message_id, chat_id="relay-chat", **fields):
 
 
 @asynccontextmanager
-async def _relay(tmp_path, monkeypatch, media=None):
+async def _relay(tmp_path, monkeypatch, media=None, *, platform="telegram"):
     """A real relay adapter, transport and reader against a fixture connector that answers every
     outbound frame. Yields ``(adapter, ws, outgoing, authority, admissions)``: ``admissions`` are the
     tasks ``admit_producer`` ran in."""
@@ -47,7 +48,7 @@ async def _relay(tmp_path, monkeypatch, media=None):
 
     monkeypatch.setattr(SessionAuthority, "_schedule", lambda self, ref: None)  # rows stay queued
     outgoing, ready, admissions = [], asyncio.Queue(), []
-    descriptor = CapabilityDescriptor(1, "telegram", "Fixture", 4096, False, True, False, "plain", "chars")
+    descriptor = CapabilityDescriptor(1, platform, "Fixture", 4096, False, True, False, "plain", "chars")
     admit = ingress.admit_producer
 
     async def observed(adapter, event):
@@ -70,7 +71,7 @@ async def _relay(tmp_path, monkeypatch, media=None):
     async with websockets.serve(connector, "127.0.0.1", 0) as relay:
         # A short outbound timeout bounds a send the reader cannot answer.
         transport = WebSocketRelayTransport(
-            f"ws://127.0.0.1:{relay.sockets[0].getsockname()[1]}/relay", "telegram", "fixture-bot",
+            f"ws://127.0.0.1:{relay.sockets[0].getsockname()[1]}/relay", platform, "fixture-bot",
             gateway_id="fixture-gateway", upgrade_secret="fixture-secret", reconnect=True,
             reconnect_backoff_s=.05, outbound_timeout_s=3)
         runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
@@ -107,6 +108,59 @@ def _acked(outgoing):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["telegram", "discord"])
+async def test_busy_help_reply_gets_its_outbound_result_before_ack(tmp_path, monkeypatch, platform):
+    from gateway.relay.admitted_authors import note_delivered
+    from gateway.session import SessionSource
+    from tests.waiting import async_wait_until
+
+    def frame(mid):
+        if platform == "telegram":
+            return {"type": "inbound", "event": _inbound(mid, text="/help"), "bufferId": mid}
+        body = {"id": mid, "type": 2, "channel_id": "relay-chat", "user": {"id": "relay-user"},
+                "data": {"name": "help"}}
+        return {"type": "passthrough_forward", "bufferId": mid, "forward": {
+            "platform": "discord", "botId": "fixture-bot", "method": "POST", "path": "/interactions",
+            "headers": [], "bodyB64": base64.b64encode(json.dumps(body).encode()).decode()}}
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls, results = [], []
+
+    async def answer(event):
+        calls.append(event.message_id)
+        if event.message_id == "first":
+            entered.set()
+            await release.wait()
+            return None
+        return "help reply"
+
+    async with _relay(tmp_path, monkeypatch, platform=platform) as (adapter, ws, outgoing, _, _tasks):
+        if platform == "discord":
+            note_delivered(SessionSource(platform=Platform.DISCORD, chat_id="relay-chat", user_id="relay-user",
+                                         delivered_via_upstream_relay=True))
+        adapter.set_message_handler(answer)
+        send = adapter.send
+
+        async def observed(*args, **kwargs):
+            result = await send(*args, **kwargs)
+            results.append(result.success)
+            return result
+
+        monkeypatch.setattr(adapter, "send", observed)
+        try:
+            await ws.send(json.dumps(frame("first")) + "\n")
+            await asyncio.wait_for(entered.wait(), 10)
+            await ws.send(json.dumps(frame("second")) + "\n")
+            await async_wait_until(lambda: "second" in _acked(outgoing), timeout=10)
+            await ws.send(json.dumps({**frame("second"), "bufferId": "replay"}) + "\n")
+            await async_wait_until(lambda: "replay" in _acked(outgoing), timeout=10)
+            assert calls == ["first", "second"] and results == [True]
+        finally:
+            release.set()
+        await async_wait_until(lambda: not adapter._session_tasks, timeout=10)
+
+
+@pytest.mark.asyncio
 async def test_inline_command_send_finishes_before_buffer_ack(tmp_path, monkeypatch):
     from tests.waiting import async_wait_until
 
@@ -130,8 +184,10 @@ async def test_relay_download_waits_off_reader_in_chat_order(tmp_path, monkeypat
     from tests.waiting import async_wait_until
 
     started, release = asyncio.Event(), asyncio.Event()
+    localized = []
 
     async def localize(event):
+        localized.append(event.message_id)
         if event.message_id == "slow":
             started.set()
             await release.wait()
@@ -140,10 +196,12 @@ async def test_relay_download_waits_off_reader_in_chat_order(tmp_path, monkeypat
         monkeypatch.setattr(adapter, "_localize_inbound_media", localize)
         try:
             for mid, chat in (("slow", "a"), ("next", "a"), ("other", "b")):
-                await ws.send(json.dumps({"type": "inbound", "event": _inbound(mid, chat), "bufferId": mid}) + "\n")
+                event = _inbound(mid, chat, text="/help" if mid == "next" else "hello")
+                await ws.send(json.dumps({"type": "inbound", "event": event, "bufferId": mid}) + "\n")
             await asyncio.wait_for(started.wait(), 5)
             await async_wait_until(lambda: _acked(outgoing), timeout=5)
             assert _acked(outgoing) == ["other"]
+            assert localized == ["slow", "other"]
         finally:
             release.set()
         await async_wait_until(lambda: len(_acked(outgoing)) == 3, timeout=10)

@@ -20,9 +20,12 @@ import logging
 import mimetypes
 import os
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
@@ -76,6 +79,9 @@ class RelayMediaClient:
         self._gateway_id = gateway_id or ""
         self._secret = secret or ""
         self._warned_foreign_rehosts: set[tuple] = set()
+        # A blocking connect or read may outlive its waiter. Keep slow attachments
+        # off the gateway's shared executor, with a fixed limit per connector.
+        self._downloads = ThreadPoolExecutor(max_workers=4, thread_name_prefix="relay-download")
 
     @property
     def enabled(self) -> bool:
@@ -233,7 +239,7 @@ class RelayMediaClient:
         return result[0] if result else None
 
     async def download_with_name(
-        self, url: str, *, suggested_name: Optional[str] = None
+        self, url: str, *, suggested_name: Optional[str] = None, timeout: float = _REQUEST_TIMEOUT_S
     ) -> Optional[tuple[str, str]]:
         """GET an attachment to a local temp file; return ``(path, original_name)`` or None.
 
@@ -255,22 +261,28 @@ class RelayMediaClient:
         if needs_auth:
             headers["Authorization"] = f"Bearer {self._bearer()}"
 
+        deadline = time.monotonic() + min(timeout, _REQUEST_TIMEOUT_S)
+        cancelled = threading.Event()
+
         def _get() -> Optional[tuple[str, str]]:
             try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or cancelled.is_set():
+                    return None
                 # Inside the try: a malformed URL (`https://[::1/…`) raises ValueError here.
                 req = urllib.request.Request(url, headers=headers)
-                with open_credentialed_url(req, timeout=_REQUEST_TIMEOUT_S) as resp:
+                with open_credentialed_url(req, timeout=remaining) as resp:
                     length = resp.headers.get("Content-Length")
                     declared = int(length) if length else None
                     if declared is not None and declared > MEDIA_MAX_BYTES:
                         logger.warning("relay media download too large: %s", url)
                         return None
-                    data = resp.read(MEDIA_MAX_BYTES + 1)
+                    data = _download_body(resp, deadline, cancelled)
                     # A bounded read returns a short fixed-length body without raising.
                     if declared is not None and len(data) != declared:
                         logger.warning("relay media download incomplete: %s", url)
                         return None
-                    if not data or len(data) > MEDIA_MAX_BYTES:
+                    if not data or len(data) > MEDIA_MAX_BYTES or cancelled.is_set() or time.monotonic() >= deadline:
                         return None
                     # Extension matters: vision/file tools sniff by extension.
                     # Prefer suggested/content-disposition name, then mime, then .bin.
@@ -284,14 +296,44 @@ class RelayMediaClient:
                         mime = (resp.headers.get("Content-Type") or "").split(";")[0]
                         ext = mimetypes.guess_extension(mime) or ".bin"
                     fd, tmp_path = tempfile.mkstemp(prefix="relay_media_", suffix=ext)
-                    with os.fdopen(fd, "wb") as fh:
-                        fh.write(data)
+                    try:
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(data)
+                    except OSError:
+                        Path(tmp_path).unlink(missing_ok=True)
+                        raise
                     return tmp_path, name
             except (urllib.error.URLError, http.client.HTTPException, ValueError, OSError) as exc:
                 logger.warning("relay media download failed for %s: %s", url, exc)
                 return None
 
-        return await asyncio.get_running_loop().run_in_executor(None, _get)
+        worker = self._downloads.submit(_get)
+        try:
+            return await asyncio.wrap_future(worker)
+        except asyncio.CancelledError:
+            cancelled.set()
+            # Cancellation can race the last check or the handoff of the file.
+            worker.add_done_callback(_discard_download)
+            raise
+
+
+def _download_body(response, deadline, cancelled):
+    # HTTPResponse.read(n) can wait forever on a trickle of bytes. read1 returns
+    # after one buffered read, so the total budget also applies to a busy socket.
+    if not hasattr(response, "read1"):
+        return response.read(MEDIA_MAX_BYTES + 1)
+    data = bytearray()
+    while len(data) <= MEDIA_MAX_BYTES and not cancelled.is_set() and time.monotonic() < deadline:
+        chunk = response.read1(min(65536, MEDIA_MAX_BYTES + 1 - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return data
+
+
+def _discard_download(worker):
+    if not worker.cancelled() and worker.exception() is None and (result := worker.result()):
+        Path(result[0]).unlink(missing_ok=True)
 
 
 def _content_disposition_filename(header: str) -> str:

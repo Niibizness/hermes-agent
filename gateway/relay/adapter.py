@@ -161,7 +161,8 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
         # chat_id -> event fired when the entry above lands (wait_for_auto_thread_info).
         self._auto_thread_waiters: dict[str, asyncio.Event] = {}
         # Bounded FIFO seen-set for inbound replay dedupe (insertion-ordered dict).
-        self._seen_inbound: dict[str, asyncio.Task | None] = {}
+        self._seen_inbound: dict[str, None] = {}
+        self._pending_inbound: dict[str, asyncio.Task] = {}
         # Discord chat labels the text lane carries and a forwarded interaction does not:
         # (scope, chat) -> (chat_name, chat_topic); the second map is what the store holds.
         self._discord_chat_labels: dict[tuple, tuple] = {}
@@ -875,32 +876,28 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
         native = getattr(runner, 'session_authority', None) is not None and not event.get_command()
         dedupe_key = None if native else self._inbound_dedupe_key(event)
         if dedupe_key is not None:
+            if dedupe_key in self._pending_inbound:
+                return self._pending_inbound[dedupe_key]
             if dedupe_key in self._seen_inbound:
                 logger.info("relay inbound dropped as replay (dedupe key=%s)", dedupe_key)
-                return self._seen_inbound[dedupe_key]  # a replay shares the pending frame's ACK outcome
-            self._seen_inbound[dedupe_key] = None
-            self._evict_oldest(self._seen_inbound, self._SEEN_INBOUND_MAX)
-        try:
-            self._capture_ingress_scope(event)
-            note_delivered(event.source)  # a delivered Discord message: its author is admitted here
-            await self._remember_discord_labels(event.source)
-            self._stamp_slack_session_thread(event)
-            # A structured prompt answer resolves its waiting primitive and is CONSUMED —
-            # never also dispatched as chat.
-            if await self._consume_prompt_response(event):
-                return
+                return None
+        self._capture_ingress_scope(event)
+        note_delivered(event.source)  # a delivered Discord message: its author is admitted here
+        await self._remember_discord_labels(event.source)
+        self._stamp_slack_session_thread(event)
+        if not await self._consume_prompt_response(event):
             if native or hasattr(event, "_relay_arrival"):
                 from gateway.relay.inbound_admission import admit_relay_delivery
                 return await admit_relay_delivery(self, runner, event, native=native, dedupe_key=dedupe_key)
             await self._localize_inbound_media(event)
             await self.handle_message(event)
-        except asyncio.CancelledError:
-            # Teardown cancels the reader mid-frame, before admission and before the ACK, so the
-            # connector replays this frame; the replay must be admitted, not dropped as seen.
-            if dedupe_key is not None:
-                self._seen_inbound.pop(dedupe_key, None)
-            raise
+        if dedupe_key is not None:
+            self._remember_inbound(dedupe_key)
         return None
+
+    def _remember_inbound(self, key: str) -> None:
+        self._seen_inbound[key] = None
+        self._evict_oldest(self._seen_inbound, self._SEEN_INBOUND_MAX)
 
     _SEEN_INBOUND_MAX = 512
 

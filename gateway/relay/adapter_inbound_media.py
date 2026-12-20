@@ -37,10 +37,11 @@ async def localize_inbound_media(event, get_media_client) -> None:
                 continue
             # The path is a random temp name; the original name rides beside it.
             got = None
-            if asyncio.get_running_loop().time() < deadline:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining > 0:
                 try:
                     async with asyncio.timeout_at(deadline):
-                        got = await client.download_with_name(url, suggested_name=name or None)
+                        got = await client.download_with_name(url, suggested_name=name or None, timeout=remaining)
                 except TimeoutError:
                     logger.debug("relay attachment download timed out")
             if got:

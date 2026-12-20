@@ -91,7 +91,7 @@ class RelayDiscordInteractionMixin:
         self._evict_oldest(self._discord_chat_labels, self._DISCORD_LABELS_MAX)
         return self._discord_chat_labels[key]
 
-    async def _on_passthrough(self, forward, buffer_id=None) -> None:
+    async def _on_passthrough(self, forward, buffer_id=None) -> asyncio.Task | None:
         """Handle a connector-forwarded passthrough request. The connector answered the
         provider's latency-critical ACK at the edge, verified the signature and vaulted
         any shared-identity credential; the agent later acts via the token-less
@@ -119,6 +119,11 @@ class RelayDiscordInteractionMixin:
                         str(src.scope_id or ""), src.chat_id)
                     from gateway.session_ingress_context import relay_passthrough_event
                     with relay_passthrough_event(self._transport, forward, event):
+                        if hasattr(event, "_relay_arrival") and event.get_command():
+                            # Capture the authenticated event context in the task. An inline
+                            # busy-session reply needs the reader to process outbound_result.
+                            from gateway.relay.inbound_admission import admit_forwarded_command
+                            return await admit_forwarded_command(self, event)
                         await self.handle_message(event)
                     return
             logger.info(

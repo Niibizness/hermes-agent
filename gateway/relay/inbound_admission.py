@@ -8,6 +8,14 @@ from persistence.core.errors import AuthorityRefusal
 logger = logging.getLogger("gateway.relay.adapter")
 
 
+async def admit_forwarded_command(adapter, event):
+    """Share command admission without marking a passthrough author as a delivered chat sender."""
+    key = adapter._inbound_dedupe_key(event)
+    if key in adapter._seen_inbound or key in adapter._pending_inbound:
+        return adapter._pending_inbound.get(key)
+    return await admit_relay_delivery(adapter, None, event, native=False, dedupe_key=key)
+
+
 async def admit_relay_delivery(adapter, runner, event, *, native, dedupe_key):
     """Admit *event*; the transport ACKs the frame once this returns, or once the returned task does.
 
@@ -19,25 +27,27 @@ async def admit_relay_delivery(adapter, runner, event, *, native, dedupe_key):
     if not hasattr(event, '_relay_arrival'):  # transports without the WS reader callback
         from gateway.session_authority import route_order
         event._relay_arrival = next(route_order)
+    from hermes_cli.commands import is_interrupt_then_dispatch
     lanes = adapter._admission_lanes
-    # /stop and approval commands bypass pending input. Their read order is already
-    # stamped by relay_callback, and commands within a chat still dispatch in order.
-    lane = (event.source.platform.value, event.source.chat_id, bool(event.get_command()))
+    # Only interrupts and approval answers must be able to unblock earlier input.
+    # Other commands (including /help) share that input's admission order.
+    command = event.get_command()
+    control = is_interrupt_then_dispatch(command) or command in {"approve", "deny"}
+    lane = (event.source.platform.value, event.source.chat_id, control)
     task = asyncio.create_task(_admit_after(lanes.get(lane), adapter, runner, event, native))
     lanes[lane] = task
     task.add_done_callback(lambda done: lanes.pop(lane) if lanes.get(lane) is done else None)
     adapter._background_tasks.add(task)  # cancelled with the adapter's work on shutdown
     task.add_done_callback(adapter._background_tasks.discard)
     if dedupe_key is not None:
-        seen = adapter._seen_inbound
-        seen[dedupe_key] = task
+        pending = adapter._pending_inbound
+        pending[dedupe_key] = task
 
         def settled(done):
-            if seen.get(dedupe_key) is done:
-                if done.cancelled() or done.exception() is not None:
-                    seen.pop(dedupe_key)
-                else:
-                    seen[dedupe_key] = None
+            if pending.get(dedupe_key) is done:
+                pending.pop(dedupe_key)
+                if not done.cancelled() and done.exception() is None:
+                    adapter._remember_inbound(dedupe_key)
 
         task.add_done_callback(settled)
     return task
