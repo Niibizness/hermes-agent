@@ -1,6 +1,8 @@
 """Tests for trajectory_compressor.py — config, metrics, and compression logic."""
 
+import asyncio
 import importlib
+import json
 import os
 import sys
 from types import SimpleNamespace
@@ -298,17 +300,32 @@ class TestTokenCounting:
 
 
 class TestGenerateSummary:
-    def test_generate_summary_handles_none_content(self):
-        tc = _make_compressor()
+    @pytest.mark.parametrize("content", [None, "  ", "[CONTEXT SUMMARY]:  "])
+    def test_empty_summary_preserves_history_after_retries(self, content, monkeypatch):
+        tc = _make_compressor(CompressionConfig(
+            target_max_tokens=100, summary_target_tokens=4, protect_last_n_turns=2, max_retries=2,
+        ))
+        monkeypatch.setattr("trajectory_compressor.jittered_backoff", lambda *a, **kw: 0)
+        trajectory = _paired_trajectory()
+        response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
         tc.client = MagicMock()
-        tc.client.chat.completions.create.return_value = SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=None))]
-        )
-        metrics = TrajectoryMetrics()
+        tc.client.chat.completions.create.return_value = response
+        client = MagicMock()
+        client.chat.completions.create = AsyncMock(return_value=response)
+        monkeypatch.setattr(tc, "_get_async_client", lambda: client)
+        for result, metrics in (tc.compress_trajectory(trajectory), asyncio.run(tc.compress_trajectory_async(trajectory))):
+            assert result == trajectory
+            assert metrics.still_over_limit and not metrics.was_compressed
+            assert metrics.summarization_errors == metrics.summarization_api_calls == 2
 
-        summary = tc._generate_summary("Turn content", metrics)
-
-        assert summary == "[CONTEXT SUMMARY]:"
+    @pytest.mark.parametrize("save", [False, True])
+    def test_directory_filters_over_limit_entries(self, tmp_path, save):
+        tc = _make_compressor(CompressionConfig(target_max_tokens=20, save_over_limit=save))
+        entries = [{"conversations": [{"from": "human", "value": "x" * size}]} for size in (4, 400, 8)]
+        (tmp_path / "input.jsonl").write_text("\n".join(map(json.dumps, entries)), encoding="utf-8")
+        tc.process_directory(tmp_path, tmp_path / "out")
+        lines = (tmp_path / "out/input.jsonl").read_text(encoding="utf-8-sig").splitlines()
+        assert list(map(json.loads, lines)) == (entries if save else entries[::2])
 
 
 

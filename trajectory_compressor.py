@@ -251,7 +251,6 @@ _PROVIDER_HOSTS: tuple[tuple[str, str], ...] = (
     ("minimax.io", "minimax"),
 )
 
-_SUMMARY_FALLBACK = "[CONTEXT SUMMARY]: [Summary generation failed - previous turns contained tool calls and responses that have been compressed to save context space.]"
 _STATUS_FMT = "[dim]✅ {compressed} compressed | ⏭️ {skipped} skipped | ⏱️ {timeouts} timeout | 🔄 {api_calls} API calls | ⚡ {in_flight} in-flight[/dim]"
 
 
@@ -441,9 +440,10 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
             raise RuntimeError("trajectory summarization hit the output token cap (finish_reason=length); summary is incomplete")
         content = response.choices[0].message.content
         text = (content if isinstance(content, str) else str(content) if content else "").strip()
-        if text.startswith("[CONTEXT SUMMARY]:"):
-            return text
-        return "[CONTEXT SUMMARY]:" if not text else f"[CONTEXT SUMMARY]: {text}"
+        body = text.removeprefix("[CONTEXT SUMMARY]:").strip()
+        if not body:
+            raise RuntimeError("trajectory summarization returned an empty summary")
+        return f"[CONTEXT SUMMARY]: {body}"
 
     def _summary_attempt_failed(self, metrics: TrajectoryMetrics, attempt: int, exc: Exception) -> Optional[float]:
         """Record a failed attempt; return the backoff delay, or None on the last attempt."""
@@ -453,8 +453,8 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
             return jittered_backoff(attempt + 1, base_delay=self.config.retry_delay, max_delay=30.0)
         return None
 
-    def _generate_summary(self, content: str, metrics: TrajectoryMetrics) -> str:
-        """Summarize ``content`` with retries; returns a fallback summary after the last failure."""
+    def _generate_summary(self, content: str, metrics: TrajectoryMetrics) -> Optional[str]:
+        """Summarize with retries, keeping the original turns if all attempts fail."""
         prompt = self._summary_prompt(content)
         for attempt in range(self.config.max_retries):
             try:
@@ -469,10 +469,11 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
             except Exception as e:
                 delay = self._summary_attempt_failed(metrics, attempt, e)
                 if delay is None:
-                    return _SUMMARY_FALLBACK
+                    break
                 time.sleep(delay)
+        return None
 
-    async def _generate_summary_async(self, content: str, metrics: TrajectoryMetrics) -> str:
+    async def _generate_summary_async(self, content: str, metrics: TrajectoryMetrics) -> Optional[str]:
         """Async twin of ``_generate_summary``."""
         prompt = self._summary_prompt(content)
         for attempt in range(self.config.max_retries):
@@ -488,8 +489,9 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
             except Exception as e:
                 delay = self._summary_attempt_failed(metrics, attempt, e)
                 if delay is None:
-                    return _SUMMARY_FALLBACK
+                    break
                 await asyncio.sleep(delay)
+        return None
 
     def _plan_compression(self, trajectory: list[dict[str, str]], metrics: TrajectoryMetrics) -> Optional[tuple[int, int]]:
         """Choose the ``[start, until)`` region to summarize, or None if nothing can be.
@@ -532,9 +534,11 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
         metrics.turns_in_compressed_region = until - start
         return start, until
 
-    def _assemble_compressed(self, trajectory: list[dict[str, str]], start: int, until: int, summary: str,
+    def _assemble_compressed(self, trajectory: list[dict[str, str]], start: int, until: int, summary: Optional[str],
                              metrics: TrajectoryMetrics) -> list[dict[str, str]]:
         """Head (with summary notice on system) + summary human turn + verbatim tail; finalize metrics."""
+        if summary is None:
+            return trajectory
         compressed = []
         for turn in trajectory[:start]:
             turn = turn.copy()
@@ -658,7 +662,7 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
         output_dir.mkdir(parents=True, exist_ok=True)
         results = {f: [] for f in jsonl_files}
         for (file_path, _, _), outcome in zip(all_entries, outcomes):
-            if outcome is not None:
+            if outcome is not None and (self.config.save_over_limit or not outcome[1].still_over_limit):
                 results[file_path].append(outcome[0])
         for file_path in jsonl_files:
             _write_jsonl(output_dir / file_path.name, results[file_path])

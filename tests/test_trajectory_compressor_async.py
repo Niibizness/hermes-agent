@@ -11,7 +11,7 @@ each asyncio.run() gets a client bound to the current loop.
 """
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -69,7 +69,7 @@ async def test_generate_summary_async_kimi_omits_temperature():
     compressor.logger = MagicMock()
     compressor._use_call_llm = False
     async_client = MagicMock()
-    async_client.chat.completions.create = MagicMock(return_value=SimpleNamespace(
+    async_client.chat.completions.create = AsyncMock(return_value=SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content="[CONTEXT SUMMARY]: summary"))]
     ))
     compressor._get_async_client = MagicMock(return_value=async_client)
@@ -77,7 +77,7 @@ async def test_generate_summary_async_kimi_omits_temperature():
     metrics = TrajectoryMetrics()
     result = await compressor._generate_summary_async("tool output", metrics)
 
-    assert result.startswith("[CONTEXT SUMMARY]:")
+    assert result == "[CONTEXT SUMMARY]: summary"
     assert "temperature" not in async_client.chat.completions.create.call_args.kwargs
 
 
