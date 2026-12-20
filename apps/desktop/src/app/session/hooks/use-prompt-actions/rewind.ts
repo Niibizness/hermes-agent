@@ -12,6 +12,7 @@
 import type { AppendMessage, ThreadMessage } from '@assistant-ui/react'
 import { JsonRpcGatewayError, randomUuid } from '@hermes/shared'
 
+import { RewindCommittedError } from '@/api/canonical-protocol'
 import { agentOnlyNoteFor } from '@/app/chat/composer/contrib'
 import type { ClientSessionState, ImageAttachResponse } from '@/app/types'
 import { unquoteReferenceValue } from '@/components/assistant-ui/reference-kinds'
@@ -26,11 +27,13 @@ import {
   textPart
 } from '@/lib/chat-messages'
 import { readDesktopFileDataUrl, readDesktopFileDataUrlLocalFirst } from '@/lib/desktop-fs'
+import type { MediaClip } from '@/lib/media-attachments'
 import type { ComposerAttachment } from '@/store/composer'
 import { serverOwnsComposerQueue } from '@/store/composer-queue'
 import type { ConfirmRequest } from '@/store/confirm'
 import { isSessionNotFoundError } from '@/store/session-gone-latch'
 
+import { attachMediaForSession, readMediaBytes } from './attach-media'
 import { localResendPaths, resendableRefs } from './resend-refs'
 import { captureSubmissionDestination } from './submission-destination'
 import { uploadServerOwnedImage } from './upload-server-image'
@@ -60,6 +63,20 @@ type RequestGateway = <T = unknown>(method: string, params?: Record<string, unkn
  * cached rowId is stale the moment the rewind lands.
  */
 export type SurvivorUserRowIds = readonly (null | number)[] | Map<number, null | number>
+
+/** While a fresh snapshot is pending, show only the prefix the owner kept. */
+export function failedRewindState(state: ClientSessionState, messages: ChatMessage[], error: unknown): ClientSessionState {
+  const cut = error instanceof RewindCommittedError ? messages.findIndex(message => message.rowId === error.rowId) : null
+  return {
+    ...state,
+    busy: false,
+    awaitingResponse: false,
+    turnLive: false,
+    turnStartedAt: null,
+    pendingBranchGroup: null,
+    messages: cut === null ? messages : messages.slice(0, Math.max(0, cut))
+  }
+}
 
 interface PromptSubmitResult {
   status?: string
@@ -305,17 +322,16 @@ function retryImagePaths(refs: readonly string[] | undefined): string[] {
   return paths
 }
 
-/** Canonical admission takes server-cached image paths in `attachments` (the
- *  authority refuses anything outside its image cache), so upload each original
- *  image through the same HTTP staging path the composer uses. */
-async function uploadRetryImages(
+/** Canonical admission accepts only freshly staged paths from the owner's cache. */
+async function uploadRetryMedia(
   requestGateway: RequestGateway,
   sessionId: string,
   storedSessionId: null | string | undefined,
   paths: readonly string[],
-  localPaths: ReadonlySet<string> = new Set()
+  localPaths: ReadonlySet<string>,
+  clips: readonly MediaClip[]
 ): Promise<{ mime: string; path: string }[]> {
-  if (!paths.length) {
+  if (!paths.length && !clips.length) {
     return []
   }
 
@@ -331,17 +347,18 @@ async function uploadRetryImages(
         : undefined
   const attachments: { mime: string; path: string }[] = []
 
-  for (const path of paths) {
+  const images = paths.map(path => ({ path, kind: 'image' as const, local: localPaths.has(path) }))
+  for (const { path, kind, local } of [...images, ...clips]) {
     const label = path.split(/[\\/]/).pop() || path
     // A remote canonical owner stages bytes over HTTP: read through the session's
     // own FS route (local bridge or `/api/fs/read-data-url`) instead of assuming
     // this client can see the path. A dropped file whose upload never staged it is
     // on this machine: read it here first.
-    const previewUrl = localPaths.has(path)
+    const dataUrl = local
       ? await readDesktopFileDataUrlLocalFirst(path)
       : await readDesktopFileDataUrl(path, { owner, sessionId })
-    const attachment = { id: `retry-image:${path}`, kind: 'image', label, path, previewUrl } as ComposerAttachment
-    const staged = await uploadServerOwnedImage(attachment, destination, path, label, sessionId)
+    const attachment: ComposerAttachment = { id: `retry-${kind}:${path}`, kind, label, path }
+    const staged = await uploadServerOwnedImage(attachment, destination, path, label, sessionId, kind !== 'image', dataUrl)
 
     if (!staged.path || !staged.mime) {
       throw new Error(`Could not attach ${label}`)
@@ -444,7 +461,8 @@ export async function runRewindSubmit(
   // confirmed deep regenerate pass true; tail regenerate passes false (#133716).
   confirmDeepTruncate?: boolean,
   submissionId?: string,
-  attachmentRefs?: readonly string[]
+  attachmentRefs?: readonly string[],
+  mediaClips: readonly MediaClip[] = []
 ): Promise<SurvivorUserRowIds | undefined> {
   // Recovery may rebind the live id mid-flight; interrupt/submit must both
   // follow it rather than pinning the dead one.
@@ -454,44 +472,53 @@ export async function runRewindSubmit(
   // `attachments`; legacy stages into its pending-image queue and references it
   // inline. `legacyWire` also flips if a real legacy peer rejects the canonical
   // fields at admission (version skew), so the retry matches its contract.
-  const allRefs = resendableRefs(attachmentRefs)
+  const clipPaths = new Set(mediaClips.map(clip => clip.path))
+  const allRefs = resendableRefs(attachmentRefs).filter(ref =>
+    !ref.startsWith('@file:') || !clipPaths.has(unquoteReferenceValue(ref.slice('@file:'.length).trim()))
+  )
   const fileRefs = allRefs.filter(ref => !ref.startsWith('@image:'))
   const imagePaths = retryImagePaths(allRefs)
   const hasImages = allRefs.some(ref => ref.startsWith('@image:'))
   let legacyWire = !serverOwnsComposerQueue(recovery?.storedSessionId ?? sessionId)
-  let canonicalImagesStaged = false
-  let legacyImagesStagedFor: string | null = null
-  let imageAttachments: { mime: string; path: string }[] = []
+  let canonicalMediaStaged = false
+  let legacyMediaStagedFor: string | null = null
+  let nativeAttachments: { mime: string; path: string }[] = []
 
-  const stageImages = async (targetId: string) => {
+  const stageMedia = async (targetId: string) => {
     if (legacyWire) {
-      if (legacyImagesStagedFor === targetId) {
+      if (legacyMediaStagedFor === targetId) {
         return
       }
 
       for (const path of imagePaths) {
         await stageLegacyImage(requestGateway, targetId, path)
       }
+      for (const clip of mediaClips) {
+        const label = clip.path.split(/[\\/]/).pop() || clip.path
+        const bytes = clip.local ? await readMediaBytes(clip.path, label) : null
+        await attachMediaForSession({ ...clip, id: `retry:${clip.path}`, label }, targetId, requestGateway, bytes)
+      }
 
       // A recovered runtime is a different pending-image queue: staging once
       // for the dead id would leave the retry's prompt without its images.
-      legacyImagesStagedFor = targetId
+      legacyMediaStagedFor = targetId
 
       return
     }
 
-    if (canonicalImagesStaged) {
+    if (canonicalMediaStaged) {
       return
     }
 
-    imageAttachments = await uploadRetryImages(
+    nativeAttachments = await uploadRetryMedia(
       requestGateway,
       targetId,
       recovery?.storedSessionId,
       imagePaths,
-      localResendPaths(attachmentRefs)
+      localResendPaths(attachmentRefs),
+      mediaClips
     )
-    canonicalImagesStaged = true
+    canonicalMediaStaged = true
   }
 
   // A truncation without a durable address is the #87059 shape: the gateway
@@ -562,15 +589,18 @@ export async function runRewindSubmit(
     for (;;) {
       // Staging precedes admission, so a stale runtime id fails here first and
       // the surrounding withSessionNotFoundResume recovers before retrying.
-      await stageImages(targetId)
+      await stageMedia(targetId)
 
       const textRefs = legacyWire ? allRefs : fileRefs
+      const wireText = !text && !textRefs.length && mediaClips.length
+        ? "What's in this attachment?"
+        : retryWireText(text, textRefs, hasImages)
       const params = {
         session_id: targetId,
         ...(submissionId && !submissionIdUnsupported ? { submission_id: submissionId } : {}),
-        text: retryWireText(text, textRefs, hasImages),
-        ...agentOnlyTextParam(retryWireText(text, textRefs, hasImages), { agentNote }),
-        ...(imageAttachments.length && !legacyWire ? { attachments: imageAttachments } : {}),
+        text: wireText,
+        ...agentOnlyTextParam(wireText, { agentNote }),
+        ...(nativeAttachments.length && !legacyWire ? { attachments: nativeAttachments } : {}),
         ...truncateSubmitParams(
           resolvedOrdinal,
           resolvedMessageId,
@@ -791,13 +821,14 @@ export function sealAcceptedCorrection<State extends LiveStreamState>(
 // ---------------------------------------------------------------------------
 
 export interface ReloadPlan {
+  mediaClips?: MediaClip[]
   branchGroupId: string
   /** True only after the user confirmed a reload that archives later user turns. */
   confirmDeepTruncate: boolean
   /** Original persisted text of the turn — the durable-row-id content key. */
   sourceText: string
-  /** New admission replacing a free-limit refusal, not another candidate answer. */
-  submissionId?: string
+  replacesFailure: boolean
+  submissionId: string
   text: string
   /** The source user turn's `@file:` / `@image:` refs, resent with the prompt. */
   attachmentRefs?: string[]
@@ -847,9 +878,10 @@ export function planReload(messages: ChatMessage[], parentId: null | string): nu
     // the hydrated bubble carries them in `attachmentRefs`. Rebuild that wire
     // text so an attachment-only turn still has a durable content key.
     sourceText: retryWireText(text, attachmentRefs, false),
-    ...(replacesFailure ? { submissionId: randomUuid() } : {}),
+    replacesFailure,
+    submissionId: randomUuid(),
     text,
-    ...(attachmentRefs.length ? { attachmentRefs } : {}),
+    ...sourceAttachmentRefs(userMessage),
     truncateOrdinal: isFailedTurn ? undefined : visibleUserOrdinal(messages, userIndex),
     truncateMessageId: isFailedTurn ? undefined : userMessage.id,
     truncateRowId: isFailedTurn ? undefined : userMessage.rowId,
@@ -903,23 +935,27 @@ async function confirmIfDeepCut<P extends { truncateOrdinal: number | undefined 
   return (await confirmDeep()) ? { ...plan, confirmDeepTruncate: true } : null
 }
 
+function replacementUser(source: ChatMessage, submissionId: string): ChatMessage {
+  // Hydrated text also carries its old row id, which transcript reconciliation consults.
+  return {
+    ...source,
+    id: `user-${submissionId}`,
+    parts: source.parts.map(part => part.sourceRowId === undefined ? part : { ...part, sourceRowId: undefined }),
+    rowId: undefined,
+    submissionIds: undefined,
+    submissionId
+  }
+}
+
 /** Optimistic reload state: keep the user turn, hide the branch's assistants. */
 export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPlan): ClientSessionState {
   const nextUserIndex = state.messages.findIndex((m, i) => i > plan.userIndex && m.role === 'user')
   const end = nextUserIndex < 0 ? state.messages.length : nextUserIndex
-  // The rewind archives the refused user row and its error. The new prompt
-  // needs the SAME optimistic identity as the new wire submission; keeping
-  // the old rowId makes a refresh correctly see *two different* prompts.
+  // The completion receipt binds the replacement by submission id, never by the archived row.
   const messages = state.messages.slice(0, plan.userIndex + 1)
 
-  if (plan.submissionId) {
-    messages[plan.userIndex] = {
-      ...messages[plan.userIndex],
-      id: `user-${plan.submissionId}`,
-      rowId: undefined,
-      submissionId: plan.submissionId
-    }
-  } else {
+  messages[plan.userIndex] = replacementUser(messages[plan.userIndex], plan.submissionId)
+  if (!plan.replacesFailure) {
     for (let i = plan.userIndex + 1; i < end; i++) {
       const m = state.messages[i]
       messages.push(m.role === 'assistant' ? { ...m, branchGroupId: plan.branchGroupId, hidden: true } : m)
@@ -932,7 +968,7 @@ export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPla
     busy: true,
     interrupted: false,
     messages,
-    pendingBranchGroup: plan.submissionId ? null : plan.branchGroupId,
+    pendingBranchGroup: plan.replacesFailure ? null : plan.branchGroupId,
     sawAssistantPayload: false,
     // Arm the turn clock with the optimistic busy. The clock is what bounds
     // the no-payload settle gate's pre-start hold (#86795): an armed turn
@@ -953,6 +989,8 @@ export interface RestoreTarget {
 }
 
 export interface RestorePlan {
+  submissionId?: string
+  mediaClips?: MediaClip[]
   /** The turn's `@file:` / `@image:` refs, resent with its text (an image is staged again). */
   attachmentRefs?: string[]
   sourceIndex: number
@@ -965,8 +1003,10 @@ export interface RestorePlan {
 }
 
 /** A re-run user turn's attachment refs, carried so the resend includes them. */
-const sourceAttachmentRefs = ({ attachmentRefs }: ChatMessage): { attachmentRefs?: string[] } =>
-  attachmentRefs?.length ? { attachmentRefs: [...attachmentRefs] } : {}
+const sourceAttachmentRefs = ({ attachmentRefs, mediaClips }: ChatMessage) => ({
+  ...(attachmentRefs?.length ? { attachmentRefs: [...attachmentRefs] } : {}),
+  ...(mediaClips?.length ? { mediaClips } : {})
+})
 
 /** Resolve the user turn to rewind to; throws with a user-facing reason. */
 export function planRestore(messages: ChatMessage[], messageId: string, target?: RestoreTarget): RestorePlan {
@@ -985,6 +1025,9 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
   }
 
   const sourceText = chatMessageText(source).trim()
+  if (idIndex < 0 && target?.text !== undefined && target.text.trim() !== sourceText) {
+    throw new Error('Could not find the message to restore.')
+  }
   const text = (sourceText || target?.text?.trim() || '').trim()
 
   // An attachment-only turn (an image with no caption) restores by resending its attachments.
@@ -1003,6 +1046,7 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
 
   return {
     ...sourceAttachmentRefs(source),
+    submissionId: source.rowId !== undefined ? randomUuid() : undefined,
     sourceIndex,
     sourceText: sourceText || text,
     text,
@@ -1017,6 +1061,8 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
 // ---------------------------------------------------------------------------
 
 export interface EditPlan {
+  submissionId?: string
+  mediaClips?: MediaClip[]
   /** The edited turn's `@file:` / `@image:` refs: an edit changes the text, not the attachments. */
   attachmentRefs?: string[]
   editedMessage: ChatMessage
@@ -1057,6 +1103,7 @@ export function planEdit(messages: ChatMessage[], edited: AppendMessage): EditPl
 
   return {
     ...sourceAttachmentRefs(source),
+    submissionId: source.rowId !== undefined ? randomUuid() : undefined,
     editedMessage: { ...source, parts: [textPart(text)] },
     isFailedTurn,
     sourceIndex,
@@ -1169,15 +1216,18 @@ export function retryKeepsDeepConfirm(
 export function applyRewindOptimistic(
   state: ClientSessionState,
   sourceIndex: number,
-  editedMessage?: ChatMessage
+  editedMessage?: ChatMessage,
+  submissionId?: string
 ): ClientSessionState {
+  const source = editedMessage ?? state.messages[sourceIndex]
+  const replacement = source && submissionId ? replacementUser(source, submissionId) : source
   return {
     ...state,
     awaitingResponse: true,
     busy: true,
     interrupted: false,
-    messages: editedMessage
-      ? [...state.messages.slice(0, sourceIndex), editedMessage]
+    messages: replacement
+      ? [...state.messages.slice(0, sourceIndex), replacement]
       : state.messages.slice(0, sourceIndex + 1),
     pendingBranchGroup: null,
     sawAssistantPayload: false,

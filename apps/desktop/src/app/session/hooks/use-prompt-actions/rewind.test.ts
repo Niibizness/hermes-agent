@@ -2,6 +2,7 @@ import { JsonRpcGatewayError } from '@hermes/shared'
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 
 import { hermesApi } from '@/api/client'
+import { bindReceiptUserRows } from '@/app/session/hooks/use-message-stream/receipt-user-rows'
 import { type ChatMessage, finalizeInterruptedMessages, textPart, toChatMessages } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { readDesktopFileDataUrl } from '@/lib/desktop-fs'
@@ -468,6 +469,24 @@ describe('failed-turn-aware ordinal space', () => {
     expect(optimistic.messages.map(m => m.id)).toEqual(['u0', 'a0', `user-${plan!.submissionId}`])
   })
 
+  it('aims a second regeneration at the streamed replacement while retaining answer branches', () => {
+    const messages = [
+      row('u1', 'user', 'again', { rowId: 7, parts: [{ ...textPart('again'), sourceRowId: 7 }] }),
+      row('a1', 'assistant', 'original', { rowId: 8 })
+    ]
+    const plan = planReload(messages, 'a1')!
+    const next = applyReloadOptimistic(createClientSessionState(null, messages), plan)
+    expect(next.messages[1]).toMatchObject({ hidden: true, branchGroupId: plan.branchGroupId })
+    expect(next.messages[0].id).toBe(`user-${plan.submissionId}`)
+    expect(next.messages[0].parts[0].sourceRowId).toBeUndefined()
+    const bound = bindReceiptUserRows(next.messages, {
+      complete: true, row_ids: [11, 12], user_row_id: 11, submission_id: plan.submissionId
+    })
+    const second = planReload([...bound, row('a2', 'assistant', 'replacement')], 'a2')!
+    expect(second.truncateRowId).toBe(11)
+    expect(second.submissionId).not.toBe(plan.submissionId)
+  })
+
   it('planReload degrades a failed turn to a plain resubmit (#86623)', () => {
     const messages: ChatMessage[] = [user('u0', 11), assistant('a0', 12), user('u1', undefined), failedAssistant('a1')]
 
@@ -521,6 +540,11 @@ describe('failed-turn-aware ordinal space', () => {
     expect(params.confirm_deep_truncate).toBeUndefined()
     expect(params.truncate_before_user_ordinal).toBeUndefined()
     expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses to restore a different prompt at the old ordinal', () => {
+    expect(() => planRestore([row('u2', 'user', 'other')], 'u1', { text: 'first', userOrdinal: 0 }))
+      .toThrow('Could not find')
   })
 
   it('planRestore degrades a failed turn to a plain resubmit', () => {
@@ -1073,6 +1097,43 @@ describe('failed-turn notice retry payload', () => {
 
   const submitCall = (request: Mock) =>
     request.mock.calls.find(([method]) => method === 'prompt.submit')
+
+  it('restages hydrated clips as native inputs and leaves ordinary file references in the text', async () => {
+    $connection.set({ mode: 'remote', wsUrl: 'wss://host.example/api/ws?native_dial=browser' } as never)
+    const messages = toChatMessages([{
+      role: 'user', timestamp: 100,
+      content: '@file:notes.txt\n\nCompare\n[Audio attached at: /srv/voice.wav]\n[Video attached at: /srv/movie.mp4]'
+    }] as never)
+    const plan = planReload(messages, null)!
+    const edit = planEdit(messages, {
+      role: 'user', sourceId: messages[0].id, content: [{ type: 'text', text: 'Changed' }]
+    } as never)
+    expect(edit?.mediaClips).toEqual(plan.mediaClips)
+    expect(planRestore(messages, messages[0].id).mediaClips).toEqual(plan.mediaClips)
+    vi.mocked(readDesktopFileDataUrl).mockResolvedValue('data:application/octet-stream;base64,AAAA')
+    vi.mocked(hermesApi)
+      .mockResolvedValueOnce({ path: '/staged/a.wav', mime_type: 'audio/wav' })
+      .mockResolvedValueOnce({ path: '/staged/b.mp4', mime_type: 'video/mp4' })
+    const request = vi.fn(async () => ({ status: 'streaming' }))
+    await runRewindSubmit(request as never, 'session', plan.text, undefined, undefined, false,
+      undefined, undefined, undefined, undefined, false, plan.submissionId, plan.attachmentRefs, plan.mediaClips)
+    expect(vi.mocked(hermesApi).mock.calls.map(([args]) => args.path)).toEqual([
+      '/api/chat/media-upload', '/api/chat/media-upload'
+    ])
+    expect(submitCall(request)![1]).toMatchObject({
+      text: '@file:notes.txt\n\nCompare',
+      attachments: [{ path: '/staged/a.wav', mime: 'audio/wav' }, { path: '/staged/b.mp4', mime: 'video/mp4' }]
+    })
+  })
+
+  it('queues a clip-only replay on a legacy runtime before submitting its caption', async () => {
+    const request = vi.fn(async () => ({ attached: true }))
+    await runRewindSubmit(request as never, 'session', '', undefined, undefined, false,
+      undefined, undefined, undefined, undefined, false, undefined, ['@file:/voice.wav'],
+      [{ path: '/voice.wav', kind: 'audio', mime: 'audio/wav' }])
+    expect(request).toHaveBeenNthCalledWith(1, 'media.attach', { path: '/voice.wav', session_id: 'session' })
+    expect(submitCall(request)![1]).toMatchObject({ text: "What's in this attachment?" })
+  })
 
   it('stages a legacy image in the pending queue and keeps it out of attachments', async () => {
     const plan = failedTurnPlan()

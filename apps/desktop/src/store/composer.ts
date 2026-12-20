@@ -359,9 +359,10 @@ const draftsBySession = new Map<string, SessionDraft>(
  */
 export function patchMainComposerAttachmentOccurrence(
   expected: ComposerAttachment,
-  patch: ComposerAttachmentPatch
+  patch: ComposerAttachmentPatch,
+  includeLive = true
 ): boolean {
-  let updated = mainComposerScope.updateIfCurrent(expected, patch)
+  let updated = includeLive && mainComposerScope.updateIfCurrent(expected, patch)
 
   for (const [key, draft] of draftsBySession) {
     const index = attachmentOccurrenceIndex(draft.attachments, expected)

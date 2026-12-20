@@ -52,9 +52,13 @@ async function wire(params: Record<string, unknown>, refuseSubmit: boolean) {
   try {
     const address = server.address() as { port: number }
     await client.connect(`ws://127.0.0.1:${address.port}/api/ws?native_dial=fixture&ticket=one-use`)
-    const outcome = await client.request('prompt.submit', params).then(() => 'admitted', () => 'refused')
+    let failure: unknown
+    const outcome = await client.request('prompt.submit', params).then(() => 'admitted', error => {
+      failure = error
+      return 'refused'
+    })
 
-    return { outcome, methods: sent.map(frame => frame.method).filter(name => name !== 'session.resume'), sent }
+    return { failure, outcome, methods: sent.map(frame => frame.method).filter(name => name !== 'session.resume'), sent }
   } finally {
     client.close()
 
@@ -93,4 +97,5 @@ test('a truncating canonical submit is not atomic: the rewind lands before a ref
 
   expect(run.outcome).toBe('refused')
   expect(run.methods).toEqual(['session.mutate', 'prompt.submit'])
+  expect(run.failure).toMatchObject({ name: 'RewindCommittedError', cause: expect.any(Error) })
 })

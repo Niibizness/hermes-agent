@@ -9,6 +9,13 @@ const VIDEO_EXTENSIONS = ['mp4', 'mov', 'm4v', 'mkv', 'avi', 'mpeg', 'mpg', '3gp
 
 export type MediaAttachmentKind = 'audio' | 'video'
 
+export interface MediaClip {
+  kind: MediaAttachmentKind
+  path: string
+  mime?: string
+  local?: boolean
+}
+
 /** Picker filter extensions for the audio/video entry. */
 export const MEDIA_PICKER_EXTENSIONS: readonly string[] = [...AUDIO_EXTENSIONS, ...VIDEO_EXTENSIONS]
 
@@ -96,13 +103,13 @@ const AUDIO_OMITTED_LINE_RE = /^\[audio omitted: not kept in saved history\]$/
 const SCREENSHOT_LINE_RE = /^\[screenshot(?: detail=\w+)?\]$/
 // Text-mode path notes the model got instead of the clip: the CLI/TUI's, and the session owner's
 // inbound note (gateway/run_inbound.py::_prepend_inbound_media_file_notes). Never bubble prose.
-const MEDIA_NOTE_LINE_RE = /^\[The user attached (?:an audio file|a video) at: (.+)\]$/
+const MEDIA_NOTE_LINE_RE = /^\[The user attached (an audio file|a video) at: (.+)\]$/
 const INBOUND_MEDIA_NOTE_LINE_RE =
-  /^\[The user sent (?:an audio file|a video) attachment: '.*?'\. It is saved at: (.+?)\. Its content is not inlined here\..*\]$/
+  /^\[The user sent (an audio file|a video) attachment: '.*?'\. It is saved at: (.+?)\. Its content is not inlined here\..*\]$/
 
-/** The clip path a hint or text-mode note line names, else null. */
-function clipPathOf(line: string): null | string {
-  return (MEDIA_HINT_LINE_RE.exec(line)?.[2] ?? MEDIA_NOTE_LINE_RE.exec(line)?.[1] ?? INBOUND_MEDIA_NOTE_LINE_RE.exec(line)?.[1]) || null
+function clipOf(line: string): MediaClip | null {
+  const match = MEDIA_HINT_LINE_RE.exec(line) ?? MEDIA_NOTE_LINE_RE.exec(line) ?? INBOUND_MEDIA_NOTE_LINE_RE.exec(line)
+  return match ? { kind: /audio/i.test(match[1]) ? 'audio' : 'video', path: match[2].trim() } : null
 }
 
 /**
@@ -114,21 +121,23 @@ function clipPathOf(line: string): null | string {
 export function liftMediaHints(
   text: string,
   formatRef: (path: string) => string
-): { refs: string[]; text: string } {
+): { clips?: MediaClip[]; refs: string[]; text: string } {
   if (!/ attached at: |\[Video frames from |\[The user (?:attached|sent) (?:an audio|a video)/.test(text)) {
     return { refs: [], text }
   }
 
   const refs: string[] = []
+  const clips: MediaClip[] = []
   const kept: string[] = []
   let inFrameGroup = false
 
   for (const line of text.split('\n')) {
     const trimmed = line.trim()
-    const clipPath = clipPathOf(trimmed)
+    const clip = clipOf(trimmed)
 
-    if (clipPath) {
-      refs.push(`@file:${formatRef(clipPath.trim())}`)
+    if (clip) {
+      clips.push(clip)
+      refs.push(`@file:${formatRef(clip.path)}`)
 
       continue
     }
@@ -158,5 +167,5 @@ export function liftMediaHints(
   const rest = kept.join('\n').trim()
 
   // A clip-only turn's default caption is the gateway's, not something the user typed.
-  return { refs, text: refs.length && rest === "What's in this attachment?" ? '' : rest }
+  return { clips, refs, text: refs.length && rest === "What's in this attachment?" ? '' : rest }
 }

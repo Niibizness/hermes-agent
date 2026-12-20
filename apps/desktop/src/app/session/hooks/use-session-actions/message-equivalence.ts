@@ -26,6 +26,7 @@ const _chatMessageFieldsExhaustive: {
 } = {}
 
 const COMPARED_FIELDS = [
+  'mediaClips',
   'replyTo',
   'rowId',
   'persistedTurn',
@@ -198,7 +199,17 @@ const replyTargetsDiffer = (a: ChatMessage, b: ChatMessage) =>
   (a.replyTo?.messageId ?? null) !== (b.replyTo?.messageId ?? null) ||
   (a.replyTo?.rowId ?? null) !== (b.replyTo?.rowId ?? null)
 
+function mediaClipsDiffer(a: ChatMessage, b: ChatMessage): boolean {
+  const left = a.mediaClips ?? []
+  const right = b.mediaClips ?? []
+  return left.length !== right.length || left.some((clip, index) => {
+    const other = right[index]
+    return clip.path !== other.path || clip.kind !== other.kind || clip.mime !== other.mime || clip.local !== other.local
+  })
+}
+
 const displayDescriptorsDiffer = (a: ChatMessage, b: ChatMessage) =>
+  mediaClipsDiffer(a, b) ||
   a.scheduledReport?.title !== b.scheduledReport?.title ||
   a.scheduledReport?.body !== b.scheduledReport?.body ||
   a.scheduledReport?.diagnostics !== b.scheduledReport?.diagnostics ||

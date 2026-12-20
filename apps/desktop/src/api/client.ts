@@ -28,6 +28,7 @@ import {
   canonicalSessionKey,
   openGatewaySocket,
   recordCanonicalOwner,
+  RewindCommittedError,
   splitRewindSubmit
 } from './canonical-protocol'
 import { DialReadiness, GATEWAY_NOT_CONNECTED_MESSAGE, remainingRequestBudget } from './dial-readiness'
@@ -1041,7 +1042,14 @@ export class HermesGateway extends JsonRpcGatewayClient {
           await this.request('session.rewind', rewind.rewind, remainingRequestBudget(deadline, signal), signal)
         }
 
-        return this.request<T>('prompt.submit', rewind.submit, remainingRequestBudget(deadline, signal), signal)
+        try {
+          return await this.request<T>('prompt.submit', rewind.submit, remainingRequestBudget(deadline, signal), signal)
+        } catch (error) {
+          if (rewind.rewind) {
+            throw new RewindCommittedError(Number(rewind.rewind.target_message_id), error)
+          }
+          throw error
+        }
       })()
     }
 

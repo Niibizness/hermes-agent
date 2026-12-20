@@ -683,23 +683,6 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         stopVoicePlayback()
       }
 
-      // The gateway already told us this profile has no usable provider (a
-      // credential warning arrived with the session's runtime info, deferred
-      // instead of popping onboarding on the mere profile switch). The user
-      // is now actually trying to chat — THIS is the moment to open
-      // onboarding, before a send the gateway said will fail. The draft
-      // stays in the composer; once a provider is configured they just hit
-      // Enter again.
-      if (!options?.fromQueue) {
-        const deferredCredentialWarning = consumePendingCredentialWarning()
-
-        if (deferredCredentialWarning) {
-          requestDesktopOnboarding(deferredCredentialWarning)
-
-          return false
-        }
-      }
-
       // Barged mid-speech (here or via the voice loop's VAD)? Flag the submit
       // so the backend notes the interruption to the model.
       const interrupted = takeVoicePlaybackInterrupted()
@@ -817,6 +800,15 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       const captured =
         options?.destination ?? captureSubmissionDestination(targetStoredSessionId ?? sessionId, ambientRequestGateway)
 
+      // Only a deliberate send to the unconfigured agent should open onboarding.
+      if (!options?.fromQueue) {
+        const warning = consumePendingCredentialWarning(captured.owner)
+        if (warning) {
+          requestDesktopOnboarding(warning)
+          return false
+        }
+      }
+
       const retryKeyForTarget = () =>
         preparedSubmissionKey(
           resolveComposerSessionKey(targetStoredSessionId ?? sessionId, $sessions.get()),
@@ -931,12 +923,15 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // the optimistic bubble in place.
       const submittedAt = Date.now() / 1000
 
-      const buildUserMessage = (): ChatMessage => ({
+      const buildUserMessage = (sources = attachments): ChatMessage => ({
         id: optimisticId,
         role: 'user',
         parts: [textPart(bubbleText || (attachmentRefs.length ? '' : attachments.map(a => a.label).join(', ')))],
         timestamp: submittedAt,
         attachmentRefs,
+        mediaClips: sources.flatMap(({ kind, path, mime, attachedSessionId }) =>
+          isMediaAttachmentKind(kind) && path ? [{ kind, path, mime, local: !attachedSessionId }] : []
+        ),
         // Said aloud as an aside's follow-up: the row the backend stores carries the same flag.
         ...(options?.voiceAside && { voiceAside: true as const }),
         // The quote header paints immediately; the stored row carries the same metadata.
@@ -989,7 +984,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           sid,
           state => ({
             ...state,
-            messages: state.messages.map(message => (message.id === optimisticId ? buildUserMessage() : message))
+            messages: state.messages.map(message => (message.id === optimisticId ? buildUserMessage(syncedAttachments) : message))
           }),
           targetStoredSessionId
         )

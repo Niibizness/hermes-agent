@@ -6,10 +6,12 @@ import * as sessionOwnerUtils from '@/app/session/hooks/use-session-actions/util
 import { PaneVisibleContext } from '@/components/pane-shell/pane-visibility'
 import { $clarifyRequests } from '@/store/clarify'
 import {
+  $composerAttachments,
   clearComposerTerminalSelections,
   type ComposerAttachment,
   setComposerTerminalSelection
 } from '@/store/composer'
+import { dropInterruptedSends, interruptedSendScopes } from '@/store/composer-outbox'
 import { $queuedPromptsBySession, clearQueuedPrompts, getQueuedPrompts } from '@/store/composer-queue'
 import { $connectionRequests, type ConnectionRequest } from '@/store/connection-request'
 import { $gateway } from '@/store/gateway'
@@ -969,6 +971,8 @@ describe('useComposerSubmit with a clarify parked on the session', () => {
     respond.mockClear()
     resetServerRequestsForTests()
     $clarifyRequests.set({})
+    $composerAttachments.set([])
+    dropInterruptedSends('stored-session')
     $gateway.set(null)
     vi.restoreAllMocks()
   })
@@ -1056,6 +1060,24 @@ describe('useComposerSubmit with a clarify parked on the session', () => {
     expect(onSteer).not.toHaveBeenCalled()
     expect($clarifyRequests.get()['runtime-session']?.lockedAnswers).toEqual({ q0: 'Prod' })
     expect(hasOpenServerRequest('req-two')).toBe(true)
+  })
+
+  it.each(['text', 'file'])('defers a rejected answer behind a newer %s draft', async kind => {
+    let reject!: (error: Error) => void
+    setGateway(vi.fn(() => new Promise((_, fail) => { reject = fail })))
+    parkClarify('runtime-session')
+    const h = renderSubmitHook({ busy: true, text: 'first answer' })
+    act(() => h.hook.result.current.submitDraft())
+    await waitFor(() => expect(reject).toBeDefined())
+    if (kind === 'text') {
+      h.editor.textContent = 'next draft'
+    } else {
+      $composerAttachments.set([{ id: 'later', kind: 'file', label: 'later.txt' }])
+    }
+    await act(async () => reject(new Error('socket closed')))
+    await waitFor(() => expect(interruptedSendScopes()).toContain('stored-session'))
+    expect(h.stashAt).not.toHaveBeenCalled()
+    expect(h.loadIntoComposer).not.toHaveBeenCalled()
   })
 
   it('brings the card back when an earlier lock fails after the last answer cleared it', async () => {

@@ -309,7 +309,7 @@ export function reconcileResumeMessages(nextMessages: ChatMessage[], previousMes
       preserved.attachmentRefs === undefined &&
       previous.attachmentRefs?.length
     ) {
-      preserved = { ...preserved, attachmentRefs: [...previous.attachmentRefs] }
+      preserved = { ...preserved, attachmentRefs: [...previous.attachmentRefs], mediaClips: previous.mediaClips }
     }
 
     // Reactions and the row id come from the same authoritative rows as the
@@ -2165,7 +2165,7 @@ function reportRuntimeInfoAppState(info: SessionRuntimeInfo, owner: SessionOwner
 
   reconcileOwnerApprovalMode(info, owner)
 
-  requestDesktopOnboardingForCredentialWarning(info.credential_warning)
+  requestDesktopOnboardingForCredentialWarning(info.credential_warning, owner)
 
   reportInstallMethodWarning(info.install_warning)
 }

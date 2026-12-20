@@ -209,6 +209,7 @@ function Harness({
   onCancel,
   onDismissError,
   onRestoreToMessage,
+  sessionId,
   onReload,
   isRunning = false,
   isDisabled = false
@@ -220,6 +221,7 @@ function Harness({
   onCancel?: () => void
   onDismissError?: (messageId: string) => void
   onRestoreToMessage?: (messageId: string) => void
+  sessionId?: string
   onReload?: () => Promise<void>
   isRunning?: boolean
   isDisabled?: boolean
@@ -239,6 +241,7 @@ function Harness({
         onCancel={onCancel}
         onDismissError={onDismissError}
         onRestoreToMessage={onRestoreToMessage}
+        sessionId={sessionId}
       />
     </AssistantRuntimeProvider>
   )
@@ -277,6 +280,19 @@ describe('merged hover timestamps and touch actions', () => {
 
     act(() => $touchPointer.set(true))
     expect(screen.getByRole('button', { name: 'More actions' })).toBeTruthy()
+  })
+
+  it('discards an open restore confirmation when the same thread switches sessions', async () => {
+    $touchPointer.set(true)
+    const restore = vi.fn()
+    const view = render(<Harness onRestoreToMessage={restore} sessionId="a" />)
+    fireEvent.click(await screen.findByRole('button', { name: en.assistant.thread.restoreCheckpoint }))
+    expect(await screen.findByRole('dialog')).toBeTruthy()
+    view.rerender(<Harness onRestoreToMessage={restore} sessionId="b" />)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    view.rerender(<Harness onRestoreToMessage={restore} sessionId="a" />)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(restore).not.toHaveBeenCalled()
   })
 
   it.each([true, false])('keeps the touch Stop/Restore action correct while running=%s', async isRunning => {

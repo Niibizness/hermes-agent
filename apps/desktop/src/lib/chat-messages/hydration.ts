@@ -125,7 +125,7 @@ function userTurnAttachmentRefs(text: string, { keepMediaLines = false } = {}) {
   const files = splitLeadingAttachmentRefs(media?.cleanedText ?? images.cleanedText)
   const refs = [...files.refs, ...(media?.refs ?? []), ...images.refs, ...clips.refs]
 
-  return { refs: refs.length ? refs : undefined, text: files.text }
+  return { clips: clips.clips, refs: refs.length ? refs : undefined, text: files.text }
 }
 
 // Gateway routing note for Discord turns (gateway/run_inbound.py::discord_triggering_note).
@@ -990,6 +990,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       ...(reactions.length ? { reactions } : {}),
       ...(message.role === 'assistant' && messageInterrupted(message.display_metadata) ? { interrupted: true } : {}),
       ...(extractedAttachmentRefs ? { attachmentRefs: extractedAttachmentRefs } : {}),
+      mediaClips: userRefs?.clips,
       ...failedTurnRetryField(message, reply, result, messages, index),
       ...contentRefused
     })

@@ -5,6 +5,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 
 import { describe, test } from 'vitest'
 
@@ -19,11 +20,11 @@ import {
 function makeOwner(): PreviewWatchOwner & {
   sends: Array<{ channel: string; payload: unknown }>
   destroy: () => void
-  emitDestroyed: () => void
+  events: EventEmitter
 } {
   const sends: Array<{ channel: string; payload: unknown }> = []
   let destroyed = false
-  const destroyedListeners = new Set<() => void>()
+  const events = new EventEmitter()
 
   return {
     sends,
@@ -31,19 +32,9 @@ function makeOwner(): PreviewWatchOwner & {
     destroy() {
       destroyed = true
     },
-    emitDestroyed() {
-      for (const listener of destroyedListeners) {
-        listener()
-      }
-    },
-    once(event: 'destroyed', listener: () => void) {
-      destroyedListeners.add(listener)
-
-      return this
-    },
-    removeListener(event: 'destroyed', listener: () => void) {
-      destroyedListeners.delete(listener)
-    },
+    events,
+    once: events.once.bind(events),
+    removeListener: events.removeListener.bind(events),
     send(channel: string, payload: unknown) {
       sends.push({ channel, payload })
     }
@@ -95,7 +86,7 @@ describe('sendPreviewFileChangedToOwner', () => {
 })
 
 describe('onPreviewWatchOwnerDestroyed', () => {
-  test('runs the teardown the moment the owner window is destroyed', () => {
+  test.each(['destroyed', 'render-process-gone', 'did-navigate'])('retires the document once on %s', event => {
     const owner = makeOwner()
     let tornDown = 0
 
@@ -103,9 +94,11 @@ describe('onPreviewWatchOwnerDestroyed', () => {
       tornDown += 1
     })
 
-    // No teardown before the window dies, exactly one at destruction.
+    owner.events.emit('did-navigate-in-page')
     assert.equal(tornDown, 0)
-    owner.emitDestroyed()
+    owner.events.emit(event)
+    assert.deepEqual(owner.events.eventNames(), [])
+    owner.events.emit('destroyed')
     assert.equal(tornDown, 1)
   })
 
@@ -118,7 +111,8 @@ describe('onPreviewWatchOwnerDestroyed', () => {
     })
 
     off()
-    owner.emitDestroyed()
+    assert.deepEqual(owner.events.eventNames(), [])
+    owner.events.emit('destroyed')
 
     // The watch's own close() must not leave a stale teardown armed — and
     // must not resurrect a second one through the same listener.

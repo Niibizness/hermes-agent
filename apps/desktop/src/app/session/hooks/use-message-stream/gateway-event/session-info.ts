@@ -548,6 +548,15 @@ function confirmQueuedCatalog({ deps, event, explicitSid, payload, sessionId }: 
   return true
 }
 
+function reconcileCredentialWarning({ deps, event, payload, sessionId }: GatewayEventContext, foreground: boolean) {
+  if (event.profile || foreground) {
+    requestDesktopOnboardingForCredentialWarning(
+      payload?.credential_warning,
+      sessionInfoApprovalOwner(sessionId, event.connectionId, event.profile || deps.activeGatewayProfile)
+    )
+  }
+}
+
 export function handleSessionInfoEvent(ctx: GatewayEventContext): boolean {
   const { deps, event, payload, sessionId, explicitSid, isActiveEvent, occurredAt, fromActiveSource } = ctx
 
@@ -875,7 +884,7 @@ export function handleSessionInfoEvent(ctx: GatewayEventContext): boolean {
       }))
     }
 
-    requestDesktopOnboardingForCredentialWarning(payload?.credential_warning)
+    reconcileCredentialWarning(ctx, apply)
 
     if (apply) {
       reportInstallMethodWarning(payload?.install_warning)

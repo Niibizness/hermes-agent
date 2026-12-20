@@ -18,7 +18,8 @@ export async function uploadServerOwnedImage(
   label: string,
   sessionId: string,
   // Audio/video clips stage through /api/chat/media-upload (64 MiB), read by the attach reader.
-  clip = false
+  clip = false,
+  sourceDataUrl?: string
 ): Promise<ComposerAttachment> {
   const owner = destination.owner
   const ownerObj = typeof owner === 'object' && owner ? owner : null
@@ -41,11 +42,11 @@ export async function uploadServerOwnedImage(
   const profile =
     typeof owner === 'object' && owner ? owner.targetProfile || owner.profile : owner || destination.source.profile || $activeGatewayProfile.get()
 
-  const dataUrl = clip
+  const dataUrl = sourceDataUrl ?? (clip
     ? await readFileDataUrlForAttach(path)
     : attachment.previewUrl?.includes(';base64,')
       ? attachment.previewUrl
-      : await window.hermesDesktop?.readFileDataUrl(path)
+      : await window.hermesDesktop?.readFileDataUrl(path))
 
   if (!dataUrl) {
     throw new Error(`Could not read ${label}`)

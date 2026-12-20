@@ -174,6 +174,20 @@ export function useComposerSubmit({
   const { t } = useI18n()
   const replyPaused = queueableReplyPause(useReplyPaused(activeQueueSessionKey, sessionId), connectionUnusable, backendTransition)
 
+  const draftRecovery = (key: string, submittedAt: number, text: string, sent: ComposerAttachment[]) => {
+    const loaded = draftKey(draftScopeRef.current) === key
+    const current = loaded
+      ? {
+          text: editorRef.current ? composerPlainText(editorRef.current) : draftRef.current,
+          attachments: scope.attachments.$attachments.get()
+        }
+      : takeSessionDraft(key)
+    const occupied = current.text.trim() || current.attachments.length || (loaded && hasPendingFiles?.())
+    const newerDraft = loaded || (savedDraftAt(key) ?? 0) > submittedAt || !stashStillHoldsSent(current, text, sent)
+
+    return occupied && newerDraft ? 'defer' : loaded ? 'load' : 'stash'
+  }
+
   // Shared send primitive: fire onSubmit, and if the gateway rejects (accepted
   // === false) or throws, re-stash the draft so the words survive. Repaint it
   // only while the same session still owns the visible composer; a late reject
@@ -249,21 +263,9 @@ export function useComposerSubmit({
     }
 
     const restore = () => {
-      const loaded = draftKey(draftScopeRef.current) === restoreScope
+      const recovery = draftRecovery(restoreScope, submittedAt, text, submittedAttachments)
 
-      const current = loaded
-        ? {
-            text: editorRef.current ? composerPlainText(editorRef.current) : draftRef.current,
-            attachments: scope.attachments.$attachments.get()
-          }
-        : takeSessionDraft(restoreScope)
-
-      const occupied = current.text.trim() || current.attachments.length || (loaded && hasPendingFiles?.())
-
-      const newerDraft =
-        loaded || (savedDraftAt(restoreScope) ?? 0) > submittedAt || !stashStillHoldsSent(current, text, submittedAttachments)
-
-      if (replyTargetFor(replyScope) || (occupied && newerDraft)) {
+      if (replyTargetFor(replyScope) || recovery === 'defer') {
         // The user already started their next draft. Release the old send to the normal
         // draft recovery path, which offers it under its original id when the scope opens empty.
         outgoing?.defer(submittedAttachments, replyTo)
@@ -277,7 +279,7 @@ export function useComposerSubmit({
       // Restored with its identity: Enter on this exact draft retries the same send.
       rememberDraftRetry?.(restoreScope, draftRetry(submissionId, text, submittedAttachments))
 
-      if (loaded) {
+      if (recovery === 'load') {
         loadIntoComposer(text, submittedAttachments)
       }
     }
@@ -605,12 +607,20 @@ export function useComposerSubmit({
     const slashCommand = SLASH_COMMAND_RE.test(text.trim())
 
     // Like dispatchSubmit's restore: an answer that never reached the backend gives the words back.
-    const answeredScope = draftScopeRef.current
+    const answeredScope = draftKey(draftScopeRef.current)
+    const answeredAt = Date.now()
+    const replyScope = scope.sessionKey ?? activeQueueSessionKeyRef.current
 
     const restore = () => {
+      const recovery = draftRecovery(answeredScope, answeredAt, text, [])
+      if (recovery === 'defer' || replyTargetFor(replyScope)) {
+        journalOutgoingSend(answeredScope, draftRetry(mintSubmissionId(), text, [])).defer([])
+        return
+      }
+
       stashAt(answeredScope, text, [])
 
-      if (draftScopeRef.current === answeredScope) {
+      if (recovery === 'load') {
         loadIntoComposer(text, [])
       }
     }

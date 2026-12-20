@@ -2,6 +2,7 @@ import type { ThreadMessageLike } from '@assistant-ui/react'
 import { type BillingBlock, type MessageCompletePayload, type PersistedTurn, type ToolLabel } from '@hermes/shared'
 
 import type { ErrorSurface } from '@/lib/error-surface'
+import type { MediaClip } from '@/lib/media-attachments'
 import type { ToolResultMetadata } from '@/lib/tool-result-metadata'
 import type { ReplyTarget } from '@/store/reply-target'
 import type { MessageReaction, SessionMessage, UsageStats } from '@/types/hermes'
@@ -124,6 +125,8 @@ export type ChatMessage = {
   durationS?: number
   /** Composer attachment ref strings (`@file:...`, `@image:...`) sent with this user message. */
   attachmentRefs?: string[]
+  /** Native inputs whose @file: refs are only for display. */
+  mediaClips?: MediaClip[]
   /** Durable backend `messages.id`. Absent until the row is persisted. */
   rowId?: number
   /** The send a stored prompt row holds (`display_metadata.submission_id`); its live copy's id is `user-<it>`. */

@@ -12,6 +12,7 @@ import type { AppendMessage, ThreadMessage } from '@assistant-ui/react'
 import { isUndeliveredCorrectionRefusal } from '@hermes/shared'
 import { useCallback, useMemo, useRef } from 'react'
 
+import { RewindCommittedError } from '@/api/canonical-protocol'
 import type { ClientSessionState } from '@/app/types'
 import type { WorkspaceMode } from '@/contrib/types'
 import { useI18n } from '@/i18n'
@@ -55,6 +56,7 @@ import {
   applyRewindOptimistic,
   deepCutConfirmRequest,
   durableRowIdsForRebind,
+  failedRewindState,
   planConfirmedEdit,
   planConfirmedReload,
   planRestore,
@@ -587,7 +589,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
       rebindRowIds?: readonly number[],
       confirmDeepTruncate?: boolean,
       submissionId?: string,
-      attachmentRefs?: readonly string[]
+      attachmentRefs?: readonly string[],
+      mediaClips?: ChatMessage['mediaClips']
     ) =>
       runRewindSubmit(
         requestSessionGateway,
@@ -605,7 +608,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         rebindRowIds,
         confirmDeepTruncate,
         submissionId,
-        attachmentRefs
+        attachmentRefs,
+        mediaClips
       ),
     [bindRecoveredRuntime, requestSessionGateway]
   )
@@ -625,6 +629,13 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
     },
     [update]
   )
+
+  const settleFailedRewind = useCallback(async (messages: ChatMessage[], error: unknown) => {
+    update(state => failedRewindState(state, messages, error))
+    if (error instanceof RewindCommittedError) {
+      await sessionTileDelegate()?.resumeTile(storedIdRef.current, { authoritativeSnapshot: true })
+    }
+  }, [update])
 
   // answeredFor is internal (the 4033 re-run); assistant-ui calls onReload(parentId, config).
   const runReload = useCallback(
@@ -668,20 +679,12 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
             durableRowIdsForRebind(messages),
             plan.confirmDeepTruncate,
             plan.submissionId,
-            plan.attachmentRefs
+            plan.attachmentRefs,
+            plan.mediaClips
           )
         )
       } catch (err) {
-        // Mirror the primary-chat reload catch: optimistic hide/truncate
-        // must roll back when the submit is rejected (#95745).
-        update(current => ({
-          ...current,
-          busy: false,
-          awaitingResponse: false,
-          turnLive: false,
-          turnStartedAt: null,
-          messages
-        }))
+        await settleFailedRewind(messages, err)
 
         if (!isDeepTruncateRefusal(err) || plan.confirmDeepTruncate) {
           notifyError(err, copy.regenerateFailed)
@@ -692,7 +695,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         }
       }
     },
-    [applySurvivorRowIds, copy.regenerateFailed, readState, submitRewind, t, update]
+    [applySurvivorRowIds, copy.regenerateFailed, readState, settleFailedRewind, submitRewind, t, update]
   )
 
   const runReloadRef = useRef(runReload)
@@ -700,8 +703,11 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
   const reloadFromMessage = useCallback((parentId: string | null) => runReload(parentId), [runReload])
 
   const restoreToMessage = useCallback(
-    async (messageId: string, target?: { text?: string; userOrdinal?: number | null }) => {
+    async (messageId: string, target?: { sessionId?: string | null; text?: string; userOrdinal?: number | null }) => {
       const sessionId = runtimeIdRef.current
+      if (target?.sessionId !== undefined && target.sessionId !== sessionId) {
+        throw new Error('No active session to restore.')
+      }
       const messages = readMessages()
       const plan = planRestore(messages, messageId, target)
 
@@ -714,7 +720,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         sessionId
       })
 
-      update(state => applyRewindOptimistic(state, plan.sourceIndex))
+      update(state => applyRewindOptimistic(state, plan.sourceIndex, undefined, plan.submissionId))
 
       try {
         applySurvivorRowIds(
@@ -727,8 +733,9 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
             plan.sourceText,
             durableRowIdsForRebind(messages),
             true,
-            undefined,
-            plan.attachmentRefs
+            plan.submissionId,
+            plan.attachmentRefs,
+            plan.mediaClips
           )
         )
       } catch (err) {
@@ -755,6 +762,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
             })
 
             if (retryPlan.truncateMessageId || retryPlan.truncateRowId !== undefined) {
+              update(state => applyRewindOptimistic(state, retryPlan.sourceIndex, undefined, retryPlan.submissionId))
               applySurvivorRowIds(
                 await submitRewind(
                   retryPlan.text,
@@ -765,31 +773,27 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
                   retryPlan.sourceText,
                   durableRowIdsForRebind(freshMessages),
                   true,
-                  undefined,
-                  retryPlan.attachmentRefs
+                  retryPlan.submissionId,
+                  retryPlan.attachmentRefs,
+                  retryPlan.mediaClips
                 )
               )
 
               return
             }
-          } catch {
-            // Fall through to the rollback below: the optimistic truncation
-            // must never survive a failed retry.
+          } catch (retryError) {
+            if (retryError instanceof RewindCommittedError) {
+              await settleFailedRewind(messages, retryError)
+              throw retryError
+            }
           }
         }
 
-        update(state => ({
-          ...state,
-          busy: false,
-          awaitingResponse: false,
-          turnLive: false,
-          turnStartedAt: null,
-          messages
-        }))
+        await settleFailedRewind(messages, err)
         throw err
       }
     },
-    [applySurvivorRowIds, readMessages, readState, submitRewind, update]
+    [applySurvivorRowIds, readMessages, readState, settleFailedRewind, submitRewind, update]
   )
 
   const runEdit = useCallback(
@@ -828,7 +832,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         sessionId
       })
 
-      update(state => applyRewindOptimistic(state, plan.sourceIndex, plan.editedMessage))
+      update(state => applyRewindOptimistic(state, plan.sourceIndex, plan.editedMessage, plan.submissionId))
 
       try {
         applySurvivorRowIds(
@@ -841,19 +845,13 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
             plan.sourceText,
             durableRowIdsForRebind(messages),
             plan.confirmDeepTruncate,
-            undefined,
-            plan.attachmentRefs
+            plan.submissionId,
+            plan.attachmentRefs,
+            plan.mediaClips
           )
         )
       } catch (err) {
-        update(state => ({
-          ...state,
-          busy: false,
-          awaitingResponse: false,
-          turnLive: false,
-          turnStartedAt: null,
-          messages
-        }))
+        await settleFailedRewind(messages, err)
 
         if (!isDeepTruncateRefusal(err) || plan.confirmDeepTruncate) {
           notifyError(err, copy.editFailed)
@@ -864,7 +862,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         }
       }
     },
-    [applySurvivorRowIds, copy.editFailed, readMessages, readState, submitRewind, t, update]
+    [applySurvivorRowIds, copy.editFailed, readMessages, readState, settleFailedRewind, submitRewind, t, update]
   )
 
   const runEditRef = useRef(runEdit)

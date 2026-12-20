@@ -10,9 +10,12 @@
 export const PREVIEW_FILE_CHANGED_CHANNEL = 'hermes:preview-file-changed'
 
 /** The events a watch needs from the WebContents that registered it. */
+const endEvents = ['destroyed', 'render-process-gone', 'did-navigate'] as const
+type EndEvent = (typeof endEvents)[number]
+
 export type PreviewWatchOwner = Pick<Electron.WebContents, 'isDestroyed' | 'send'> & {
-  once(event: 'destroyed', listener: () => void): unknown
-  removeListener(event: 'destroyed', listener: () => void): unknown
+  once(event: EndEvent, listener: () => void): unknown
+  removeListener(event: EndEvent, listener: () => void): unknown
 }
 
 export type PreviewFileChangedPayload = {
@@ -41,12 +44,7 @@ export function sendPreviewFileChangedToOwner(
   return true
 }
 
-/**
- * Tear `teardown` down the moment the owner window dies, not at the next
- * (never-arriving) change event: an fs.watch handle for a closed window
- * otherwise lingers until quit. Returns the unsubscribe for the watch's own
- * close().
- */
+/** A watch belongs to one renderer document. In-page navigation keeps that document. */
 export function onPreviewWatchOwnerDestroyed(
   owner: PreviewWatchOwner | null | undefined,
   teardown: () => void
@@ -55,9 +53,18 @@ export function onPreviewWatchOwnerDestroyed(
     return () => {}
   }
 
-  owner.once('destroyed', teardown)
-
-  return () => {
-    owner.removeListener('destroyed', teardown)
+  const unsubscribe = () => {
+    for (const event of endEvents) {
+      owner.removeListener(event, retire)
+    }
   }
+  const retire = () => {
+    unsubscribe()
+    teardown()
+  }
+  for (const event of endEvents) {
+    owner.once(event, retire)
+  }
+
+  return unsubscribe
 }

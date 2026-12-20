@@ -114,8 +114,13 @@ export const Thread = memo(function Thread({
   }
 
   const [restoreConfirmTarget, setRestoreConfirmTarget] = useState<
-    (RestoreMessageTarget & { messageId: string }) | null
+    (RestoreMessageTarget & { messageId: string; sessionKey?: string | null }) | null
   >(null)
+
+  if (restoreConfirmTarget && (restoreConfirmTarget.sessionId !== sessionId ||
+    restoreConfirmTarget.sessionKey !== sessionKey || !onRestoreToMessage)) {
+    setRestoreConfirmTarget(null)
+  }
 
   const closeRestoreConfirm = useCallback(() => setRestoreConfirmTarget(null), [])
 
@@ -127,13 +132,14 @@ export const Thread = memo(function Thread({
     const { messageId, text, userOrdinal } = restoreConfirmTarget
 
     closeRestoreConfirm()
-    void Promise.resolve(onRestoreToMessage(messageId, { text, userOrdinal })).catch((error: unknown) => {
+    void Promise.resolve(onRestoreToMessage(messageId, { sessionId: restoreConfirmTarget.sessionId, text, userOrdinal })).catch((error: unknown) => {
       notifyError(error, 'Restore failed')
     })
   }, [closeRestoreConfirm, onRestoreToMessage, restoreConfirmTarget])
 
   const requestRestoreConfirm = useCallback((messageId: string, target: RestoreMessageTarget) => {
-    setRestoreConfirmTarget({ messageId, ...target })
+    const { sessionId, sessionKey } = callbacksRef.current
+    setRestoreConfirmTarget({ messageId, ...target, sessionId, sessionKey })
   }, [])
 
   // The values in this map are component *types*: when their identity
@@ -154,6 +160,8 @@ export const Thread = memo(function Thread({
   // replaced, all of it before the resume RPC had even been sent. They
   // reach the edit composer through ThreadEditContext instead (see above).
   const callbacks = {
+    sessionId,
+    sessionKey,
     historyPage: isHistorical ? currentMessages : null,
     onBranchInNewChat,
     onCancel,

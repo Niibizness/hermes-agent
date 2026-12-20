@@ -1,4 +1,4 @@
-import { LOCAL_CONNECTION_ID, type ModelOptionProvider } from '@hermes/shared'
+import { backendScopeKey, LOCAL_CONNECTION_ID, type ModelOptionProvider } from '@hermes/shared'
 import { atom } from 'nanostores'
 
 import { invalidateAllConnectors } from '@/app/capabilities/connectors/data/keys'
@@ -39,6 +39,7 @@ import {
   setFreeTierRoute
 } from '@/store/free-tier'
 import { followHandoff, handoffStillMoving } from '@/store/free-tier-sign-in'
+import { activeGatewayConnectionId } from '@/store/gateway'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { $gatewayBootGeneration } from '@/store/live-sync'
 import { $localModelsEnabled } from '@/store/local-models-flag'
@@ -47,6 +48,7 @@ import { dismissNotification, notify, notifyError } from '@/store/notifications'
 import { $setupGuidePhase } from '@/store/onboarding-phase'
 import { afterOnboardingSurfaceClear, onboardingSurfaceOpen } from '@/store/onboarding-presence'
 import { captureOnboardingScope, type OnboardingScope } from '@/store/onboarding-scope'
+import { $activeGatewayProfile } from '@/store/profile'
 import { requestRoute } from '@/store/recovery-requests'
 import { setModelPickerOpen } from '@/store/session'
 import { $setupGuideOnboarding } from '@/store/shell-policy'
@@ -743,31 +745,41 @@ export function requestDesktopOnboarding(reason = DEFAULT_ONBOARDING_REASON) {
  *  overlay here punishes merely LOOKING at an unconfigured profile, so the
  *  warning is deferred instead: stashed until the user actually tries to
  *  chat, where the submit path consumes it and opens onboarding before the
- *  doomed send. The latest warning wins; a session event without a warning
- *  clears the stash (the profile became configured, or the user switched
- *  back to a healthy one). */
-let pendingCredentialWarning: null | string = null
+ *  doomed send. A healthy snapshot clears only its own backend profile. */
+const pendingCredentialWarnings = new Map<string, string>()
 
-export function requestDesktopOnboardingForCredentialWarning(reason: null | string | undefined) {
+type CredentialOwner = string | null | (OnboardingScope & { targetProfile?: string })
+
+function credentialOwnerKey(owner?: CredentialOwner) {
+  const route = owner && typeof owner === 'object' ? owner : undefined
+  const connection = route ? route.connectionId : activeGatewayConnectionId()
+  const profile = typeof owner === 'string' ? owner : route?.targetProfile || route?.profile || $activeGatewayProfile.get()
+
+  return backendScopeKey(connection, profile)
+}
+
+export function requestDesktopOnboardingForCredentialWarning(reason: null | string | undefined, owner?: CredentialOwner) {
   const warning = reason?.trim()
+  const key = credentialOwnerKey(owner)
 
   // Stash while the due check is still undecided: submit consumes it later. Drop only under an open onboarding.
   if (!warning || !isProviderSetupErrorMessage(warning) || onboardingSurfaceOpen()) {
-    pendingCredentialWarning = null
+    pendingCredentialWarnings.delete(key)
 
     return
   }
 
-  pendingCredentialWarning = warning
+  pendingCredentialWarnings.set(key, warning)
 }
 
 /** Submit-time gate: returns the deferred credential warning (and clears it)
  *  so the caller can open onboarding instead of sending a prompt that the
  *  gateway already said will fail. Null when the active profile is healthy. */
-export function consumePendingCredentialWarning(): null | string {
-  const warning = pendingCredentialWarning
+export function consumePendingCredentialWarning(owner?: CredentialOwner): null | string {
+  const key = credentialOwnerKey(owner)
+  const warning = pendingCredentialWarnings.get(key) ?? null
 
-  pendingCredentialWarning = null
+  pendingCredentialWarnings.delete(key)
 
   return warning
 }

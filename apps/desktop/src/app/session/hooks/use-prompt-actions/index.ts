@@ -4,6 +4,7 @@ import { stripAnsi } from '@hermes/shared/ansi'
 import { useStore } from '@nanostores/react'
 import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
 
+import { RewindCommittedError } from '@/api/canonical-protocol'
 import { type ResolvedOwner, transcribeAudio } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { attachmentPathNeedsUpload } from '@/lib/attachment-upload-policy'
@@ -21,9 +22,8 @@ import { transcribeAudioClientDirect } from '@/lib/voice-client-direct'
 import {
   $composerAttachments,
   type ComposerAttachment,
-  patchMainComposerAttachmentOccurrence,
-  setComposerAttachmentUploadState,
-  updateComposerAttachment
+  createComposerAttachmentOccurrenceId,
+  patchMainComposerAttachmentOccurrence
 } from '@/store/composer'
 import { serverOwnsComposerQueue } from '@/store/composer-queue'
 import { resetSessionBackground } from '@/store/composer-status'
@@ -44,7 +44,8 @@ import {
   setMessages,
   setTurnStartedAt
 } from '@/store/session'
-import { $sessionStates, isLiveTurnAwaitingEvents, isSessionRemote } from '@/store/session-states'
+import type { SessionOwnerRoute } from '@/store/session-request-router'
+import { $sessionStates, isLiveTurnAwaitingEvents, isSessionRemote, knownOwnerForSession } from '@/store/session-states'
 import { flushStreamDeltas } from '@/store/stream-delta-flush'
 import { runGatewayRestart } from '@/store/system-actions'
 import { clearSessionTodos } from '@/store/todos'
@@ -71,6 +72,7 @@ import {
   deepCutConfirmRequest,
   durableRowIdsForRebind,
   type EditPlan,
+  failedRewindState,
   finalizeStoppedMessages,
   planConfirmedReload,
   planEdit,
@@ -340,7 +342,12 @@ interface PromptActionsOptions {
   openMemoryGraph: () => void
   refreshSessions: () => Promise<void>
   requestGateway: <T>(method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<T>
-  resumeStoredSession: (storedSessionId: string) => Promise<void> | void
+  resumeStoredSession: (
+    storedSessionId: string,
+    replaceRoute?: boolean,
+    owner?: SessionOwnerRoute,
+    options?: { authoritativeSnapshot?: boolean }
+  ) => Promise<void> | void
   runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>>
   selectedStoredSessionIdRef: MutableRefObject<string | null>
   startFreshSessionDraft: (options?: { title?: string }) => void
@@ -355,11 +362,15 @@ interface PromptActionsOptions {
 /** Everything a slash handler needs about the invocation it's serving. */
 
 interface RestoreMessageTarget {
+  sessionId?: string | null
   text?: string
   userOrdinal?: number | null
 }
 
 const currentMessages = (sessionId: string) => $sessionStates.get()[sessionId]?.messages ?? $messages.get()
+
+const uploadKey = (sessionId: string, attachment: ComposerAttachment) =>
+  JSON.stringify([sessionId, attachment.id, attachment.occurrenceId])
 
 const isStaleAfterConfirm = (sessionId: string, planned: ChatMessage[]) =>
   Boolean($sessionStates.get()[sessionId]?.busy) || currentMessages(sessionId) !== planned
@@ -452,10 +463,7 @@ export function usePromptActions({
     [selectedStoredSessionIdRef, updateSessionState]
   )
 
-  // In-flight drop-time eager uploads, keyed by attachment id. Submit joins
-  // these before re-uploading so a drop-then-immediately-Enter can't fire
-  // file.attach twice and stage duplicate copies on the gateway.
-  const eagerUploadInFlight = useRef<Map<string, Promise<void>>>(new Map())
+  const eagerUploadInFlight = useRef(new Map<string, Promise<ComposerAttachment>>())
 
   const syncAttachmentsForSubmit = useCallback(
     async (
@@ -508,20 +516,14 @@ export function usePromptActions({
         liveSessionId = recoveredId
       }
 
-      for (const original of attachments) {
-        let attachment = original
-
-        // Join a drop-time eager upload still in flight for this attachment
-        // before deciding anything — otherwise submit and the eager task both
-        // call file.attach and stage duplicate files. After it settles, take the
-        // store's updated copy (its gateway ref, or its failure) over the stale
-        // pre-upload snapshot.
-        const inFlight = eagerUploadInFlight.current.get(attachment.id)
-
-        if (inFlight) {
-          await inFlight
-          attachment = $composerAttachments.get().find(item => item.id === attachment.id) ?? attachment
-        }
+      // Send cleared the composer. Capture every task before awaiting the first:
+      // a later file can finish and leave the map while an earlier one uploads.
+      const uploads = attachments.map(original => ({
+        original,
+        inFlight: eagerUploadInFlight.current.get(uploadKey(sessionId, original))
+      }))
+      for (const { original, inFlight } of uploads) {
+        const attachment = inFlight ? await inFlight : original
 
         // Already-synced or pathless refs (terminal, url, etc.) pass through.
         // A drop-time eager upload may already have staged this one (matching
@@ -548,21 +550,15 @@ export function usePromptActions({
 
           // Update-only: never resurrect a chip the user removed mid-upload.
           if (updateComposerAttachments) {
-            if (original.occurrenceId) {
-              // Preserve a preview that may have completed after staging began,
-              // while still refusing a remove + re-add of the same path.
-              patchMainComposerAttachmentOccurrence(original, {
-                attachedSessionId: nextAttachment.attachedSessionId,
-                label: nextAttachment.label,
-                path: nextAttachment.path,
-                mime: nextAttachment.mime,
-                refText: nextAttachment.refText,
-                stagedUpload: nextAttachment.stagedUpload,
-                uploadState: nextAttachment.uploadState
-              })
-            } else {
-              updateComposerAttachment(nextAttachment)
-            }
+            patchMainComposerAttachmentOccurrence(original, {
+              attachedSessionId: nextAttachment.attachedSessionId,
+              label: nextAttachment.label,
+              path: nextAttachment.path,
+              mime: nextAttachment.mime,
+              refText: nextAttachment.refText,
+              stagedUpload: nextAttachment.stagedUpload,
+              uploadState: nextAttachment.uploadState
+            })
           }
 
           synced.push(nextAttachment)
@@ -592,29 +588,33 @@ export function usePromptActions({
     async (sessionId: string, attachment: ComposerAttachment) => {
       const remote = isSessionRemote(sessionId)
 
-      setComposerAttachmentUploadState(attachment.id, 'uploading')
-
       try {
-        // Update-only: if the user removed the chip while this was uploading,
-        // don't resurrect it — just drop the staged result on the floor.
-        updateComposerAttachment(
-          await uploadComposerAttachment(attachment, {
-            backendCwd: $currentCwd.get(),
-            remote,
-            requestGateway,
-            sessionId,
-            terminalBackend: $terminalBackend.get()
-          })
-        )
+        const staged = await uploadComposerAttachment(attachment, {
+          backendCwd: $currentCwd.get(),
+          remote,
+          requestGateway,
+          sessionId,
+          terminalBackend: $terminalBackend.get()
+        })
+        patchMainComposerAttachmentOccurrence(attachment, {
+          attachedSessionId: staged.attachedSessionId,
+          refText: staged.refText,
+          stagedUpload: staged.stagedUpload,
+          uploadState: undefined
+        }, activeSessionIdRef.current === sessionId)
+        return staged
       } catch (err) {
         // Leave the chip in place so submit-time sync can retry (or the user can
         // remove it) and flag the card; also toast so a hard failure (unreadable
         // file, gateway perms) isn't swallowed while the user keeps typing.
-        setComposerAttachmentUploadState(attachment.id, 'error')
-        notifyError(err, copy.dropFiles)
+        const foreground = activeSessionIdRef.current === sessionId
+        if (patchMainComposerAttachmentOccurrence(attachment, { uploadState: 'error' }, foreground) && foreground) {
+          notifyError(err, copy.dropFiles)
+        }
+        return attachment
       }
     },
-    [copy.dropFiles, requestGateway]
+    [activeSessionIdRef, copy.dropFiles, requestGateway]
   )
 
   const composerAttachments = useStore($composerAttachments)
@@ -629,20 +629,28 @@ export function usePromptActions({
         attachment.kind === 'file' &&
         Boolean(attachment.path) &&
         !attachment.attachedSessionId &&
-        !attachment.uploadState &&
-        !eagerUploadInFlight.current.has(attachment.id)
+        !attachment.uploadState
 
       if (!needsUpload) {
         continue
       }
 
-      const task = eagerlyUploadAttachment(activeSessionId, attachment).finally(() =>
-        eagerUploadInFlight.current.delete(attachment.id)
-      )
+      const current = $composerAttachments.get()
+      if (!current.includes(attachment) || activeSessionIdRef.current !== activeSessionId) {
+        continue
+      }
 
-      eagerUploadInFlight.current.set(attachment.id, task)
+      const occurrence = { ...attachment, occurrenceId: attachment.occurrenceId ?? createComposerAttachmentOccurrenceId() }
+      const key = uploadKey(activeSessionId, occurrence)
+      if (eagerUploadInFlight.current.has(key)) {
+        continue
+      }
+      $composerAttachments.set(current.map(item => item === attachment ? { ...occurrence, uploadState: 'uploading' } : item))
+      const task = eagerlyUploadAttachment(activeSessionId, occurrence).finally(() => eagerUploadInFlight.current.delete(key))
+
+      eagerUploadInFlight.current.set(key, task)
     }
-  }, [activeSessionId, composerAttachments, eagerlyUploadAttachment])
+  }, [activeSessionId, activeSessionIdRef, composerAttachments, eagerlyUploadAttachment])
 
   const submitPromptText = useSubmitPrompt({
     activeSessionIdRef,
@@ -1190,9 +1198,11 @@ export function usePromptActions({
       rebindRowIds?: readonly number[],
       confirmDeepTruncate?: boolean,
       submissionId?: string,
-      attachmentRefs?: readonly string[]
+      attachmentRefs?: readonly string[],
+      mediaClips?: ChatMessage['mediaClips']
     ) => {
       noteDesktopChatSession(sessionId)
+      const storedSessionId = selectedStoredSessionIdRef.current
 
       return runRewindSubmit(
         requestGateway,
@@ -1202,9 +1212,15 @@ export function usePromptActions({
         truncateMessageId,
         interruptFirst,
         {
-          storedSessionId: selectedStoredSessionIdRef.current,
+          storedSessionId,
           onSessionRecovered: recoveredId => {
             noteDesktopChatSession(recoveredId)
+            if (storedSessionId) {
+              runtimeIdByStoredSessionIdRef.current.set(storedSessionId, recoveredId)
+            }
+            if (activeSessionIdRef.current !== sessionId || selectedStoredSessionIdRef.current !== storedSessionId) {
+              return
+            }
             activeSessionIdRef.current = recoveredId
             setActiveSessionId(recoveredId)
           }
@@ -1214,10 +1230,35 @@ export function usePromptActions({
         rebindRowIds,
         confirmDeepTruncate,
         submissionId,
-        attachmentRefs
+        attachmentRefs,
+        mediaClips
       )
     },
-    [activeSessionIdRef, requestGateway, selectedStoredSessionIdRef]
+    [activeSessionIdRef, requestGateway, runtimeIdByStoredSessionIdRef, selectedStoredSessionIdRef]
+  )
+
+  const settleFailedRewind = useCallback(
+    async (sessionId: string, messages: ChatMessage[], error: unknown) => {
+      const storedId = $sessionStates.get()[sessionId]?.storedSessionId ??
+        (activeSessionIdRef.current === sessionId ? selectedStoredSessionIdRef.current : null)
+      const runtimeId = (storedId && runtimeIdByStoredSessionIdRef.current.get(storedId)) || sessionId
+      updateSessionState(runtimeId, current => failedRewindState(current, messages, error))
+      if (activeSessionIdRef.current !== runtimeId) {
+        return
+      }
+
+      setMutableRef(busyRef, false)
+      setBusy(false)
+      setAwaitingResponse(false)
+
+      if (error instanceof RewindCommittedError && storedId && storedId === selectedStoredSessionIdRef.current) {
+        const owner = knownOwnerForSession(runtimeId)
+        await resumeStoredSession(storedId, true, owner && typeof owner === 'object' ? owner : undefined, {
+          authoritativeSnapshot: true
+        })
+      }
+    },
+    [activeSessionIdRef, busyRef, resumeStoredSession, runtimeIdByStoredSessionIdRef, selectedStoredSessionIdRef, updateSessionState]
   )
 
   // answeredFor is internal (the 4033 re-run); assistant-ui calls onReload(parentId, config).
@@ -1259,7 +1300,7 @@ export function usePromptActions({
       clearPreviewArtifacts(sessionId)
 
       clearNotifications()
-      updateSessionState(sessionId, state => applyReloadOptimistic(state, plan))
+      updateSessionState(sessionId, state => applyReloadOptimistic({ ...state, messages }, plan))
 
       try {
         const survivorRowIds = await submitRewindPrompt(
@@ -1273,22 +1314,13 @@ export function usePromptActions({
           durableRowIdsForRebind(messages),
           plan.confirmDeepTruncate,
           plan.submissionId,
-          plan.attachmentRefs
+          plan.attachmentRefs,
+          plan.mediaClips
         )
 
         applySurvivorRowIds(sessionId, survivorRowIds)
       } catch (err) {
-        // Same rollback as restoreToMessage below: applyReloadOptimistic
-        // already hid/truncated the transcript, and leaving that in place
-        // after a rejected submit is what blanked the chat (#95745).
-        updateSessionState(sessionId, state => ({
-          ...state,
-          busy: false,
-          awaitingResponse: false,
-          turnLive: false,
-          turnStartedAt: null,
-          messages
-        }))
+        await settleFailedRewind(sessionId, messages, err)
 
         if (!isDeepTruncateRefusal(err) || plan.confirmDeepTruncate) {
           notifyError(err, copy.regenerateFailed)
@@ -1304,6 +1336,7 @@ export function usePromptActions({
       applySurvivorRowIds,
       copy.regenerateFailed,
       selectedStoredSessionIdRef,
+      settleFailedRewind,
       submitRewindPrompt,
       t,
       updateSessionState
@@ -1329,7 +1362,7 @@ export function usePromptActions({
       // stale target truncates a conversation the user did not ask to rewind.
       const sessionId = activeSessionIdRef.current
 
-      if (!sessionId) {
+      if (!sessionId || (target?.sessionId !== undefined && target.sessionId !== sessionId)) {
         throw new Error('No active session to restore.')
       }
 
@@ -1356,7 +1389,9 @@ export function usePromptActions({
       setMutableRef(busyRef, true)
       setBusy(true)
       setAwaitingResponse(true)
-      updateSessionState(sessionId, state => applyRewindOptimistic(state, plan.sourceIndex))
+      updateSessionState(sessionId, state =>
+        applyRewindOptimistic({ ...state, messages }, plan.sourceIndex, undefined, plan.submissionId)
+      )
 
       try {
         const survivorRowIds = await submitRewindPrompt(
@@ -1369,8 +1404,9 @@ export function usePromptActions({
           plan.sourceText,
           durableRowIdsForRebind(messages),
           true,
-          undefined,
-          plan.attachmentRefs
+          plan.submissionId,
+          plan.attachmentRefs,
+          plan.mediaClips
         )
 
         applySurvivorRowIds(sessionId, survivorRowIds)
@@ -1382,12 +1418,17 @@ export function usePromptActions({
         // row-id remapping. Mirror edit's recovery: reload the selected stored
         // session, recompute the restore plan against fresh history, and retry
         // once instead of leaving Restore uniquely fail-closed (#107593).
-        if ((plan.truncateMessageId || plan.truncateRowId !== undefined) && isStaleTargetError(err)) {
+        if (activeSessionIdRef.current === sessionId &&
+          (plan.truncateMessageId || plan.truncateRowId !== undefined) && isStaleTargetError(err)) {
           try {
             const storedId = selectedStoredSessionIdRef.current
 
             if (storedId) {
               await resumeStoredSession(storedId)
+            }
+
+            if (activeSessionIdRef.current !== sessionId) {
+              throw err
             }
 
             const refreshed = $messages.get()
@@ -1398,6 +1439,9 @@ export function usePromptActions({
             })
 
             if (retryPlan.truncateMessageId || retryPlan.truncateRowId !== undefined) {
+              updateSessionState(sessionId, state =>
+                applyRewindOptimistic({ ...state, messages: refreshed }, retryPlan.sourceIndex, undefined, retryPlan.submissionId)
+              )
               const survivorRowIds = await submitRewindPrompt(
                 sessionId,
                 retryPlan.text,
@@ -1408,8 +1452,9 @@ export function usePromptActions({
                 retryPlan.sourceText,
                 durableRowIdsForRebind(refreshed),
                 true,
-                undefined,
-                retryPlan.attachmentRefs
+                retryPlan.submissionId,
+                retryPlan.attachmentRefs,
+                retryPlan.mediaClips
               )
 
               applySurvivorRowIds(sessionId, survivorRowIds)
@@ -1421,21 +1466,7 @@ export function usePromptActions({
           }
         }
 
-        // The rewind never landed (e.g. the gateway stayed busy past the retry
-        // deadline). Roll the optimistic truncation back to the full original
-        // history so the UI doesn't desync from what's persisted — leaving it
-        // truncated is what made subsequent sends look duplicative.
-        setMutableRef(busyRef, false)
-        setBusy(false)
-        setAwaitingResponse(false)
-        updateSessionState(sessionId, state => ({
-          ...state,
-          busy: false,
-          awaitingResponse: false,
-          turnLive: false,
-          turnStartedAt: null,
-          messages
-        }))
+        await settleFailedRewind(sessionId, messages, surfaced)
         throw surfaced
       }
     },
@@ -1445,6 +1476,7 @@ export function usePromptActions({
       busyRef,
       resumeStoredSession,
       selectedStoredSessionIdRef,
+      settleFailedRewind,
       submitRewindPrompt,
       updateSessionState
     ]
@@ -1541,6 +1573,9 @@ export function usePromptActions({
 
         const { messages: target, plan: retryPlan } = planned
         surfacedConfirmed = retryPlan.confirmDeepTruncate
+        updateSessionState(sessionId, state =>
+          applyRewindOptimistic({ ...state, messages: target }, retryPlan.sourceIndex, retryPlan.editedMessage, retryPlan.submissionId)
+        )
 
         const survivorRowIds = await submitRewindPrompt(
           sessionId,
@@ -1552,8 +1587,9 @@ export function usePromptActions({
           retryPlan.sourceText,
           durableRowIdsForRebind(target),
           surfacedConfirmed,
-          undefined,
-          retryPlan.attachmentRefs
+          retryPlan.submissionId,
+          retryPlan.attachmentRefs,
+          retryPlan.mediaClips
         )
 
         applySurvivorRowIds(sessionId, survivorRowIds)
@@ -1575,7 +1611,8 @@ export function usePromptActions({
       rollBackEdit,
       selectedStoredSessionIdRef,
       submitRewindPrompt,
-      t
+      t,
+      updateSessionState
     ]
   )
 
@@ -1632,7 +1669,9 @@ export function usePromptActions({
       setMutableRef(busyRef, true)
       setBusy(true)
       setAwaitingResponse(true)
-      updateSessionState(sessionId, state => applyRewindOptimistic(state, plan.sourceIndex, plan.editedMessage))
+      updateSessionState(sessionId, state =>
+        applyRewindOptimistic({ ...state, messages }, plan.sourceIndex, plan.editedMessage, plan.submissionId)
+      )
 
       try {
         const survivorRowIds = await submitRewindPrompt(
@@ -1645,8 +1684,9 @@ export function usePromptActions({
           plan.sourceText,
           durableRowIdsForRebind(messages),
           plan.confirmDeepTruncate,
-          undefined,
-          plan.attachmentRefs
+          plan.submissionId,
+          plan.attachmentRefs,
+          plan.mediaClips
         )
 
         applySurvivorRowIds(sessionId, survivorRowIds)
@@ -1675,7 +1715,7 @@ export function usePromptActions({
           }
         }
 
-        rollBackEdit(sessionId, messages)
+        await settleFailedRewind(sessionId, messages, surfaced)
 
         if (!isDeepTruncateRefusal(surfaced) || surfacedConfirmed) {
           notifyError(surfaced, unavailable ? copy.editTurnUnavailable : copy.editFailed)
@@ -1696,7 +1736,7 @@ export function usePromptActions({
       resumeStoredSession,
       selectedStoredSessionIdRef,
       retryStaleEdit,
-      rollBackEdit,
+      settleFailedRewind,
       submitRewindPrompt,
       t,
       updateSessionState

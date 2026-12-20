@@ -162,6 +162,17 @@ function canonicalBotDelivery(params: Record<string, unknown>): Record<string, u
 const TRUNCATE_KEYS = ['confirm_truncate', 'confirm_empty_truncate', 'confirm_deep_truncate', 'truncate_before_row_id',
   'truncate_before_message_id', 'truncate_before_user_ordinal', 'rebind_survivor_row_ids']
 
+/** A replacement failure cannot be retried as a fresh cut or rolled back locally. */
+export class RewindCommittedError extends Error {
+  readonly rowId: number
+
+  constructor(rowId: number, cause: unknown) {
+    super('History was rewound, but the replacement prompt could not be confirmed. Check the conversation before retrying.', { cause })
+    this.name = 'RewindCommittedError'
+    this.rowId = rowId
+  }
+}
+
 export function splitRewindSubmit(params: Record<string, unknown>): { rewind: Record<string, unknown> | null; submit: Record<string, unknown> } | null {
   if (!TRUNCATE_KEYS.some(key => key in params)) { return null }
   const row = params.truncate_before_row_id
