@@ -478,7 +478,7 @@ import { commandFocusedGuest } from './preview-guest-offscreen'
 import { applyPreviewGuestAttachPrefs } from './preview-guest-throttle'
 import { PreviewReachRegistry } from './preview-reach'
 import { registerPreviewSignins, runSigninExport } from './preview-signins'
-import { previewHttpUrlTarget } from './preview-url-target'
+import { normalizePreviewTarget } from './preview-url-target'
 import { FirstRunSetupResetError, runPrimaryBackendStartup } from './primary-backend-startup'
 import { joinPrimaryBoot, primaryBootRequest, primaryDialClaimKey, primaryProfileRestorable } from './primary-boot-join'
 import { rehomePrimaryConnection } from './primary-connection-rehome'
@@ -5322,8 +5322,7 @@ function decodedPathIfMissing(resolvedPath) {
   return decoded !== resolvedPath ? decoded : null
 }
 
-async function previewFileTarget(rawTarget, baseDir) {
-  const raw = String(rawTarget || '').trim()
+async function previewFileTarget(raw: string, baseDir: string) {
   const base = baseDir ? path.resolve(expandUserPath(baseDir)) : resolveHermesCwd()
 
   // A plain backend target is a WSL/POSIX path; bridge it to a Windows-
@@ -5414,24 +5413,6 @@ async function previewFileTarget(rawTarget, baseDir) {
     previewKind,
     source: raw,
     url: pathToFileURL(resolved).toString()
-  }
-}
-
-async function normalizePreviewTarget(rawTarget, baseDir) {
-  const raw = String(rawTarget || '').trim()
-
-  if (!raw) {
-    return null
-  }
-
-  try {
-    if (/^https?:\/\//i.test(raw)) {
-      return previewHttpUrlTarget(raw)
-    }
-
-    return await previewFileTarget(raw, baseDir)
-  } catch {
-    return null
   }
 }
 
@@ -15443,7 +15424,7 @@ ipcMain.handle('hermes:saveClipboardImage', async () => {
 })
 
 ipcMain.handle('hermes:normalizePreviewTarget', (_event, target, baseDir) =>
-  normalizePreviewTarget(String(target || ''), baseDir ? String(baseDir) : '')
+  normalizePreviewTarget(String(target || ''), baseDir ? String(baseDir) : '', previewFileTarget)
 )
 
 ipcMain.handle('hermes:watchPreviewFile', (event, url) => watchPreviewFile(event.sender, String(url || '')))

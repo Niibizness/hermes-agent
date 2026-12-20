@@ -238,7 +238,7 @@ export function wslPosixToWindowsAccessible(
   distro?: string,
   resolveDistro: () => string = resolveDefaultWslDistro
 ): string {
-  const value = String(posixPath || '').trim()
+  const value = String(posixPath || '')
   const normalized = value.replace(/\\/g, '/')
 
   if (!normalized.startsWith('/')) {
@@ -314,7 +314,7 @@ export function shellDriveToNativePath(value: string, exists: (path: string) => 
 
 /** fs read path: on Windows, make a WSL cwd readable via its UNC / drive form. */
 export function resolveLocalReadPath(dirPath: string, distro?: string, profile?: null | string): string {
-  const value = String(dirPath || '').trim()
+  const value = String(dirPath || '')
 
   const nativeDrivePath = IS_WINDOWS ? shellDriveToNativePath(value) : null
 

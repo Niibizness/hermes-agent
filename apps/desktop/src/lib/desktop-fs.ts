@@ -243,6 +243,14 @@ export async function readDesktopDir(path: string, scope?: DesktopFsSessionScope
   return remoteFsApi<HermesReadDirResult>(fsPath('list', path), undefined, fsRoute(scope).owner)
 }
 
+// Gateway and SSH resolvers strip the path before lookup. Sending either read
+// or write for an ambiguous name could silently target a different file.
+function checkGatewayTextPath(path: string) {
+  if (path !== path.trim()) {
+    throw new Error('The gateway cannot preserve leading or trailing whitespace in this file path.')
+  }
+}
+
 export async function readDesktopFileText(
   path: string,
   scope?: DesktopFsSessionScope,
@@ -262,6 +270,7 @@ export async function readDesktopFileText(
     return result
   }
 
+  checkGatewayTextPath(path)
   const baseUrl = fsPath('read-text', path, route.sessionId)
   const url = fullHtml ? `${baseUrl}&full_html=true` : full ? `${baseUrl}&full=1` : baseUrl
 
@@ -289,6 +298,7 @@ export async function writeDesktopFileText(
     return desktop.writeTextFile(path, content)
   }
 
+  checkGatewayTextPath(path)
   const result = await remoteFsApi<{ ok?: boolean; path?: string }>(
     '/api/fs/write-text',
     { content, path, ...(route.sessionId ? { session_id: route.sessionId } : {}) },

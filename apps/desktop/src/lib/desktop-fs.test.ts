@@ -158,6 +158,15 @@ describe('desktop filesystem facade', () => {
     expect(selectPaths).not.toHaveBeenCalled()
   })
 
+  it('does not send an ambiguous text path to gateways that strip filename whitespace', async () => {
+    $connection.set({ mode: 'remote' } as never)
+    const selected = '/home/user/report.txt '
+
+    await expect(readDesktopFileText(selected)).rejects.toThrow(/whitespace/)
+    await expect(writeDesktopFileText(selected, 'edited')).rejects.toThrow(/whitespace/)
+    expect(api).not.toHaveBeenCalled()
+  })
+
   it('routes filesystem reads through authenticated backend REST in remote mode', async () => {
     $connection.set({ mode: 'remote' } as never)
 

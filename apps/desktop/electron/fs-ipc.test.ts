@@ -39,7 +39,10 @@ vi.mock('./desktop-plugins-root', () => ({
 }))
 
 import { registerFsIpc } from './fs-ipc'
-import { resolveRequestedPathForIpc } from './hardening'
+import { readDirForIpc } from './fs-read-dir'
+import { resolveReadableFileForIpc, resolveRequestedPathForIpc } from './hardening'
+import { resolveIpcFileReadPath, resolvePreviewTargetPath } from './local-read-path'
+import { normalizePreviewTarget } from './preview-url-target'
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-fs-ipc-'))
 
@@ -70,7 +73,22 @@ it.each(process.platform === 'win32' ? ['\u00a0'] : [' ', '\u00a0'])(
     fs.writeFileSync(sibling, 'untouched')
     fs.writeFileSync(selected, 'selected')
 
-    await electron.handlers.get('hermes:fs:writeText')!({}, selected, 'edited')
+    const { entries } = await readDirForIpc(dir)
+    const entry = entries.find(item => item.name === path.basename(selected))
+    const preview = await normalizePreviewTarget(entry.path, dir, async (raw, baseDir) =>
+      resolveRequestedPathForIpc(resolvePreviewTargetPath(raw, value => value), { baseDir })
+    )
+    expect(preview).toBe(selected)
+    const read = async () => {
+      const { resolvedPath } = await resolveReadableFileForIpc(resolveIpcFileReadPath(preview))
+
+      return fs.promises.readFile(resolvedPath, 'utf8')
+    }
+
+    expect(await read()).toBe('selected')
+    fs.writeFileSync(selected, 'external edit')
+    expect(await read()).toBe('external edit')
+    await electron.handlers.get('hermes:fs:writeText')!({}, preview, 'edited')
     expect(fs.readFileSync(selected, 'utf8')).toBe('edited')
     await electron.handlers.get('hermes:fs:trash')!({}, selected)
     expect(electron.trashItem).toHaveBeenCalledWith(selected)

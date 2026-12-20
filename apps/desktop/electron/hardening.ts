@@ -717,7 +717,7 @@ function resolveRequestedPathForIpc(
   const purpose = String(options.purpose || 'File read')
   const trimmed = rejectUnsafePathSyntax(filePath, purpose)
   // A selected filesystem entry can have a distinct sibling at the trimmed path.
-  let raw = options.preserveWhitespace ? filePath : trimmed
+  let raw = options.preserveWhitespace || path.isAbsolute(filePath) ? filePath : trimmed
 
   // Gateway-reported cwds (config `terminal.cwd`, remote sessions) routinely
   // arrive as `~/...`. Node's fs has no shell — without expansion the path

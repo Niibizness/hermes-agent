@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { setApiRequestConnection, setApiRequestProfile, setSessionOwnerResolver } from '@/api/client'
 import type { HermesApiRequest, HermesConnection } from '@/global'
+import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
 import { executeFileRename } from '@/store/file-actions'
 import { $previewTabs, openPreview, retargetPreviewTabsForRename, setPreviewScope } from '@/store/preview'
 import { $connection } from '@/store/session'
@@ -197,6 +198,36 @@ describe('preview file rename and save coordination', () => {
         Reflect.deleteProperty(Range.prototype, key)
       }
     }
+  })
+
+  it('previews, checks for conflicts and overwrites only the selected whitespace-suffixed file', async () => {
+    activateConnection({ connectionId: 'local', mode: 'local', profile: 'default' } as HermesConnection)
+    const sibling = '/work/report.txt'
+    const selected = sibling + ' '
+    const files = new Map([[sibling, 'untouched'], [selected, 'selected']])
+    vi.stubGlobal('hermesDesktop', {
+      readFileText: async (path: string) => ({ binary: false, path, text: files.get(path), truncated: false }),
+      writeTextFile: async (path: string, text: string) => {
+        files.set(path, text)
+
+        return { path }
+      }
+    })
+
+    const target = await normalizeOrLocalPreviewTarget(selected, '/work')
+    expect(target?.url).toBe('file:///work/report.txt%20')
+    openPreview(target!)
+    const { editor } = await renderEditorForTab()
+    expect(editor.state.doc.toString()).toBe('selected')
+    replaceEditorText(editor, 'draft')
+    files.set(selected, 'external edit')
+    fireEvent.click(screen.getByRole('button', { name: /Save/ }))
+    const overwrite = await screen.findByRole('button', { name: 'Overwrite' })
+    expect(files.get(selected)).toBe('external edit')
+    fireEvent.click(overwrite)
+    await screen.findByRole('button', { name: 'Edit' })
+    expect(files.get(selected)).toBe('draft')
+    expect(files.get(sibling)).toBe('untouched')
   })
 
   it('preserves unsaved draft and conflict prompt across an in-place rename and overwrites to the new path', async () => {

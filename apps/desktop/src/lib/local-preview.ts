@@ -854,7 +854,9 @@ export async function openPreviewTargetInBrowser(target: PreviewTarget): Promise
 }
 
 export function localPreviewTarget(rawTarget: string, cwd?: string | null): PreviewTarget | null {
-  const raw = rawTarget.trim().replace(/^`|`$/g, '')
+  const raw = rawTarget.startsWith('/') || isWindowsAbsolutePath(rawTarget)
+    ? rawTarget
+    : rawTarget.trim().replace(/^`|`$/g, '')
 
   if (!raw) {
     return null

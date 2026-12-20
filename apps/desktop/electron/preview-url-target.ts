@@ -14,6 +14,28 @@ export interface PreviewHttpUrlTarget {
   url: string
 }
 
+export async function normalizePreviewTarget<T>(
+  raw: string,
+  baseDir: string,
+  previewFile: (target: string, baseDir: string) => Promise<T>
+) {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return null
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    return previewHttpUrlTarget(trimmed)
+  }
+
+  try {
+    // A Files entry can differ from its sibling only by trailing whitespace.
+    return await previewFile(raw, baseDir)
+  } catch {
+    return null
+  }
+}
+
 export function previewHttpUrlTarget(rawTarget: string): PreviewHttpUrlTarget | null {
   const raw = String(rawTarget || '').trim()
 

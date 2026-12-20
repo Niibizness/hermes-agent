@@ -1,15 +1,15 @@
 /**
- * Replace a text file without leaving it empty or half-written on a full disk.
+ * Replace a file without leaving it empty or half-written on a full disk.
  *
  * `fs.writeFile(target)` truncates first and writes second, so a save that
  * hits a full disk (ENOSPC) or a quota mid-write leaves the user's file empty
- * or cut short. Here the new text is first staged in an owner-only sibling
+ * or cut short. Here the new content is first staged in an owner-only sibling
  * temp file and fsynced: when the disk cannot hold it, the save fails before
  * the real file is touched. An existing file is then rewritten IN PLACE (same
  * inode), so its hard links, ACLs, extended attributes, owner and mode stay as
  * a plain write left them: the bytes past the old end are written first (the
  * only ones needing new blocks; on failure the file is cut back to its old
- * text), then the old bytes are overwritten. If that second step fails, the
+ * size), then the old bytes are overwritten. If that second step fails, the
  * staged copy is kept and named in the error. This is not crash-atomic (an
  * atomic rename is what drops ACLs, xattrs and hard links); a crash mid-write
  * leaves the staged copy beside the file. A file that does not exist yet is
@@ -42,12 +42,12 @@ const tempPathFor = (target: string) =>
 // Owner-only (0600) unless it becomes a NEW file (`publishMode`): a copy with
 // the target's mode bits but not its ACL would let a user the ACL denies read
 // the text mid-save.
-async function stageCopy(temp: string, text: string, publishMode: null | number, checkTemp?: SafeTextWriteOptions['checkTemp']) {
+async function stageCopy(temp: string, bytes: Buffer, publishMode: null | number, checkTemp?: SafeTextWriteOptions['checkTemp']) {
   const handle = await fs.promises.open(temp, 'wx', 0o600)
 
   try {
     await checkTemp?.(temp)
-    await handle.writeFile(text, 'utf8')
+    await handle.writeFile(bytes)
 
     // Through the open handle, never by path: a temp name swapped for a link
     // after the check must not hand these bits to some other file.
@@ -67,14 +67,14 @@ async function writeRange(handle: fs.promises.FileHandle, bytes: Buffer, start: 
   }
 }
 
-/** The in-place write ran out after touching the old text; `recoveryPath`
- *  holds the full new text (owner-only), left for the user to recover from. */
+/** The in-place write failed after touching the old bytes. Keep the complete
+ *  staged copy (owner-only) for recovery. */
 export class SaveInterruptedError extends Error {
   readonly code: string
   readonly recoveryPath: string
 
   constructor(target: string, recoveryPath: string, cause: unknown) {
-    super(`Saving ${target} was interrupted; the full text is kept in ${recoveryPath}`, { cause })
+    super(`Saving ${target} was interrupted. The full copy is kept in ${recoveryPath}`, { cause })
     this.code = errorCode(cause)
     this.recoveryPath = recoveryPath
   }
@@ -105,7 +105,11 @@ async function rewriteInPlace(handle: fs.promises.FileHandle, bytes: Buffer, tar
   }
 }
 
-export async function writeTextFileSafe(target: string, text: string, options: SafeTextWriteOptions = {}) {
+export function writeTextFileSafe(target: string, text: string, options: SafeTextWriteOptions = {}) {
+  return writeBufferFileSafe(target, Buffer.from(text, 'utf8'), options)
+}
+
+export async function writeBufferFileSafe(target: string, bytes: Buffer, options: SafeTextWriteOptions = {}) {
   const existing = options.handle
     ? true
     : await fs.promises.stat(target).then(
@@ -124,7 +128,7 @@ export async function writeTextFileSafe(target: string, text: string, options: S
 
   try {
     // A full disk fails here, before the real file is touched.
-    await stageCopy(temp, text, existing ? null : (options.mode ?? 0o666 & ~process.umask()), options.checkTemp)
+    await stageCopy(temp, bytes, existing ? null : (options.mode ?? 0o666 & ~process.umask()), options.checkTemp)
 
     if (!existing) {
       // Nothing to keep yet: the staged copy becomes the new file.
@@ -139,7 +143,7 @@ export async function writeTextFileSafe(target: string, text: string, options: S
     const handle = options.handle ?? (await fs.promises.open(target, 'r+'))
 
     try {
-      await rewriteInPlace(handle, Buffer.from(text, 'utf8'), target, temp)
+      await rewriteInPlace(handle, bytes, target, temp)
     } catch (error) {
       keepTemp = error instanceof SaveInterruptedError
 

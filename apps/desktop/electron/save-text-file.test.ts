@@ -28,7 +28,16 @@ describe('saveTextFileAs (Electron-side /save write)', () => {
     const target = path.join(dir, 'chat.md')
     fs.writeFileSync(target, 'previous')
     const full = Object.assign(new Error('disk full'), { code: 'ENOSPC' })
-    vi.spyOn(fs.promises, 'open').mockRejectedValueOnce(full)
+    const open = fs.promises.open.bind(fs.promises)
+    vi.spyOn(fs.promises, 'open').mockImplementationOnce(async (...args) => {
+      const handle = await open(...args)
+      handle.writeFile = async () => {
+        await handle.write('repl')
+        throw full
+      }
+
+      return handle
+    })
 
     await expect(
       saveTextFileAs({ content: 'replacement' }, {
