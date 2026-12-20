@@ -147,25 +147,42 @@ export const ResponseMessages = memo(
     const rowKeys = use(TranscriptRowKeysContext)
     const signature = useAuiState(s => {
       const receipted = receiptRows(s.thread.messages, message => responseMessageRole(message) === 'user')
+      const seen = new Set<number>()
+      let interval: number[] | undefined
 
       return JSON.stringify(
         ids.flatMap(id => {
           const message = messageById(s.thread.messages, id)
 
           // A history replacement can notify this row before its parent updates ids.
-          return message
-            ? [
-                {
-                  id,
-                  role: responseMessageRole(message),
-                  hasText: contentHasVisibleText(message.content),
-                  rows: [...renderedRowIds(message), ...(receipted.get(id) ?? [])],
-                  ...(message.role === 'system' &&
-                    REVIEW_NOTICE_RE.test(messageContentText(message.content)) && { review: true }),
-                  ...(message.role === 'user' && voiceSlot(s.thread.messages, message))
-                }
-              ]
-            : []
+          if (!message) {
+            return []
+          }
+
+          const role = responseMessageRole(message)
+          const response = role === 'assistant' || role === 'background'
+          if (!response) {
+            interval = undefined
+            seen.clear()
+          }
+
+          // A receipt belongs to the whole response, even when it spans many bubbles.
+          const receipt = response ? receipted.get(id) : undefined
+          const own = response ? renderedRowIds(message) : []
+          const rows = receipt && receipt !== interval ? own.concat(receipt) : own
+          interval = receipt
+
+          return [
+            {
+              id,
+              role,
+              hasText: contentHasVisibleText(message.content),
+              rows: rows.filter(row => !seen.has(row) && seen.add(row)),
+              ...(message.role === 'system' &&
+                REVIEW_NOTICE_RE.test(messageContentText(message.content)) && { review: true }),
+              ...(message.role === 'user' && voiceSlot(s.thread.messages, message))
+            }
+          ]
         })
       )
     })
@@ -204,7 +221,9 @@ export const ResponseMessages = memo(
         }
 
         section.ids.push(row.id)
-        section.rows.push(...row.rows)
+        for (const id of row.rows) {
+          section.rows.push(id)
+        }
 
         if (row.role === 'assistant' && row.hasText) {
           section.assistantIds.push(row.id)

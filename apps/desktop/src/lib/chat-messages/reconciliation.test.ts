@@ -538,6 +538,28 @@ it('keeps settled message and part identity when reconciliation has nothing to m
   expect(merged[1].parts[0]).toBe(hydrated[1].parts[0])
 })
 
+it('matches duplicate parts in occurrence order without rescanning the consumed prefix', () => {
+  const parts = Array.from({ length: 1000 }, (_, i) => textPart(i % 2 ? 'again' : 'first', i + 1))
+  let reads = 0
+  const local = row('a', 'assistant', '', {
+    parts: new Proxy(parts, {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) {
+          reads++
+        }
+        return Reflect.get(target, key, receiver)
+      }
+    })
+  })
+  const stored = row('a', 'assistant', '', {
+    parts: Array.from({ length: parts.length }, (_, i) => textPart(i % 2 ? 'first' : 'again '))
+  })
+  const [merged] = reconcileLocalAssistantTimeline([stored], [local])
+
+  expect(merged.parts.map(p => p.timestamp)).toEqual(parts.map((_, i) => (i ^ 1) + 1))
+  expect(reads).toBeLessThan(parts.length * 10)
+})
+
 it('derives the message completion stamp from its parts even when the view holds the same row', () => {
   // Hydration stamps a folded tool bubble on its tool part only. The view and
   // the cache share that row object after a thread load, and later flushes

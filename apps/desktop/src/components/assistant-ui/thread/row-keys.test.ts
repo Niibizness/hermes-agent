@@ -1,8 +1,28 @@
 import { describe, expect, it } from 'vitest'
 
-import { TranscriptRowKeys } from './row-keys'
+import { receiptRows, ResponseKeys, TranscriptRowKeys } from './row-keys'
 
 const page = (...rows: [id: string, rows: number[]][]) => rows.map(([id, ids]) => `${id}\t${ids.join(',')}`).join('\n')
+
+it('keys a response whose row count exceeds the argument limit', () => {
+  const rows = Array.from({ length: 200_000 }, (_, i) => 200_000 - i)
+  expect(new ResponseKeys().key('chat', ['live'], rows)).toBe('row:1')
+})
+
+it('shares a single receipt interval across segments and separates steered replies', () => {
+  const segments = Array.from({ length: 100 }, (_, i) => ({ id: `part-${i}`, role: 'assistant' }))
+  const turnRowIds = Array.from({ length: 203 }, (_, i) => i + 1)
+  const rows = receiptRows([
+    { id: 'prompt', role: 'user' },
+    ...segments,
+    { id: 'steer', role: 'user' },
+    { id: 'end', role: 'assistant', metadata: { custom: { turnRowIds, turnUserRowIds: [1, 202] } } }
+  ], message => message.role === 'user')
+
+  expect(rows.get('part-0')).toEqual(turnRowIds.slice(1, 201))
+  expect(new Set(segments.map(m => rows.get(m.id))).size).toBe(1)
+  expect(rows.get('end')).toEqual([203])
+})
 
 describe('TranscriptRowKeys', () => {
   it('carries a settling turn through its live, bound and stored ids', () => {

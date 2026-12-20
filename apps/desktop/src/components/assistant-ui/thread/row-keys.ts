@@ -153,7 +153,7 @@ export class ResponseKeys {
 
     const key =
       identities.map(identity => known.get(identity)).find(value => value !== undefined) ??
-      (rows.length ? `row:${Math.min(...rows)}` : (messageKeys[0] ?? ''))
+      (rows.length ? `row:${rows.reduce((min, row) => Math.min(min, row))}` : (messageKeys[0] ?? ''))
 
     for (const identity of identities) {
       known.set(identity, key)
@@ -207,6 +207,7 @@ export function receiptRows<M extends ReceiptMessage>(
     const users = rowList(custom?.turnUserRowIds).sort((a, b) => a - b)
     let user = users.length - 1
     let upper = Number.POSITIVE_INFINITY
+    let interval: number[] | undefined
 
     for (let index = end; index >= 0; index -= 1) {
       const message = messages[index]!
@@ -218,15 +219,14 @@ export function receiptRows<M extends ReceiptMessage>(
 
         upper = users[user]!
         user -= 1
+        interval = undefined
         continue
       }
 
       const lower = users[user] ?? Number.NEGATIVE_INFINITY
 
-      result.set(
-        message.id,
-        rows.filter(row => row > lower && row < upper)
-      )
+      interval ??= rows.filter(row => row > lower && row < upper)
+      result.set(message.id, interval)
     }
   }
 

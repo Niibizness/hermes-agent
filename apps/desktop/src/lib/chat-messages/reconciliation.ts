@@ -315,22 +315,34 @@ export function reconcileLocalAssistantTimeline(
       return memo
     }
 
-    const unusedLocalParts = new Set(local.parts.map((_, index) => index))
+    let firstUnused = 0
+    const consumed = new Set<number>()
     let parts: ChatMessagePart[] | null = null
     let sameOccurrence: boolean | undefined
 
     for (let partIndex = 0; partIndex < message.parts.length; partIndex += 1) {
       const part = message.parts[partIndex]
 
-      const localIndex = local.parts.findIndex(
-        (candidate, index) => unusedLocalParts.has(index) && timelinePartMatch(part, candidate)
-      )
+      let localIndex = firstUnused
+      while (
+        localIndex < local.parts.length &&
+        (consumed.has(localIndex) || !timelinePartMatch(part, local.parts[localIndex]))
+      ) {
+        localIndex++
+      }
 
-      if (localIndex === -1) {
+      if (localIndex === local.parts.length) {
         continue
       }
 
-      unusedLocalParts.delete(localIndex)
+      if (localIndex === firstUnused) {
+        firstUnused++
+        while (consumed.delete(firstUnused)) {
+          firstUnused++
+        }
+      } else {
+        consumed.add(localIndex)
+      }
       const localPart = local.parts[localIndex]
       const completedAt = latestBoundary(part.completedAt, localPart.completedAt)
       const timestamp = earliestBoundary(part.timestamp, localPart.timestamp)
