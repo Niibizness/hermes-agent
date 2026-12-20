@@ -47,6 +47,31 @@ def _seed_pending_recovery(store, session_id):
     return pending
 
 
+@pytest.mark.parametrize("operation", ["rewind", "rewrite"])
+def test_history_edit_invalidates_stalled_spool(tmp_path, monkeypatch, operation):
+    from gateway.shutdown_flush import recover_pending_to_db
+
+    store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
+    sid = "stalled-history"
+    seed_session(store.persistence, sid, "test")
+    seed_messages(store.persistence, sid, {"role": "user", "content": "old ask"})
+
+    def offline(*args):
+        raise RuntimeError("offline")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_append_transcript_message", offline)
+        for i in range(3):
+            store.append_to_transcript(sid, {"role": "assistant", "content": f"stale {i}"})
+    if operation == "rewind":
+        assert store.rewind_session(sid)
+    else:
+        assert store.rewrite_transcript(sid, [])
+    assert recover_pending_to_db(store.persistence) == 0
+    store.append_to_transcript(sid, {"role": "user", "content": "new"})
+    assert [row["content"] for row in transcript_rows(store.persistence, sid)] == ["new"]
+
+
 def test_rewrite_transcript_keeps_pending_recovery_state_when_lease_rejects(
     tmp_path, monkeypatch
 ):

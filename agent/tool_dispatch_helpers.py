@@ -20,7 +20,7 @@ import re
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Dict, List, Optional
 
 from agent.compression_marker import _COMPRESSION_MARKER_ARTIFACT_RE, _COMPRESSION_MARKER_PREFIX
@@ -307,7 +307,7 @@ def _peel_bridge_call(tool_name: str, function_args: dict) -> tuple[str, dict]:
         return tool_name, function_args
 
 
-def _batch_admission(tool_call, execution_cwd: Optional[Path], *, agent=None) -> tuple[str, list[Path], bool] | None:
+def _batch_admission(tool_call, execution_cwd: Optional[Path], *, agent=None, task_id=None) -> tuple[str, list[PurePath], bool] | None:
     """Classify one call for the planner: ``None`` = sequential barrier, else
     ``(effective_name, scoped_paths, is_writer)`` (empty paths = unscoped parallel-safe)."""
     tool_name = tool_call.function.name
@@ -335,14 +335,14 @@ def _batch_admission(tool_call, execution_cwd: Optional[Path], *, agent=None) ->
     if name in _NEVER_PARALLEL_TOOLS or _requires_extended_tool_deadline(name):
         return None
     if name in _PATH_SCOPED_TOOLS:
-        scoped = _extract_parallel_scope_paths(name, args, execution_cwd=execution_cwd)
+        scoped = _extract_parallel_scope_paths(name, args, execution_cwd=execution_cwd, task_id=task_id)
         return (name, scoped, name in _PATH_SCOPED_WRITERS) if scoped else None
     if name in _PARALLEL_SAFE_TOOLS or name in _PARALLEL_SAFE_BRIDGE_LOOKUPS or _is_mcp_tool_parallel_safe(name):
         return name, [], False
     return None
 
 
-def _plan_tool_batch_segments(tool_calls, *, agent=None, execution_cwd: Optional[Path] = None) -> list[tuple]:
+def _plan_tool_batch_segments(tool_calls, *, agent=None, execution_cwd: Optional[Path] = None, task_id=None) -> list[tuple]:
     """Split a tool-call batch into ordered ``("parallel"|"sequential", calls)`` segments.
 
     Call order is preserved exactly (a later call never crosses an earlier barrier), so
@@ -355,7 +355,7 @@ def _plan_tool_batch_segments(tool_calls, *, agent=None, execution_cwd: Optional
     """
     segments: list[tuple] = []
     current: list = []
-    reserved_paths: list[tuple[Path, bool]] = []  # (canonical_path, is_writer) for the current run
+    reserved_paths: list[tuple[PurePath, bool]] = []  # (canonical_path, is_writer) for the current run
 
     def _extend_sequential(calls: list) -> None:
         if segments and segments[-1][0] == "sequential":
@@ -372,7 +372,7 @@ def _plan_tool_batch_segments(tool_calls, *, agent=None, execution_cwd: Optional
         current, reserved_paths = [], []
 
     for tool_call in tool_calls:
-        admission = _batch_admission(tool_call, execution_cwd, agent=agent)
+        admission = _batch_admission(tool_call, execution_cwd, agent=agent, task_id=task_id)
         if admission is None:
             _close_parallel()
             _extend_sequential([tool_call])
@@ -412,7 +412,8 @@ def _extract_parallel_scope_paths(
     tool_name: str,
     function_args: dict,
     execution_cwd: Optional[Path] = None,
-) -> list[Path]:
+    *, task_id: str | None = None,
+) -> list[PurePath]:
     """Every canonical path this call reserves for overlap checks. *execution_cwd* is the cwd
     the tool will actually use (may differ from the process cwd on WSL / sandboxed backends);
     V4A ``patch`` scope comes from patch-body headers. Empty = unknown scope = barrier."""
@@ -425,6 +426,14 @@ def _extract_parallel_scope_paths(
         raw_path = function_args.get("path")
         # search_files defaults its root to the cwd; reserving it beats demoting every bare search.
         raw_paths = [raw_path] if isinstance(raw_path, str) and raw_path.strip() else ["."] if tool_name == "search_files" else []
+    if task_id is not None:
+        from terminal_backends.workspace_paths import _resolve_path_for_task
+        try:
+            resolved = (_resolve_path_for_task(raw, task_id) for raw in raw_paths if isinstance(raw, str) and raw.strip())
+            # Remote paths live in their own namespace. Only host paths have local symlinks.
+            return list(dict.fromkeys(_canonical_path(str(p)) if isinstance(p, Path) else p for p in resolved))
+        except (ValueError, OSError):
+            return []  # an unknown workspace is a sequential barrier
     # dict.fromkeys dedupes while preserving first-seen order.
     return list(dict.fromkeys(_canonical_path(raw, execution_cwd) for raw in raw_paths if isinstance(raw, str) and raw.strip()))
 
@@ -433,13 +442,13 @@ def _extract_parallel_scope_path(
     tool_name: str,
     function_args: dict,
     execution_cwd: Optional[Path] = None,
-) -> Optional[Path]:
+) -> Optional[PurePath]:
     """Primary canonical target (first header target for multi-file V4A patches), or None."""
     scoped = _extract_parallel_scope_paths(tool_name, function_args, execution_cwd=execution_cwd)
     return scoped[0] if scoped else None
 
 
-def _paths_overlap(left: Path, right: Path) -> bool:
+def _paths_overlap(left: PurePath, right: PurePath) -> bool:
     """True when two already-canonical paths may refer to the same subtree (an empty path
     overlaps nothing)."""
     left_parts, right_parts = left.parts, right.parts

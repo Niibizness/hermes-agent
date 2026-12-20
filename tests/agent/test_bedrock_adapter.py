@@ -467,6 +467,50 @@ class TestNormalizeConverseResponse:
 class TestNormalizeConverseStreamEvents:
     """Test Bedrock ConverseStream event → OpenAI format conversion."""
 
+    def test_fragment_processing_does_not_recopy_the_whole_prefix(self):
+        from agent.bedrock_adapter import normalize_converse_stream_events
+
+        copied = 0
+
+        class Fragment(str):
+            def __radd__(self, prefix):
+                nonlocal copied
+                copied += len(prefix)
+                return prefix + str(self)
+
+        stream = [{"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": Fragment("ab")}}}
+                  for _ in range(512)]
+        stream.append({"messageStop": {"stopReason": "end_turn"}})
+        message = normalize_converse_stream_events({"stream": stream}).choices[0].message
+        assert message.content == "ab" * 512
+        assert copied <= len(message.content)
+
+    @pytest.mark.parametrize("args", ['{"path":', '', '{"path":"x"}'])
+    def test_fragmented_stream_preserves_tool_arguments_and_signed_blocks(self, args):
+        from agent.bedrock_adapter import normalize_converse_stream_events
+
+        stream = []
+        for idx, deltas in enumerate((
+            [{"reasoningContent": {"text": "ab", "signature": "cd"}}] * 512,
+            [{"text": "xyz"}] * 512,
+            [{"toolUse": {"input": ch}} for ch in args],
+        )):
+            if idx == 2:
+                stream.append({"contentBlockStart": {"contentBlockIndex": idx, "start": {
+                    "toolUse": {"toolUseId": "id", "name": "lookup"}}}})
+            stream.extend({"contentBlockDelta": {"contentBlockIndex": idx, "delta": delta}} for delta in deltas)
+            stream.append({"contentBlockStop": {"contentBlockIndex": idx}})
+        stream.append({"messageStop": {"stopReason": "tool_use"}})
+        message = normalize_converse_stream_events({"stream": stream}).choices[0].message
+        assert message.reasoning_content == "ab" * 512
+        assert message.bedrock_content_blocks[0]["reasoningContent"]["signature"] == "cd" * 512
+        assert message.content == message.bedrock_content_blocks[1]["text"] == "xyz" * 512
+        received = message.tool_calls[0].function.arguments
+        if args.endswith(":"):
+            assert received == args
+        else:
+            assert json.loads(received) == json.loads(args or "{}")
+
     def test_text_stream(self):
         from agent.bedrock_adapter import normalize_converse_stream_events
         events = {"stream": [

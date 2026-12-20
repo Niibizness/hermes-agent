@@ -11,6 +11,7 @@ import threading
 import time
 from agent.turn_context import extract_api_content_sidecar
 from gateway.session_routing_state import SessionStoreHost
+from hermes_constants import hermes_home_key
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 if TYPE_CHECKING:
@@ -193,7 +194,7 @@ class SessionTranscriptMixin(SessionStoreHost):
         # flush_pending_to_file uses at shutdown) so a runtime cap rotation does not silently discard it
         # (#78182); it is replayed on the next successful transcript flush.
         if len(pending) > self._MAX_PENDING_PER_SESSION:
-            spool_path = _spool_dropped(session_id, pending.pop(0))
+            spool_path = self._spool_pending_row(session_id, pending.pop(0))
             if spool_path is not None:
                 self._lazy("_spooled_drop_sessions", set).add(session_id)
                 logger.warning(
@@ -395,7 +396,7 @@ class SessionTranscriptMixin(SessionStoreHost):
             backlog = list(pending)
         spooled = 0
         for message in backlog:
-            if _spool_dropped(session_id, message) is None:
+            if self._spool_pending_row(session_id, message) is None:
                 break
             spooled += 1
         if spooled:
@@ -406,13 +407,35 @@ class SessionTranscriptMixin(SessionStoreHost):
                     self._dirty_transcripts.pop(queue_session_id, None)
         return spooled
 
+    def _spool_pending_row(self, session_id, message):
+        path = _spool_dropped(session_id, message)
+        queue = self._lazy("_transcript_spool_paths", dict).get(session_id)
+        if path is not None and queue is not None:
+            queue.append(path)
+        return path
+
+    def _pending_spool_paths(self, session_id):
+        from gateway.shutdown_flush import transcript_spool_index
+        sessions = self._lazy("_spooled_drop_sessions", set)
+        queues = self._lazy("_transcript_spool_paths", dict)
+        unknown = self._lazy("_unindexed_spool_homes", set)
+        if (unknown and hermes_home_key() in unknown) or (session_id in sessions and session_id not in queues):
+            queues.update(transcript_spool_index())
+            unknown.discard(hermes_home_key())
+            sessions.update(queues)
+        return queues.get(session_id)
+
     def _drain_spooled_drops(self, session_id: str) -> Exception | None:
         """Replay cap-dropped spooled transcript messages after DB recovery; return the replay
         failure while some of them are still on disk, else None. Best-effort: replay failures keep
         the spool files for the next successful flush; nothing here may raise."""
-        spooled_sessions = getattr(self, "_spooled_drop_sessions", None)
-        if not spooled_sessions or session_id not in spooled_sessions:
+        spooled_sessions = self._lazy("_spooled_drop_sessions", set)
+        unknown = getattr(self, "_unindexed_spool_homes", None)
+        if session_id not in spooled_sessions and (not unknown or hermes_home_key() not in unknown):
             return None
+        retries = self._lazy("_transcript_spool_retries", dict)
+        if time.monotonic() < retries.get(session_id, 0):
+            return RuntimeError("waiting to retry stalled transcript spool")
         failures: list[Exception] = []
 
         def replay(message: dict[str, Any]) -> None:
@@ -427,18 +450,28 @@ class SessionTranscriptMixin(SessionStoreHost):
             # Inside an outage the append that follows logs/escalates the same failure; the
             # replay attempt is only the order-preserving probe, so its failure stays at DEBUG.
             with self._transcript_retry_lock:
-                known_failing = bool(self._transcript_append_failures.get(session_id))
-            _replayed, remaining = drain_transcript_spool(
-                session_id, replay, db_known_failing=known_failing)
+                count = self._transcript_append_failures.get(session_id, 0)
+            paths = self._pending_spool_paths(session_id)
+            remaining = 0
+            if paths:
+                _replayed, remaining = drain_transcript_spool(
+                    session_id, replay, db_known_failing=bool(count), paths=paths)
             if not remaining:
+                retries.pop(session_id, None)
+                self._lazy("_transcript_spool_paths", dict).pop(session_id, None)
                 with self._transcript_retry_lock:
                     spooled_sessions.discard(session_id)
                 return None
+            # Keep the first recovery probe immediate. During a sustained outage new
+            # rows still go to disk, but only the queue head needs a periodic retry.
+            stalled = count - self._TRANSCRIPT_APPEND_FAILURE_ESCALATION_THRESHOLD
+            if stalled >= 0 and failures and not self._is_fts_corruption_error(failures[-1]):
+                retries[session_id] = time.monotonic() + min(5.0, 0.1 * 2 ** min(stalled, 6))
             return failures[-1] if failures else RuntimeError(
                 f"older spooled transcript rows for {session_id} still pending")
         except Exception as exc:
             logger.warning("Failed to drain transcript spool for %s: %s", session_id, exc)
-            return None
+            return exc
 
     def mark_spooled_drop_sessions(self, session_ids) -> None:
         """Have each session's next transcript write drain the on-disk spool first. Boot recovery marks
@@ -446,7 +479,11 @@ class SessionTranscriptMixin(SessionStoreHost):
         if not session_ids:
             return
         with self._transcript_retry_lock:
-            self._lazy("_spooled_drop_sessions", set).update(session_ids)
+            sessions = self._lazy("_spooled_drop_sessions", set)
+            sessions.update(sid for sid in session_ids if sid)
+            if "" in session_ids:
+                # Another profile's first live append cannot clear this home's legacy read failure.
+                self._lazy("_unindexed_spool_homes", set).add(hermes_home_key())
 
     def _append_transcript_message(self, session_id: str, message: dict[str, Any]) -> None:
         """Write one transcript row. Caller handles retry queuing."""
@@ -507,9 +544,19 @@ class SessionTranscriptMixin(SessionStoreHost):
 
     def _clear_dirty_transcript(self, session_id: str) -> None:
         """Drop queued pending messages so a rewrite/rewind doesn't re-insert them."""
-        with self._transcript_retry_lock:
-            self._dirty_transcripts.pop(session_id, None)
-            self._transcript_append_failures.pop(session_id, None)
+        with self._get_transcript_drain_lock():
+            paths = self._pending_spool_paths(session_id)
+            for path in paths or ():
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    path.replace(path.with_suffix(".superseded"))
+            self._lazy("_transcript_spool_paths", dict).pop(session_id, None)
+            self._lazy("_transcript_spool_retries", dict).pop(session_id, None)
+            with self._transcript_retry_lock:
+                self._lazy("_spooled_drop_sessions", set).discard(session_id)
+                self._dirty_transcripts.pop(session_id, None)
+                self._transcript_append_failures.pop(session_id, None)
 
     def has_platform_message_id(self, session_id: str, platform_message_id: str) -> bool:
         """Whether a message with this platform_message_id is persisted (False without a DB).

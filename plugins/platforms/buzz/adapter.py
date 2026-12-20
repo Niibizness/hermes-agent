@@ -568,6 +568,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         # Orders off-loop cursor writes: each snapshot is taken under it, so an older one never lands last.
         self._cursor_write_lock = asyncio.Lock()
         self._cursor_snapshots = self._cursor_written = 0  # cursor write generations taken / landed
+        self._committed_channels: dict[str, dict] = {}
         self._channel_names: dict[str, str] = {}
         # channel_id -> raw ``channels list`` entry; drives DM-vs-channel classification.
         self._channel_meta: dict[str, dict] = {}
@@ -1335,6 +1336,12 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         before = self._cursor_mark(state)
         for event in events:
             await self._handle_event(channel_id, state, event)
+            if retry := state.get("retry"):
+                event_id = str(event.get("id") or "")
+                if event_id in state["seen"]:
+                    retry.discard(event_id)
+                if retry:
+                    state["last_ts"] = self._committed_channels.get(channel_id, {}).get("last_ts", 0)
         self._trim_seen(state)
         if self._cursor_mark(state) != before:  # never past a busy input held uncommitted (serial reader)
             from gateway.session_ingress_burst import when_returned_inputs_durable

@@ -8,6 +8,7 @@ files again, and the messages never reached state.db.
 """
 
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -77,3 +78,31 @@ def test_boot_recovery_replays_a_routed_profiles_spooled_backlog(multiplex_homes
     assert [m["content"] for m in transcript_rows(work_db, work_sid)] == ["work while locked"]
     assert not list(root.glob("**/pending_messages/*.json"))
     assert get_hermes_home() == root  # A→B→A: the launch scope is restored after the routed pass
+
+
+def test_default_append_does_not_clear_routed_legacy_read_failure(multiplex_homes, monkeypatch):
+    root, profile = multiplex_homes
+    with patch("gateway.session.SessionStore._ensure_loaded"):
+        store = SessionStore(sessions_dir=root / "sessions", config=GatewayConfig(multiplex_profiles=True))
+    store._loaded = True
+    _session(store, "agent:main:telegram:dm:42", "default-sid")
+    work_db = _session(store, "agent:work:telegram:dm:42", "work-sid")
+    _spool_under(profile, "work-sid", "old")
+    legacy = next(profile.glob("pending_messages/*.json")).rename(profile / "pending_messages/pending-legacy.json")
+    read = Path.read_text
+
+    def unavailable(path, *args, **kwargs):
+        if path == legacy:
+            raise PermissionError("locked")
+        return read(path, *args, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(Path, "read_text", unavailable)
+        assert recover_gateway_pending(SimpleNamespace(config=store.config, session_store=store)) == 0
+    store.append_to_transcript("default-sid", {"role": "user", "content": "unrelated"})
+    token = set_hermes_home_override(str(profile))
+    try:
+        store.append_to_transcript("work-sid", {"role": "assistant", "content": "new"})
+    finally:
+        reset_hermes_home_override(token)
+    assert [row["content"] for row in transcript_rows(work_db, "work-sid")] == ["old", "new"]

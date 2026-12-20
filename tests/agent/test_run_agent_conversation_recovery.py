@@ -376,7 +376,8 @@ class TestRunConversationRecovery:
             arguments='{"path":"report.md","content":"partial',
             call_id="c1",
         )
-        resp = _mock_response(content="", finish_reason="length", tool_calls=[bad_tc])
+        resp = _mock_response(content="", finish_reason="length", tool_calls=[bad_tc],
+                              usage={"prompt_tokens": 13, "completion_tokens": 4})
         agent.client.chat.completions.create.return_value = resp
 
         with (
@@ -391,6 +392,10 @@ class TestRunConversationRecovery:
         assert result["partial"] is True
         assert result["failure_reason"] == "truncated"
         mock_handle_function_call.assert_not_called()
+        attempts = agent.client.chat.completions.create.call_count
+        assert attempts > 1
+        assert agent.session_api_calls == attempts
+        assert agent.session_total_tokens == 17 * attempts
 
     def test_clean_eof_stub_gets_distinct_truncation_message(self, agent):
         """#102766: a clean-EOF partial-stream stub (stream ended with no
@@ -1213,7 +1218,7 @@ class TestRetryExhaustion:
                 finish_reason="stop",
             )],
             model="test/model",
-            usage=None,
+            usage=SimpleNamespace(prompt_tokens=21, completion_tokens=2),
             id="resp_1",
         )
         agent.client.chat.completions.create.return_value = refusal_resp
@@ -1231,6 +1236,8 @@ class TestRetryExhaustion:
         # Crucial regression guard: a deterministic refusal is NOT retried —
         # exactly one API call, no empty-response retry loop.
         assert agent.client.chat.completions.create.call_count == 1
+        assert agent.session_api_calls == 1
+        assert agent.session_total_tokens == 23
 
 
     def test_build_api_kwargs_error_no_unbound_local(self, agent):

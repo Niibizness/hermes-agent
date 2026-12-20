@@ -135,6 +135,58 @@ def _contents(mock_db) -> list:
     return [c.kwargs["content"] for c in mock_db.append_message.call_args_list]
 
 
+@pytest.mark.parametrize("startup", [False, True])
+def test_unreadable_predecessor_holds_back_its_session(flush_dir, monkeypatch, startup):
+    from gateway.shutdown_flush import recover_pending_spool, spool_dropped_transcript_message
+
+    first = spool_dropped_transcript_message("one", {"role": "assistant", "content": "call"})
+    spool_dropped_transcript_message("one", {"role": "tool", "content": "result"})
+    spool_dropped_transcript_message("two", {"role": "user", "content": "independent"})
+    read = Path.read_text
+    db = MagicMock()
+
+    def unavailable(path, *args, **kwargs):
+        if path == first:
+            raise PermissionError("temporarily unavailable")
+        return read(path, *args, **kwargs)
+
+    def replay(message):
+        db.append_message(content=message["content"])
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(Path, "read_text", unavailable)
+        if startup:
+            assert recover_pending_spool(_beside(db)) == (1, {"one"})
+        else:
+            assert drain_transcript_spool("one", replay) == (0, 2)
+            assert drain_transcript_spool("two", replay) == (1, 0)
+        assert _contents(db) == ["independent"]
+    assert drain_transcript_spool("one", replay) == (2, 0)
+    assert _contents(db) == ["independent", "call", "result"]
+
+
+def test_unreadable_legacy_spool_defers_live_rows_until_indexed(flush_dir, monkeypatch, make_store, boot_db):
+    first = _write_spool(flush_dir, "pending-z.json", "one", {"role": "assistant", "content": "call"}, ts=1, seq=0)
+    _write_spool(flush_dir, "pending-a.json", "one", {"role": "tool", "content": "result"}, ts=1, seq=1)
+    db = MagicMock()
+    boot_db(db)
+    store = make_store(db)
+    read = Path.read_text
+
+    def unavailable(path, *args, **kwargs):
+        if path == first:
+            raise PermissionError("temporarily unavailable")
+        return read(path, *args, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(Path, "read_text", unavailable)
+        assert _boot(store) == 0
+        store.append_to_transcript("one", {"role": "user", "content": "live"})
+        assert not _contents(db)
+    store.append_to_transcript("one", {"role": "assistant", "content": "later"})
+    assert _contents(db) == ["call", "result", "live", "later"]
+
+
 def _fail_unlink_for(monkeypatch, name: str) -> None:
     """Make deleting the spool file *name* fail, as on a directory that stopped being writable."""
     real_unlink = Path.unlink

@@ -195,16 +195,17 @@ def record_response_usage(
     # The canonical buckets follow the same split, so engines reading them never see cache_read > prompt.
     _initial_cached = getattr(response.usage, "initial_cached_tokens", 0) if context_prompt_tokens else None
     context_cache_read = _initial_cached if isinstance(_initial_cached, int) else None
-    # Canonical token + cache buckets for context engines; legacy keys stay for back-compat.
+    # Advisor requests are billed separately and occupy none of the aggregator's window.
+    context_prompt = context_prompt_tokens or aggregator_usage.prompt_tokens
     usage_dict = {
-        "prompt_tokens": context_prompt_tokens or prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": (context_prompt_tokens + completion_tokens) if context_prompt_tokens else total_tokens,
-        "input_tokens": (context_prompt_tokens - context_cache_read) if context_cache_read is not None and context_prompt_tokens is not None else canonical_usage.input_tokens,
-        "output_tokens": canonical_usage.output_tokens,
-        "cache_read_tokens": canonical_usage.cache_read_tokens if context_cache_read is None else context_cache_read,
-        "cache_write_tokens": canonical_usage.cache_write_tokens,
-        "reasoning_tokens": canonical_usage.reasoning_tokens,
+        "prompt_tokens": context_prompt,
+        "completion_tokens": aggregator_usage.output_tokens,
+        "total_tokens": context_prompt + aggregator_usage.output_tokens,
+        "input_tokens": context_prompt - context_cache_read if context_cache_read is not None else aggregator_usage.input_tokens,
+        "output_tokens": aggregator_usage.output_tokens,
+        "cache_read_tokens": aggregator_usage.cache_read_tokens if context_cache_read is None else context_cache_read,
+        "cache_write_tokens": aggregator_usage.cache_write_tokens,
+        "reasoning_tokens": aggregator_usage.reasoning_tokens,
     }
     # Capture the boundary latch before update_from_response() consumes it: only the real
     # prompt count right after a compaction rearms the budget.
@@ -218,10 +219,8 @@ def record_response_usage(
     # prompt_tokens with replayed thinking. Display-only; compression math uses real usage.
     # The provider just priced this request exactly: if the delta since the previous anchor
     # introduced images, the residual is their real per-image cost (learned before re-anchoring).
-    calibrate_from_usage(agent, messages, context_prompt_tokens or aggregator_usage.prompt_tokens)
-    _new_anchor = capture_usage_anchor(
-        context_prompt_tokens or aggregator_usage.prompt_tokens, aggregator_usage.output_tokens, messages
-    )
+    calibrate_from_usage(agent, messages, context_prompt)
+    _new_anchor = capture_usage_anchor(context_prompt, aggregator_usage.output_tokens, messages)
     if _new_anchor is not None:
         set_usage_anchor(agent, _new_anchor, turn_base=api_call_count == 1)
     _compression_threshold = int(getattr(compressor, "threshold_tokens", 0) or 0)
@@ -246,7 +245,7 @@ def record_response_usage(
     agent._last_turn_usage = dict(usage_dict)
     # The parent's CURRENT prompt size for headroom math (delegate summary budgets): the
     # aggregator's own prompt, never the MoA-folded total (advisor prompts are not in this context).
-    agent._last_prompt_size_tokens = int(context_prompt_tokens or aggregator_usage.prompt_tokens or 0)
+    agent._last_prompt_size_tokens = int(context_prompt or 0)
 
     # Persist only provider-confirmed context lengths, not probe tiers.
     if getattr(compressor, "_context_probed", False):
@@ -374,8 +373,8 @@ def record_response_usage(
 
     # Report cache stats for any provider that returns ``prompt_tokens_details.cached_tokens``,
     # not only when we inject cache_control markers.
-    cached = canonical_usage.cache_read_tokens
-    written = canonical_usage.cache_write_tokens
+    cached = usage_dict["cache_read_tokens"]
+    written = usage_dict["cache_write_tokens"]
     prompt = usage_dict["prompt_tokens"]
     if (cached or written) and not agent.quiet_mode:
         hit_pct = (cached / prompt * 100) if prompt > 0 else 0

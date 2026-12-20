@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,26 @@ _accounting: ContextVar[Optional[tuple]] = ContextVar("aux_accounting_context", 
 # MoA advisor/aggregator usage is already folded into conversation_loop's
 # update_token_counts delta (tokens AND cost); recording it here would double-count.
 _EXCLUDED_TASKS = frozenset({"moa_reference", "moa_aggregator"})
+
+
+def chat_usage(raw: Any, *, api_mode: str) -> SimpleNamespace | None:
+    """Keep the native pricing fields alongside the Chat Completions totals used by aux callers."""
+    if not raw:
+        return None
+
+    def field_value(name: str) -> Any:
+        return raw.get(name) if isinstance(raw, dict) else getattr(raw, name, None)
+
+    from agent.usage_pricing import normalize_usage
+    usage = normalize_usage(raw, api_mode=api_mode)
+    return SimpleNamespace(
+        prompt_tokens=usage.prompt_tokens, completion_tokens=usage.output_tokens, total_tokens=usage.total_tokens,
+        input_tokens=field_value("input_tokens") or 0, output_tokens=usage.output_tokens,
+        input_tokens_details=field_value("input_tokens_details"), prompt_tokens_details=field_value("input_tokens_details"),
+        output_tokens_details=field_value("output_tokens_details"), cache_creation=field_value("cache_creation"),
+        cache_read_input_tokens=field_value("cache_read_input_tokens") or 0,
+        cache_creation_input_tokens=field_value("cache_creation_input_tokens") or 0,
+    )
 
 
 @dataclass(frozen=True)

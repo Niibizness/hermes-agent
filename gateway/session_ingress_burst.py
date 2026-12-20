@@ -155,9 +155,17 @@ async def _commit(adapter, session_key, burst, previous):
         # Durable: this task is what the chat's next burst, a command barrier and /restart wait on, so
         # it ends once the row is committed, not when its FIFO position is fixed behind a capture.
         await dispatch_shared_busy(adapter, burst.head, session_key, durable=True)
-    except Exception:
+    except (Exception, asyncio.CancelledError) as exc:
         if not _serial(adapter):
             raise  # every absorbed caller sees it (``_settle``)
+        # A cursor snapshot may already include every absorbed event. Invalidate it before
+        # releasing the commit barrier, even if the reader is still inside the batch.
+        if '_durable_persist' in adapter.__dict__:
+            adapter._durable_persist = None
+        if failed := getattr(adapter, '_busy_burst_failed', None):
+            failed([burst.head, *burst.absorbed])
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         # No caller waits on a serial reader's burst: log it as its receive loop would have.
         logger.exception('[%s] Busy burst for %s was not queued', adapter.name, session_key)
 
@@ -191,7 +199,7 @@ async def when_returned_inputs_durable(adapter, persist):
     already holds). ``persist`` carries the cursor as of this call; while that task waits, a newer
     call replaces it, and the task picks the newest in the same step that saw nothing pending, so
     an input that arrives during the write's I/O is never in it."""
-    if getattr(adapter, '_durable_persist', None) is not None:
+    if '_durable_persist' in adapter.__dict__:
         adapter._durable_persist = persist
         return
     if not _undurable(adapter):
@@ -205,7 +213,8 @@ async def when_returned_inputs_durable(adapter, persist):
                 await asyncio.wait(pending)
         finally:
             latest = adapter.__dict__.pop('_durable_persist', None)
-        await latest()
+        if latest is not None:  # a failed admission invalidates snapshots taken before it settled
+            await latest()
     _track(adapter, asyncio.create_task(later()))
 
 

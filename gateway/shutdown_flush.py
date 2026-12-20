@@ -20,6 +20,7 @@ import os
 import sqlite3
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, Optional
 from hermes_dir_acl import make_user_dir
@@ -57,7 +58,13 @@ def _get_flush_dir():
 def _write_payload(flush_dir: Path, payload: dict[str, Any]) -> Path:
     """Atomically write one private, uniquely named recovery payload; return its path."""
     from utils import atomic_json_write
-    final_path = flush_dir / f"pending-{uuid.uuid4().hex}.json"
+    name = uuid.uuid4().hex
+    if payload.get("reason") == TRANSCRIPT_CAP_DROP_REASON:
+        # A locked payload must still occupy its position in the session's replay queue.
+        sid = payload["session_key"].encode().hex()
+        if len(sid) <= 144:  # leave room for atomic-write suffixes on short-name filesystems
+            name = f"transcript-{payload['ts']}-{payload['seq']}-{sid}-{name}"
+    final_path = flush_dir / f"pending-{name}.json"
     atomic_json_write(final_path, payload, mode=0o600, default=str)
     if os.name == "posix":
         # Persist the directory entry too; keep the published file (the only recovery copy) even if
@@ -161,7 +168,19 @@ def spool_dropped_transcript_message(session_id: str, message: dict[str, Any]) -
         return None
 
 
-def drain_transcript_spool(session_id: str, replay, *, db_known_failing: bool = False) -> tuple[int, int]:
+def transcript_spool_index() -> dict[str, deque[Path]]:
+    """Build the live queue once. Legacy UUID-only files need a payload read to identify them."""
+    sessions: dict[Path, str] = {}
+    paths = _order_flush_files(_get_flush_dir().glob("pending-*.json"), sessions=sessions)
+    index: dict[str, deque[Path]] = {}
+    for path in paths:
+        if sid := sessions.get(path):
+            index.setdefault(sid, deque()).append(path)
+    return index
+
+
+def drain_transcript_spool(session_id: str, replay, *, db_known_failing: bool = False,
+                           paths: deque[Path] | None = None) -> tuple[int, int]:
     """Replay cap-dropped transcript messages spooled for *session_id*; return ``(replayed,
     remaining)``. ``replay(message_dict)`` runs per message in drop order; a spool file is deleted
     only after its replay succeeds. The first failure stops the drain (the DB is likely still
@@ -171,50 +190,61 @@ def drain_transcript_spool(session_id: str, replay, *, db_known_failing: bool = 
     expected and logs at DEBUG, so a stalled session does not add one WARNING per append on top of
     its ERROR (#114266).
     """
-    try:
-        candidates = list(_get_flush_dir().glob("pending-*.json"))
-    except Exception as exc:
-        logger.debug("Cannot scan transcript spool: %s", exc)
-        return 0, 0
-    entries = []
-    for path in candidates:
+    if paths is None:
+        try:
+            paths = transcript_spool_index().get(session_id, deque())
+        except OSError as exc:
+            logger.warning("Cannot index transcript spool: %s", exc)
+            return 0, 1
+    replayed = 0
+    while paths:
+        path = paths[0]
         if path in _REPLAYED_UNREMOVABLE:
+            paths.popleft()
             continue
         try:
             payload = json.loads(path.read_text(encoding="utf-8-sig"))
-        except Exception:
+        except FileNotFoundError:
+            paths.popleft()
+            continue
+        except OSError as exc:
+            logger.warning("Cannot read transcript spool %s: %s", path, exc)
+            break
+        except (ValueError, RecursionError):
+            paths.popleft()
             continue
         # A parseable non-object file (scalar/list) cannot be attributed to any session: skip it
         # like unparseable JSON instead of letting ``.get`` abort the whole drain.
         if (not isinstance(payload, dict)
                 or payload.get("reason") != TRANSCRIPT_CAP_DROP_REASON
                 or payload.get("session_key") != session_id):
+            paths.popleft()
             continue
-        message = (payload.get("data") or {}).get("message")
+        data = payload.get("data")
+        message = data.get("message") if isinstance(data, dict) else None
         if not isinstance(message, dict):
             logger.warning("Removing structurally invalid transcript spool file %s", path)
             path.unlink(missing_ok=True)
+            paths.popleft()
             continue
-        entries.append((_spool_sort_key(payload, path.name), path, message))
-    ordered, replayed, remaining = sorted(entries, key=lambda e: e[0]), 0, 0
-    for idx, (_key, path, message) in enumerate(ordered):
         try:
             replay(message)
         except Exception as exc:
             if is_row_rejection(exc):  # no retry can write it, so it must not hold the session back
                 _quarantine_spool_file(path, session_id, exc)
+                paths.popleft()
                 continue
             (logger.debug if db_known_failing else logger.warning)(
                 "Replay of spooled transcript message %s for %s failed; "
                 "keeping spool file for retry: %s", path, session_id, exc)
-            remaining = len(ordered) - idx
             break
         _remove_replayed(path, session_id)
+        paths.popleft()
         replayed += 1
     if replayed:
         logger.info("Replayed %d spooled transcript message(s) for %s after DB recovery", replayed,
                     session_id)
-    return replayed, remaining
+    return replayed, len(paths)
 
 
 def _json_safe(value: Any) -> bool:
@@ -313,7 +343,17 @@ def _quarantine_spool_file(path: Path, session_id: str, exc: BaseException) -> N
                    session_id, exc, target)
 
 
-def _order_flush_files(paths) -> list[Path]:
+def _transcript_filename(path: Path) -> tuple[int, int, str] | None:
+    if path.name.startswith("pending-transcript-"):
+        try:
+            _, _, ts, seq, sid, _ = path.stem.split("-")
+            return int(ts), int(seq), bytes.fromhex(sid).decode()
+        except ValueError:
+            return None
+    return None
+
+
+def _order_flush_files(paths, *, sessions: dict[Path, str] | None = None) -> list[Path]:
     """Order recovery payloads by :func:`_spool_sort_key`, as :func:`drain_transcript_spool` does.
     The store restores a conversation by AUTOINCREMENT id and spool files have random names, so
     any other order permanently scrambles the recovered transcript.
@@ -323,12 +363,24 @@ def _order_flush_files(paths) -> list[Path]:
     """
     entries = []
     for path in paths:
+        if path in _REPLAYED_UNREMOVABLE:
+            continue
+        if metadata := _transcript_filename(path):
+            ts, seq, sid = metadata
+            if sessions is not None:
+                sessions[path] = sid
+            entries.append(((0, ts, seq, path.name), path))
+            continue
         try:
             payload = json.loads(path.read_text(encoding="utf-8-sig"))
-        # OSError: unreadable; ValueError: bad JSON or bytes; RecursionError: nesting too deep.
-        except (OSError, ValueError, RecursionError):
+        except FileNotFoundError:
+            continue
+        except (ValueError, RecursionError):
             payload = None
         if isinstance(payload, dict):
+            if (sessions is not None and payload.get("reason") == TRANSCRIPT_CAP_DROP_REASON
+                    and isinstance(payload.get("session_key"), str)):
+                sessions[path] = payload["session_key"]
             entries.append(((0, *_spool_sort_key(payload, path.name)), path))
         else:
             entries.append(((1, 0.0, 0.0, path.name), path))
@@ -393,7 +445,14 @@ def recover_pending_spool(persistence=None, *, session_resolver=None,
     messages recovered, and the session ids whose spool files this pass held back after a failed
     replay, so the live writer can drain them before that session's next row.
     """
-    flush_files = _order_flush_files(_get_flush_dir().glob("*.json"))
+    sessions: dict[Path, str] = {}
+    try:
+        flush_files = _order_flush_files(_get_flush_dir().glob("*.json"), sessions=sessions)
+    except OSError as exc:
+        # An unreadable legacy file could belong to any session. The empty key makes
+        # each live writer check again until the legacy index can be built.
+        logger.warning("Deferring pending recovery until the spool can be indexed: %s", exc)
+        return 0, {""}
     if not flush_files:
         return 0, set()
     own_store = persistence is None
@@ -407,6 +466,10 @@ def recover_pending_spool(persistence=None, *, session_resolver=None,
     try:
         for path in flush_files:
             if path in _REPLAYED_UNREMOVABLE:
+                continue
+            sid = sessions.get(path)
+            if sid and sid in blocked_sessions:
+                blocked_sessions[sid] += 1
                 continue
             # One unparseable payload or rejected append must only skip THIS file: the file is
             # never unlinked, so aborting the pass would re-poison every later boot.
@@ -424,6 +487,8 @@ def recover_pending_spool(persistence=None, *, session_resolver=None,
                     _remove_replayed(path, payload.get("session_key", ""))
             # health: allow BLE001 -- per-file boundary moved unchanged from recover_pending_to_db; a traceback per locked-DB file would only add noise
             except Exception as exc:
+                if sid and isinstance(exc, OSError):
+                    blocked_sessions.setdefault(sid, 1)
                 logger.warning("Failed to recover pending message from %s: %s", path, exc)
     finally:
         if own_store:  # shutdown cancellation/interrupt must not strand an owned store
@@ -535,13 +600,13 @@ def recover_gateway_pending(runner) -> int:
         token = set_hermes_home_override(str(home))
         try:
             count, held_back = recover_pending_spool(session_resolver=resolve, source_key=source_key)
+            store.mark_spooled_drop_sessions(held_back)
         except Exception:  # one profile's unreadable spool must not strand the others'
             logger.warning("Pending-message recovery failed for profile %s", name, exc_info=True)
             continue
         finally:
             reset_hermes_home_override(token)
         recovered += count
-        store.mark_spooled_drop_sessions(held_back)
     return recovered
 
 

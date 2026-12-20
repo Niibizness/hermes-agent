@@ -1153,9 +1153,9 @@ def _encode_redacted(redacted) -> Optional[str]:
     return redacted if isinstance(redacted, str) else None
 
 
-def _tool_call_ns(tool_use_id: str, name: str, input_dict) -> SimpleNamespace:
+def _tool_call_ns(tool_use_id: str, name: str, arguments: str) -> SimpleNamespace:
     return SimpleNamespace(
-        id=tool_use_id, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(input_dict)),
+        id=tool_use_id, type="function", function=SimpleNamespace(name=name, arguments=arguments),
     )
 
 
@@ -1192,10 +1192,10 @@ class _ResponseParts:
         if thinking_text:
             if on_text:
                 on_text(thinking_text)
-            block["text"] = block.get("text", "") + str(thinking_text)
+            block.setdefault("text", []).append(str(thinking_text))
         signature = reasoning.get("signature")
         if isinstance(signature, str) and signature:
-            block["signature"] = block.get("signature", "") + signature
+            block.setdefault("signature", []).append(signature)
         encoded = _encode_redacted(reasoning.get("redactedContent"))
         if encoded:
             self.reasoning_details.append({"type": "redacted_thinking", "data": encoded})
@@ -1205,6 +1205,14 @@ class _ResponseParts:
         """Assemble the OpenAI-shaped response. Converse's inputTokens EXCLUDES cache read/write tokens
         (OpenAI's prompt_tokens includes them), so they are added back. ``reasoning_details`` carries every
         reasoning block in Anthropic shape (signed thinking included) because it is the persisted column."""
+        for block in ordered_blocks:
+            if isinstance(block.get("text"), list):
+                block["text"] = "".join(block["text"])
+                self.text_parts.append(block["text"])
+            reasoning = block.get("reasoningContent", {})
+            for key in ("text", "signature"):
+                if key in reasoning:
+                    reasoning[key] = "".join(reasoning[key])
         msg = SimpleNamespace(
             role="assistant", content="\n".join(self.text_parts) if self.text_parts else None,
             tool_calls=self.tool_calls or None,
@@ -1246,7 +1254,7 @@ def normalize_converse_response(response: dict) -> SimpleNamespace:
         elif "toolUse" in block:
             tu = block["toolUse"]
             ordered_blocks.append(_tool_use_block(tu.get("toolUseId", ""), tu.get("name", ""), tu.get("input", {})))
-            parts.tool_calls.append(_tool_call_ns(tu.get("toolUseId", ""), tu.get("name", ""), tu.get("input", {})))
+            parts.tool_calls.append(_tool_call_ns(tu.get("toolUseId", ""), tu.get("name", ""), json.dumps(tu.get("input", {}))))
     return parts.build(
         ordered_blocks, response.get("usage", {}), response.get("stopReason", "end_turn"), response.get("modelId", ""),
     )
@@ -1274,7 +1282,6 @@ def stream_converse_with_callbacks(
     stream_blocks: dict[int, dict[str, Any]] = {}
     current_block_index: Optional[int] = None
     current_tool: Optional[dict] = None
-    current_text_buffer: list[str] = []
     has_tool_use = False
     stop_reason = None
     interrupted = False
@@ -1287,11 +1294,6 @@ def stream_converse_with_callbacks(
         if isinstance(idx, int):
             return idx
         return len(stream_blocks) if new_block or current_block_index is None else current_block_index
-
-    def flush_text() -> None:
-        if current_text_buffer:
-            parts.text_parts.append("".join(current_text_buffer))
-            current_text_buffer.clear()
 
     for event in event_stream.get("stream", []):
         if on_event is not None:
@@ -1306,8 +1308,7 @@ def stream_converse_with_callbacks(
             start = start_event.get("start", {})
             if "toolUse" in start:
                 has_tool_use = True
-                flush_text()
-                current_tool = {"toolUseId": start["toolUse"].get("toolUseId", ""), "name": start["toolUse"].get("name", ""), "input_json": ""}
+                current_tool = {"toolUseId": start["toolUse"].get("toolUseId", ""), "name": start["toolUse"].get("name", ""), "input_json": []}
                 stream_blocks[idx] = _tool_use_block(current_tool["toolUseId"], current_tool["name"], {})
                 if on_tool_start:
                     on_tool_start(current_tool["name"])
@@ -1317,13 +1318,11 @@ def stream_converse_with_callbacks(
             delta = delta_event.get("delta", {})
             if "text" in delta:
                 text = delta["text"]
-                block = stream_blocks.setdefault(idx, {"text": ""})
-                block["text"] = block.get("text", "") + text
-                current_text_buffer.append(text)
+                stream_blocks.setdefault(idx, {}).setdefault("text", []).append(text)
                 if on_text_delta and not has_tool_use:
                     on_text_delta(text)
             elif "toolUse" in delta and current_tool is not None:
-                current_tool["input_json"] += delta["toolUse"].get("input", "")
+                current_tool["input_json"].append(delta["toolUse"].get("input", ""))
             elif "reasoningContent" in delta:
                 reasoning = delta["reasoningContent"]
                 if isinstance(reasoning, dict) and (reasoning.get("text", "") or reasoning.get("signature") or _encode_redacted(reasoning.get("redactedContent"))):
@@ -1333,13 +1332,12 @@ def stream_converse_with_callbacks(
             idx = block_index(event["contentBlockStop"])
             current_block_index = None  # a following index-less delta opens a fresh slot, not this one
             if current_tool is not None:
-                input_dict = _parse_tool_args(current_tool["input_json"])  # "" → {} via the JSON-error path
-                parts.tool_calls.append(_tool_call_ns(current_tool["toolUseId"], current_tool["name"], input_dict))
+                # Validation must see malformed nonempty arguments so it can retry the call.
+                arguments = "".join(current_tool["input_json"]) or "{}"
+                parts.tool_calls.append(_tool_call_ns(current_tool["toolUseId"], current_tool["name"], arguments))
                 if "toolUse" in stream_blocks.get(idx, {}):
-                    stream_blocks[idx]["toolUse"]["input"] = input_dict
+                    stream_blocks[idx]["toolUse"]["input"] = _parse_tool_args(arguments)
                 current_tool = None
-            else:
-                flush_text()
         elif "messageStop" in event:
             stop_reason = event["messageStop"].get("stopReason", "end_turn")
         elif "metadata" in event:
@@ -1347,7 +1345,6 @@ def stream_converse_with_callbacks(
             usage_data = {key: meta_usage.get(key, 0) for key in ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheWriteInputTokens")}
     if stop_reason is None and not interrupted:
         raise EmptyStreamError("Bedrock Converse stream ended before messageStop; response is incomplete")
-    flush_text()
     return parts.build([stream_blocks[i] for i in sorted(stream_blocks)], usage_data, stop_reason or "end_turn", "")
 
 

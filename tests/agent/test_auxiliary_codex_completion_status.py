@@ -37,6 +37,20 @@ def _adapter_response(final, *, streamed, base_url=""):
     ).create(messages=[{"role": "user", "content": "Summarize the task."}])
 
 
+def test_codex_advisor_pricing_keeps_cache_and_reasoning_tokens(monkeypatch):
+    from agent.moa_loop import _price_reference_response
+
+    monkeypatch.setattr("agent.usage_pricing.estimate_usage_cost",
+                        lambda *a, **kw: SimpleNamespace(amount_usd=0.25, status="estimated", source="test"))
+    final = SimpleNamespace(status="completed", output=[_message("done")], usage={
+        "input_tokens": 15, "output_tokens": 8, "total_tokens": 23,
+        "input_tokens_details": {"cached_tokens": 10}, "output_tokens_details": {"reasoning_tokens": 3},
+    })
+    response = _adapter_response(final, streamed=True)
+    usage, *_ = _price_reference_response(response, {"model": "aux-model"}, {"api_mode": "codex_responses"})
+    assert (usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.reasoning_tokens) == (5, 8, 10, 3)
+
+
 def test_compressor_rejects_actual_adapter_partial_summary(monkeypatch):
     partial = SimpleNamespace(
         status="incomplete", output=[_message("PARTIAL_CHECKPOINT")],

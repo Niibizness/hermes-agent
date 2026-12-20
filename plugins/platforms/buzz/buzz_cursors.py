@@ -13,6 +13,9 @@ _CURSOR_STATE_FILENAME = "channel-cursors.json"
 
 
 class BuzzCursorMixin:
+    _channel_state: dict[str, dict]
+    _committed_channels: dict[str, dict]
+
     @staticmethod
     def _cursor_path() -> Path:
         from hermes_constants import get_hermes_home
@@ -52,11 +55,27 @@ class BuzzCursorMixin:
             }
             for channel_id, state in self._channel_state.items()
         }
+        for channel, state in self._channel_state.items():
+            if state.get("retry"):
+                channels[channel] = self._committed_channels.get(channel, {
+                    "chat_type": state["chat_type"], "last_ts": 0, "seen": [],
+                })
         return {"identity": self._self_pubkey, "relay": self.relay_url, "channels": channels}
 
     def _save_cursors(self) -> None:
         """Persist every watched channel's cursor.  Never raises."""
-        self._write_cursors(self._cursor_path(), self._cursor_payload())
+        payload = self._cursor_payload()
+        self._write_cursors(self._cursor_path(), payload)
+        self._committed_channels = payload["channels"]
+
+    def _busy_burst_failed(self, events) -> None:
+        """Allow redelivery and keep this channel at its last durable cursor until then."""
+        for event in events:
+            channel = str(event.source.chat_id)
+            state = self._channel_state[channel]
+            state["seen"].pop(event.message_id, None)
+            state.setdefault("retry", set()).add(event.message_id)
+            state["last_ts"] = self._committed_channels.get(channel, {}).get("last_ts", 0)
 
     @staticmethod
     def _write_cursors(path: Path, payload: dict) -> None:
@@ -84,5 +103,6 @@ class BuzzCursorMixin:
             async with self._cursor_write_lock:
                 if generation > self._cursor_written:
                     self._cursor_written = generation
+                    self._committed_channels = payload["channels"]
                     await asyncio.to_thread(self._write_cursors, self._cursor_path(), payload)
         return persist

@@ -14,6 +14,22 @@ def _response(content="synthesized guidance"):
     return SimpleNamespace(choices=[choice], usage=None, model="fake")
 
 
+def test_repeated_aggregator_requests_keep_cached_provider_overrides(monkeypatch):
+    from agent import moa_loop
+
+    runtime = {"provider": "custom", "model": "x", "extra_body": {"keep": 1, "override": "slot"}}
+    monkeypatch.setattr(moa_loop, "_slot_runtime", lambda slot: runtime)
+    calls = []
+    monkeypatch.setattr(moa_loop, "call_llm", lambda **kwargs: calls.append(kwargs["extra_body"]) or _response())
+    completions = moa_loop.MoAChatCompletions.__new__(moa_loop.MoAChatCompletions)
+    completions._pending_trace = None
+    prepared = {"messages": [{"role": "user", "content": "hi"}], "aggregator_temperature": None,
+                "aggregator": {"provider": "custom", "model": "x"}}
+    completions._call_prepared_aggregator(prepared, {"extra_body": {"override": "caller"}})
+    completions._call_prepared_aggregator(prepared, {})
+    assert calls == [{"keep": 1, "override": "caller"}, {"keep": 1, "override": "slot"}]
+
+
 def test_prepared_aggregator_plans_tools_without_decorating_prepared_state(monkeypatch):
     from agent import moa_loop
 

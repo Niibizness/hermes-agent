@@ -332,8 +332,44 @@ def _buzz(monkeypatch):
     return adapter, state, adapter.build_source(chat_id='chan', chat_type='dm', user_id='aa11bb22')
 
 
+_BUZZ_START = 1_700_000_000  # Windows cannot round-trip local datetimes at the Unix epoch.
+
+
 def _buzz_event(i, text):
-    return {'id': f'e{i}', 'kind': 9, 'pubkey': 'aa11bb22', 'content': text, 'created_at': i}
+    return {'id': f'e{i}', 'kind': 9, 'pubkey': 'aa11bb22', 'content': text, 'created_at': _BUZZ_START + i}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("position_reserved", [False, True])
+async def test_buzz_failed_burst_keeps_last_cursor_until_redelivery(monkeypatch, position_reserved):
+    from gateway.session_authority import messaging_admission
+
+    adapter, state, source = _buzz(monkeypatch)
+    owner = await _busy_owner(monkeypatch, adapter, source, busy_text_mode='queue')
+    saved = []
+    monkeypatch.setattr(adapter, '_write_cursors', lambda path, payload: saved.append(payload['channels']['chan']))
+    await adapter._handle_events('chan', state, [dict(_buzz_event(1, 'seed'), kind=0)])
+    batch = [_buzz_event(2, 'one'), _buzz_event(3, 'two')]
+
+    async def fail(event):
+        if position_reserved:
+            reservation = messaging_admission.get()
+            assert isinstance(reservation, asyncio.Future)
+            reservation.set_result(None)
+        raise OSError('admission unavailable')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner.authority, 'admit_native', fail)
+        await adapter._handle_events('chan', state, batch)
+        await async_wait_until(lambda: not holds_busy_burst(adapter, owner.key)
+                               and not hasattr(adapter, '_durable_persist'), timeout=10)
+    assert len(saved) == 1
+    await adapter._handle_events('chan', state, [dict(_buzz_event(4, 'later'), kind=0)])
+    assert saved[-1]['seen'] == ['e1']
+    assert state['last_ts'] == _BUZZ_START + 1
+    await adapter._handle_events('chan', state, batch)
+    assert await owner.settle(2) == [('one\ntwo', 0)]
+    await async_wait_until(lambda: set(saved[-1]['seen']) == {'e1', 'e2', 'e3', 'e4'}, timeout=10)
 
 
 @pytest.mark.asyncio
@@ -345,7 +381,7 @@ async def test_buzz_cursor_never_passes_an_uncommitted_input(monkeypatch):
     owner = await _busy_owner(monkeypatch, adapter, source, busy_text_mode='queue')
     saved = []
     monkeypatch.setattr(type(adapter), '_write_cursors', staticmethod(lambda path, payload: saved.append(
-        (payload['channels']['chan']['last_ts'], {row['request_id'] for row in _rows(owner.authority)}))))
+        (payload['channels']['chan']['last_ts'] - _BUZZ_START, {row['request_id'] for row in _rows(owner.authority)}))))
     await adapter._handle_events('chan', state, [_buzz_event(1, 'held')])
     assert owner.key in adapter._shared_bursts and saved == []  # returned with the input only held
     gate, real_name = asyncio.Event(), adapter._resolve_user_name
@@ -372,7 +408,7 @@ async def test_buzz_cursor_write_waiting_on_disk_skips_a_newer_held_burst(monkey
     owner = await _busy_owner(monkeypatch, adapter, source, busy_text_mode='queue')
     saved = []
     monkeypatch.setattr(type(adapter), '_write_cursors', staticmethod(lambda path, payload: saved.append(
-        (payload['channels']['chan']['last_ts'], {row['request_id'] for row in _rows(owner.authority)}))))
+        (payload['channels']['chan']['last_ts'] - _BUZZ_START, {row['request_id'] for row in _rows(owner.authority)}))))
     await adapter._cursor_write_lock.acquire()  # the earlier write, still in its fsync
     await adapter._handle_events('chan', state, [_buzz_event(1, 'held')])
     await async_wait_until(lambda: adapter._cursor_write_lock._waiters, timeout=15,

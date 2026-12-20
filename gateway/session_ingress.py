@@ -720,8 +720,9 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
             _hand_back_delivery_choice(event, delivery_event)
             delivered = await deliver_response(adapter, delivery_event, session_key, response)
         except Exception as exc:
-            if not accepted.done():
-                raise  # nothing was queued: the receive loop sees the failure as before
+            if not accepted.done() or (durable and not committed.done()):
+                # A position behind an earlier capture can be reserved before admission fails.
+                raise
             logger.error('[%s] Queued busy follow-up failed: %s', adapter.name, exc, exc_info=True)
             await adapter._notify_turn_error(delivery_event, exc)
         finally:

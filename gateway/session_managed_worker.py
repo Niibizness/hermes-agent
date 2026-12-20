@@ -221,6 +221,7 @@ class ManagedWorker:
         self._requested = False
         self._frames = deque()
         self._arrived = None
+        self._reader_loop = None
         self.stderr_drain = None
         # Exact secrets this worker was handed; the stderr sink scrubs them besides the patterns.
         self.secrets = []
@@ -238,6 +239,10 @@ class ManagedWorker:
                 self.send(frame)
         except (OSError, ValueError):
             self.closed.set()
+            if self._reader_loop is not None:
+                # The reader may already be parked between frames and exit without posting EOF.
+                with suppress(RuntimeError):  # owner loop already shut down
+                    self._reader_loop.call_soon_threadsafe(self._deliver, AuthorityRefusal('managed_worker_lost'))
 
     def _read_frames(self, loop):
         """Reader thread body. It owns ``stdout``: no other thread closes it under a blocked read."""
@@ -314,10 +319,15 @@ class ManagedWorker:
         silent one, instead of leaving the turn started behind it."""
         if self.reader is None:
             self._arrived = asyncio.Event()
+            self._reader_loop = asyncio.get_running_loop()
+            if self.closed.is_set():
+                raise AuthorityRefusal('managed_worker_lost')
             from agent.memory_provider import spawn_context_thread
             self.reader = spawn_context_thread(self._read_frames, name='managed-frame-reader',
-                                               args=(asyncio.get_running_loop(),))
+                                               args=(self._reader_loop,))
             self.reader.start()
+        if self.closed.is_set() and not self._frames:
+            raise AuthorityRefusal('managed_worker_lost')
         if not self._frames and not self._requested:
             self._requested = True
             self._demand.release()

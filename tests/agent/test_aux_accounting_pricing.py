@@ -5,6 +5,32 @@ from types import SimpleNamespace
 from agent import aux_accounting, usage_pricing
 
 
+def test_anthropic_adapter_keeps_native_usage_for_aux_and_advisors(monkeypatch):
+    from agent.auxiliary_client import _AnthropicCompletionsAdapter
+    from agent.moa_loop import _price_reference_response
+
+    native = SimpleNamespace(input_tokens=12, output_tokens=7, cache_read_input_tokens=31,
+                             cache_creation_input_tokens=5)
+    monkeypatch.setattr("agent.anthropic_adapter.create_anthropic_message",
+                        lambda *a, **kw: SimpleNamespace(content=[], usage=native, stop_reason="end_turn"))
+    monkeypatch.setattr(usage_pricing, "estimate_usage_cost",
+                        lambda *a, **kw: SimpleNamespace(amount_usd=0.25, status="estimated", source="test"))
+    adapter = _AnthropicCompletionsAdapter(object(), "claude-x", base_url="http://h")
+    response = adapter.create(model="claude-x", messages=[{"role": "user", "content": "hi"}], max_tokens=8)
+    rows = []
+    token = aux_accounting.set_accounting_context(
+        SimpleNamespace(record_auxiliary_usage=lambda *a, **kw: rows.append(kw)), "session-1")
+    try:
+        aux_accounting.record_aux_usage(response, "title_generation", provider="anthropic")
+    finally:
+        aux_accounting.reset_accounting_context(token)
+    usage, cost, *_ = _price_reference_response(response, {"model": "claude-x"},
+                                               {"provider": "anthropic", "api_mode": "anthropic_messages"})
+    assert (usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.cache_write_tokens) == (12, 7, 31, 5)
+    assert rows[0]["cache_read_tokens"] == 31
+    assert rows[0]["estimated_cost_usd"] == cost == 0.25
+
+
 def test_aux_cost_survives_config_reload_failure(monkeypatch):
     """A live auxiliary response must keep its known price if config becomes unreadable."""
     def unavailable_config():

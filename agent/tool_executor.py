@@ -12,7 +12,6 @@ import concurrent.futures
 import contextlib
 import importlib
 import json
-from pathlib import Path
 import logging
 import os
 import random
@@ -54,7 +53,6 @@ from agent.tool_dispatch_helpers import (
     make_tool_result_message, untrusted_bridge_entry,
 )
 from session_rules.turns import _is_multimodal_tool_result, _multimodal_text_summary
-from terminal_backends.lifecycle import get_active_env
 from tools.connectors.dispatch_facts import DispatchFacts, collect_dispatch_facts
 from tools.context import propagate_context_to_thread
 from tools.results import (
@@ -1951,9 +1949,7 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
 
 
 def plan_tool_execution(agent, tool_calls, effective_task_id: str) -> list[tuple]:
-    active_env = get_active_env(effective_task_id)
-    cwd = Path(active_env.cwd) if active_env is not None and active_env.cwd else None
-    return _plan_tool_batch_segments(tool_calls, agent=agent, execution_cwd=cwd)
+    return _plan_tool_batch_segments(tool_calls, agent=agent, task_id=effective_task_id)
 
 
 def execute_tool_calls_segmented(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, segments=None) -> None:

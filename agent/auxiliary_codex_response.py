@@ -8,6 +8,8 @@ normalizer, keeping its phase and completion gates.
 from types import SimpleNamespace
 from typing import Any, List, Optional, Tuple
 
+from agent.aux_accounting import chat_usage
+
 
 def _parse_codex_final_response(
     final: Any, *, issuer_kind: Optional[str] = None, issuer_model: Optional[str] = None,
@@ -43,13 +45,6 @@ def _parse_codex_final_response(
         finish_reason = "length"
     text_parts = [message.content] if message.content else []
     tool_calls_raw = message.tool_calls
-    usage = None
-    resp_usage = getattr(final, "usage", None)
-    if resp_usage:
-        def _u(key: str) -> int:
-            return getattr(resp_usage, key, 0) or (resp_usage.get(key, 0) if isinstance(resp_usage, dict) else 0)
-        usage = SimpleNamespace(
-            prompt_tokens=_u("input_tokens"), completion_tokens=_u("output_tokens"),
-            total_tokens=_u("total_tokens"))
+    usage = chat_usage(getattr(final, "usage", None), api_mode="codex_responses")
     return text_parts, tool_calls_raw, usage, finish_reason
 

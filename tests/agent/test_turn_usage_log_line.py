@@ -20,6 +20,26 @@ def _usage(read, write, prompt):
                            completion_tokens_details=None)
 
 
+def test_advisors_are_billed_outside_the_aggregator_window(tmp_path, monkeypatch):
+    from agent.turn_usage import record_response_usage
+    from agent.usage_pricing import CanonicalUsage
+
+    agent = _agent(tmp_path, monkeypatch)
+    advisor = CanonicalUsage(input_tokens=5000, output_tokens=300, cache_read_tokens=20)
+    agent.client = SimpleNamespace(consume_reference_usage=lambda: (advisor, 0.25))
+    observed = []
+    agent.context_compressor = SimpleNamespace(
+        threshold_tokens=1000, _verify_compaction_cleared_threshold=True, update_from_response=observed.append)
+    outcome = record_response_usage(
+        agent, SimpleNamespace(usage=_usage(10, 5, 400)), messages=[{"role": "user", "content": "hi"}],
+        api_call_count=1, api_duration=0.2, compression_attempts=2, max_compression_attempts=3)
+    assert outcome.rearmed
+    assert observed[0]["total_tokens"] == 407
+    assert observed[0]["cache_read_tokens"] == 10
+    assert agent.session_total_tokens == 407 + advisor.total_tokens
+    assert agent.session_estimated_cost_usd >= 0.25
+
+
 def _line(agent, caplog, resp):
     from agent import turn_usage
     caplog.clear()

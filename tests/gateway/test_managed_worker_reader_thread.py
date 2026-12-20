@@ -3,14 +3,48 @@ parked (silent) workers as the pool has threads, an unrelated ``asyncio.to_threa
 and a cancelled read never leaves an orphaned reader that swallows the child's next frame."""
 import asyncio
 import concurrent.futures
+import io
 import subprocess
 import sys
+import threading
+from types import SimpleNamespace
 
 import pytest
 
 from tests.waiting import async_wait_until
 
 SILENT = 'import sys; sys.stdin.buffer.read()'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_waiting", [False, True])
+async def test_failed_control_write_ends_frame_wait(monkeypatch, already_waiting):
+    from gateway.session_managed_worker import AuthorityRefusal, ManagedWorker
+
+    reading, release = threading.Event(), threading.Event()
+    worker = ManagedWorker(SimpleNamespace(stdout=io.BytesIO(), stdin=io.BytesIO()))
+    worker.process.stdin.close()
+
+    def blocked_read():
+        reading.set()
+        release.wait(10)
+        return EOFError()
+
+    monkeypatch.setattr(worker, "_read_turn_frame", blocked_read)
+    worker.writer.start()
+    try:
+        if already_waiting:
+            waiting = asyncio.create_task(worker.next_frame(None, ack=5))
+            assert await asyncio.to_thread(reading.wait, 5)
+        worker.respond("approval", "prompt", True)
+        assert await asyncio.to_thread(worker.closed.wait, 5)
+        if not already_waiting:
+            waiting = asyncio.create_task(worker.next_frame(None, ack=5))
+        with pytest.raises(AuthorityRefusal, match="managed_worker_lost"):
+            await asyncio.wait_for(waiting, 3)
+    finally:
+        release.set()
+        await asyncio.to_thread(worker.release)
 
 
 def _parked(worker):

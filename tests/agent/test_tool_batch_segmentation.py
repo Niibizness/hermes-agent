@@ -29,6 +29,17 @@ from tools.results import BudgetConfig
 from tools.results import PERSISTED_OUTPUT_TAG
 
 
+def test_planner_reserves_task_paths_before_terminal_start(tmp_path, monkeypatch):
+    from agent.tool_executor import plan_tool_execution
+
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+    calls = [
+        _tc("write_file", json.dumps({"path": "report", "content": "new"})),
+        _tc("read_file", json.dumps({"path": str(tmp_path / "report")})),
+    ]
+    assert plan_tool_execution(None, calls, "fresh-task") == [("sequential", calls)]
+
+
 def _assert_budget_replaced(content: str) -> None:
     """The oversized result must have been replaced by budget enforcement.
 

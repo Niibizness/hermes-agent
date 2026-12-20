@@ -70,6 +70,32 @@ def _spool_files(home):
 
 
 class TestSpoolOnDrop:
+    def test_sustained_outage_bounds_replay_io_and_preserves_order(self, spool_home, monkeypatch):
+        from pathlib import Path
+
+        db = BrokenThenHealedDb()
+        store = _make_store(db)
+        store._TRANSCRIPT_APPEND_FAILURE_ESCALATION_THRESHOLD = 3
+        read, reads = Path.read_text, []
+        clock = time.monotonic()
+
+        def count(path, *args, **kwargs):
+            if path.parent == spool_home / "pending_messages":
+                reads.append(path)
+            return read(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", count)
+        monkeypatch.setattr(time, "monotonic", lambda: clock)
+        for i in range(30):
+            store.append_to_transcript("one", {"role": "user", "content": str(i)})
+        assert len(reads) < 10
+        assert len(_spool_files(spool_home)) == 30
+        db.broken = False
+        store.append_to_transcript("two", {"role": "user", "content": "other"})
+        clock += 60
+        store.append_to_transcript("one", {"role": "user", "content": "30"})
+        assert [row["content"] for row in db.rows] == ["other", *map(str, range(31))]
+
     def test_drop_spool_drain_roundtrip(self, spool_home, caplog, monkeypatch):
         # Small cap so the test stays fast.
         monkeypatch.setattr(SessionStore, "_MAX_PENDING_PER_SESSION", 5)
