@@ -119,6 +119,20 @@ describe('desktop filesystem facade', () => {
     expect(api.mock.calls[2][0]).not.toHaveProperty('timeoutMs')
   })
 
+  it('reads replay clips with the attachment budget on the owning filesystem', async () => {
+    $connection.set({ mode: 'local' } as never)
+    const attach = vi.fn(async () => 'data:video/mp4;base64,AAAA')
+    window.hermesDesktop.readFileDataUrlForAttach = attach
+    await readDesktopFileDataUrl('/movie.mp4', undefined, 'media-attach')
+    expect(attach).toHaveBeenCalledWith('/movie.mp4')
+    expect(readFileDataUrl).not.toHaveBeenCalled()
+    const scope = { owner: { connectionId: 'remote', profile: 'work' }, sessionId: 's' }
+    await readDesktopFileDataUrl('/movie.mp4', scope, 'media-attach')
+    expect(api).toHaveBeenCalledWith(expect.objectContaining({
+      ...scope.owner, path: '/api/fs/read-data-url?path=%2Fmovie.mp4&session_id=s&media_attach=true'
+    }))
+  })
+
   it('uses local Electron filesystem methods in local mode', async () => {
     $connection.set({ mode: 'local', profile: 'team-local' } as never)
 

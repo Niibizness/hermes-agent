@@ -19,6 +19,8 @@ export const enNotices = {
     }
   },
   promptNotices: {
+    rewindCommitted: 'History was rewound, but the replacement prompt could not be confirmed. Check the conversation before retrying.',
+    rewindUnconfirmed: 'Hermes could not confirm whether history was rewound. Check the conversation before retrying.',
     legacySendUnconfirmed:
       'This server could not confirm the earlier send of this message, so it may already have run. Check the conversation before sending it again.',
     restoredDraftAttachmentsDropped:

@@ -535,6 +535,24 @@ def test_fs_read_data_url_rejects_over_cap(client, tmp_path, monkeypatch):
     assert response.status_code == 413
 
 
+def test_clip_replay_uses_upload_limit_without_raising_preview_limit(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(web_server, "_FS_DATA_URL_MAX_BYTES", 3)
+    monkeypatch.setattr(file_routes, "CHAT_MEDIA_MAX_BYTES", 4)
+    clip = tmp_path / "movie.mp4"
+    clip.write_bytes(b"1234")
+    endpoint = "/api/fs/read-data-url"
+    assert client.get(endpoint, params={"path": str(clip)}).status_code == 413
+    params = {"path": str(clip), "media_attach": True}
+    replay = client.get(endpoint, params=params)
+    assert replay.status_code == 200
+    assert base64.b64decode(replay.json()["dataUrl"].split(",")[1]) == b"1234"
+    clip.write_bytes(b"12345")
+    assert client.get(endpoint, params=params).status_code == 413
+    other = tmp_path / "report.txt"
+    other.write_bytes(b"1234")
+    assert client.get(endpoint, params={"path": str(other), "media_attach": True}).status_code == 413
+
+
 def test_fs_download_streams_file_without_data_url_cap(client, tmp_path, monkeypatch):
     monkeypatch.setattr(web_server, "_FS_DATA_URL_MAX_BYTES", 3)
     target = tmp_path / "report with spaces.pdf"

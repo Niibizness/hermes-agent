@@ -19,6 +19,8 @@ export const deNotices = {
     }
   },
   promptNotices: {
+    rewindCommitted: 'Der Verlauf wurde zurückgesetzt, aber die neue Nachricht wurde nicht bestätigt. Prüfe den Chat vor einem erneuten Versuch.',
+    rewindUnconfirmed: 'Hermes konnte nicht bestätigen, ob der Verlauf zurückgesetzt wurde. Prüfe den Chat vor einem erneuten Versuch.',
     legacySendUnconfirmed:
       'Dieser Server konnte das frühere Senden dieser Nachricht nicht bestätigen; sie wurde möglicherweise bereits ausgeführt. Prüfe die Unterhaltung, bevor du sie erneut sendest.',
     restoredDraftAttachmentsDropped:

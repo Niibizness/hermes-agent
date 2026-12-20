@@ -28,7 +28,7 @@ import {
   canonicalSessionKey,
   openGatewaySocket,
   recordCanonicalOwner,
-  RewindCommittedError,
+  RewindRecoveryError,
   splitRewindSubmit
 } from './canonical-protocol'
 import { DialReadiness, GATEWAY_NOT_CONNECTED_MESSAGE, remainingRequestBudget } from './dial-readiness'
@@ -40,6 +40,16 @@ import {
   stopPin,
   USER_STOP
 } from './pending-stops'
+
+// A dispatched cut can outlive its reply. Attach failures and typed refusals keep their retry semantics.
+function isUnconfirmedRewind(method: string, params: Record<string, unknown>, error: unknown): boolean {
+  if (method !== 'session.rewind' || params.derived_target === true) {
+    return false
+  }
+  return error instanceof GatewayTransportError
+    ? error.kind !== 'not_connected' && error.kind !== 'unreachable'
+    : error instanceof DOMException && error.name === 'AbortError'
+}
 
 // Desktop startup fires a burst of read-only data calls (config, profiles,
 // model info/options, cron) the moment the backend passes readiness. On a
@@ -881,6 +891,9 @@ export class HermesGateway extends JsonRpcGatewayClient {
       return settled
     } catch (error) {
       this.protocol.failure(prepared, error)
+      if (isUnconfirmedRewind(method, params, error)) {
+        throw new RewindRecoveryError('unconfirmed', error)
+      }
       throw error
     } finally {
       finishAttachment()
@@ -1042,14 +1055,19 @@ export class HermesGateway extends JsonRpcGatewayClient {
           await this.request('session.rewind', rewind.rewind, remainingRequestBudget(deadline, signal), signal)
         }
 
+        let receipt: T & { voice_stopped?: boolean }
         try {
-          return await this.request<T>('prompt.submit', rewind.submit, remainingRequestBudget(deadline, signal), signal)
+          receipt = await this.request('prompt.submit', rewind.submit, remainingRequestBudget(deadline, signal), signal)
         } catch (error) {
           if (rewind.rewind) {
-            throw new RewindCommittedError(Number(rewind.rewind.target_message_id), error)
+            throw new RewindRecoveryError('committed', error)
           }
           throw error
         }
+        if (rewind.rewind && receipt?.voice_stopped === true) {
+          throw new RewindRecoveryError('committed', receipt)
+        }
+        return receipt
       })()
     }
 

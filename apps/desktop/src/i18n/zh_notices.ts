@@ -18,6 +18,8 @@ export const zhNotices = {
     }
   },
   promptNotices: {
+    rewindCommitted: '已回退历史记录，但无法确认新消息是否发送成功。请先检查对话再重试。',
+    rewindUnconfirmed: 'Hermes 无法确认历史记录是否已回退。请先检查对话再重试。',
     legacySendUnconfirmed: '此服务器无法确认这条消息之前的发送，它可能已经运行过。再次发送前请先查看对话。',
     restoredDraftAttachmentsDropped: '未发送消息中的附件没有恢复。发送前请重新添加。',
     mcpReloadDeferred: '此对话正忙：MCP 更改将在当前轮次结束并再次重新加载 MCP 后生效，或在重新打开对话时生效',

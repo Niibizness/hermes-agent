@@ -5,6 +5,8 @@
 
 import { randomUuid } from '@hermes/shared'
 
+import { translateNow } from '@/i18n/runtime'
+
 export const CANONICAL_GATEWAY_PROTOCOL = 'hermes-gateway-v1'
 
 /** Dial `/api/ws` or a sibling stream beside it. A local gateway's one-use ticket leaves the URL
@@ -162,14 +164,14 @@ function canonicalBotDelivery(params: Record<string, unknown>): Record<string, u
 const TRUNCATE_KEYS = ['confirm_truncate', 'confirm_empty_truncate', 'confirm_deep_truncate', 'truncate_before_row_id',
   'truncate_before_message_id', 'truncate_before_user_ordinal', 'rebind_survivor_row_ids']
 
-/** A replacement failure cannot be retried as a fresh cut or rolled back locally. */
-export class RewindCommittedError extends Error {
-  readonly rowId: number
+/** Neither outcome is safe to retry as a fresh cut or roll back locally. */
+export class RewindRecoveryError extends Error {
+  readonly outcome: 'committed' | 'unconfirmed'
 
-  constructor(rowId: number, cause: unknown) {
-    super('History was rewound, but the replacement prompt could not be confirmed. Check the conversation before retrying.', { cause })
-    this.name = 'RewindCommittedError'
-    this.rowId = rowId
+  constructor(outcome: RewindRecoveryError['outcome'], cause: unknown) {
+    super(translateNow(outcome === 'committed' ? 'promptNotices.rewindCommitted' : 'promptNotices.rewindUnconfirmed'), { cause })
+    this.name = 'RewindRecoveryError'
+    this.outcome = outcome
   }
 }
 

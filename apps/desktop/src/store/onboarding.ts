@@ -731,12 +731,15 @@ async function refreshProviders() {
   await providersRefreshPromise
 }
 
-export function requestDesktopOnboarding(reason = DEFAULT_ONBOARDING_REASON) {
+export function requestDesktopOnboarding(reason = DEFAULT_ONBOARDING_REASON, owner?: CredentialOwner) {
+  const targetScope = owner ? credentialScope(owner) : undefined
   // Not over first-run onboarding. The free account may still be in
   // the making, and a credential probe that fires meanwhile would drop the
   // provider picker over it; onboarding hands over to the picker
   // itself when the account fails.
-  afterOnboardingSurfaceClear(() => patch({ reason: reason.trim() || DEFAULT_ONBOARDING_REASON, requested: true }))
+  afterOnboardingSurfaceClear(() => patch({
+    reason: reason.trim() || DEFAULT_ONBOARDING_REASON, requested: true, targetScope
+  }))
 }
 
 /** Credential warning delivered passively (session create/activate/resume
@@ -750,12 +753,19 @@ const pendingCredentialWarnings = new Map<string, string>()
 
 type CredentialOwner = string | null | (OnboardingScope & { targetProfile?: string })
 
-function credentialOwnerKey(owner?: CredentialOwner) {
-  const route = owner && typeof owner === 'object' ? owner : undefined
-  const connection = route ? route.connectionId : activeGatewayConnectionId()
-  const profile = typeof owner === 'string' ? owner : route?.targetProfile || route?.profile || $activeGatewayProfile.get()
+function credentialScope(owner?: CredentialOwner): OnboardingScope {
+  // A bare profile identifies a profile-only socket even when a registry connection is in front.
+  if (typeof owner === 'string') {
+    return { connectionId: null, profile: owner }
+  }
+  return owner
+    ? { connectionId: owner.connectionId ?? null, profile: owner.targetProfile || owner.profile }
+    : { connectionId: activeGatewayConnectionId(), profile: $activeGatewayProfile.get() }
+}
 
-  return backendScopeKey(connection, profile)
+function credentialOwnerKey(owner?: CredentialOwner) {
+  const { connectionId, profile } = credentialScope(owner)
+  return backendScopeKey(connectionId, profile)
 }
 
 export function requestDesktopOnboardingForCredentialWarning(reason: null | string | undefined, owner?: CredentialOwner) {
@@ -943,6 +953,7 @@ export function dismissFirstRunOnboarding() {
   writeCachedSkipped(true)
   patch({
     firstRunSkipped: true,
+    targetScope: undefined,
     requested: false,
     manual: false,
     localEndpoint: false,

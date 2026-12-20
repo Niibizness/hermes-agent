@@ -2,11 +2,14 @@ import { act, cleanup, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { $composerAttachments, type ComposerAttachment } from '@/store/composer'
+import * as gateway from '@/store/gateway'
 
 import { actRender, Harness, type HarnessHandle } from './index-test-utils'
+import { captureSubmissionDestination } from './submission-destination'
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
   $composerAttachments.set([])
 })
 
@@ -46,7 +49,10 @@ it('keeps equal file ids independent when switching sessions during staging', as
   }))
 })
 
-it('joins each staged result after Send clones the files and empties the composer', async () => {
+it.each(['before', 'during'])('joins uploads completing %s synchronization after Send clears the composer', async timing => {
+  let grantLease!: () => void
+  const lease = new Promise<() => void>(resolve => { grantLease = () => resolve(() => undefined) })
+  const retain = vi.spyOn(gateway, 'retainGatewayForAgent').mockReturnValue(lease)
   let finish!: () => void
   let finishSecond!: () => void
   const staging = new Promise<void>(resolve => { finish = resolve })
@@ -60,7 +66,7 @@ it('joins each staged result after Send clones the files and empties the compose
       await staging
       return { attached: true, ref_text: '@file:staged/report.txt' } as never
     }
-    return {} as never
+    return { admission_id: params?.submission_id, status: 'started' } as never
   })
   let handle!: HarnessHandle
   $composerAttachments.set([
@@ -72,9 +78,17 @@ it('joins each staged result after Send clones the files and empties the compose
   )
   await waitFor(() => expect(requestGateway).toHaveBeenCalledTimes(2))
   const attachments = $composerAttachments.get().map(item => ({ ...item }))
+  const destination = { ...captureSubmissionDestination(null, requestGateway), owner: { connectionId: 'local', profile: 'work' } }
   act(() => $composerAttachments.set([]))
   await act(async () => {
-    const sending = handle.submitTextRaw('here you go', { attachments })
+    const sending = handle.submitTextRaw('here you go', { attachments, destination })
+    await waitFor(() => expect(retain).toHaveBeenCalled())
+    if (timing === 'before') {
+      finish()
+      finishSecond()
+      await new Promise(resolve => setTimeout(resolve, 0))
+    }
+    grantLease()
     await new Promise(resolve => setTimeout(resolve, 0))
     finishSecond()
     await new Promise(resolve => setTimeout(resolve, 0))

@@ -13,6 +13,8 @@ export interface NoticeTranslations {
   }
 
   promptNotices: {
+    rewindCommitted: string
+    rewindUnconfirmed: string
     /** An explicit retry of a send whose identityless (legacy) acknowledgement was lost. */
     legacySendUnconfirmed: string
     /** An interrupted send restored as a draft: its attachments did not outlive the page. */

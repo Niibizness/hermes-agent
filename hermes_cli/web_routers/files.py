@@ -1647,21 +1647,28 @@ def _is_html_preview_target(requested: str, resolved_target) -> bool:
     return _fs_preview_type_path(requested, resolved_target).suffix.lower() in {".html", ".htm"}
 
 
+def _data_url_limit(requested: str, target: str | Path, media_attach: bool) -> int:
+    from hermes_cli.web_server import _FS_DATA_URL_MAX_BYTES
+
+    if media_attach:
+        from agent.media_input import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS
+
+        if PurePath(target).suffix.lower() in AUDIO_EXTENSIONS | VIDEO_EXTENSIONS:
+            return CHAT_MEDIA_MAX_BYTES
+    return _FS_HTML_DATA_URL_MAX_BYTES if _is_html_preview_target(requested, target) else _FS_DATA_URL_MAX_BYTES
+
+
 @router.get("/api/fs/read-data-url")
 async def fs_read_data_url(
     path: str, request: Request, profile: Optional[str] = None, session_id: Optional[str] = None,
+    media_attach: bool = False,
 ):
-    from hermes_cli.web_server import _FS_DATA_URL_MAX_BYTES
     session = await _fs_owned_session(session_id, profile)
     backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
     if backend is not None:
         try:
             target, _size = await asyncio.to_thread(_remote_download_target, backend, path)
-            max_bytes = (
-                _FS_HTML_DATA_URL_MAX_BYTES
-                if _is_html_preview_target(path, target)
-                else _FS_DATA_URL_MAX_BYTES
-            )
+            max_bytes = _data_url_limit(path, target, media_attach)
             data, _size, target = await asyncio.to_thread(backend.read_bytes, target, max_bytes=max_bytes)
         except Exception as exc:
             _raise_fs_backend_error(exc)
@@ -1673,11 +1680,7 @@ async def fs_read_data_url(
     if not await asyncio.to_thread(_is_host_file, str(target), profile):
         await asyncio.to_thread(_hosted_fs_read_guard, target, request)
     target, st, stamp = await asyncio.to_thread(_fs_regular_file_with_stamp, target, _fs_profile_home(profile))
-    effective_max = (
-        _FS_HTML_DATA_URL_MAX_BYTES
-        if _is_html_preview_target(path, target)
-        else _FS_DATA_URL_MAX_BYTES
-    )
+    effective_max = _data_url_limit(path, target, media_attach)
     if st.st_size > effective_max:
         raise HTTPException(status_code=413, detail="File too large")
     # A transcript image is read again on every remount. The browser keeps the body in its own

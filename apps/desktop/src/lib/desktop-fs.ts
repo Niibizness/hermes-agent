@@ -306,11 +306,17 @@ export async function createRemoteDir(path: string, scope?: DesktopFsSessionScop
   return result.path || path
 }
 
-export async function readDesktopFileDataUrl(path: string, scope?: DesktopFsSessionScope): Promise<string> {
+export async function readDesktopFileDataUrl(
+  path: string, scope?: DesktopFsSessionScope, purpose: 'preview' | 'media-attach' = 'preview'
+): Promise<string> {
   const route = fsRoute(scope)
+  const media = purpose === 'media-attach'
 
   if (readsThisMachine(route)) {
-    const result = await bridge().readFileDataUrl(path)
+    const desktop = bridge()
+    const result = media && desktop.readFileDataUrlForAttach
+      ? await desktop.readFileDataUrlForAttach(path)
+      : await desktop.readFileDataUrl(path)
 
     if (isReadFileErrorResult(result)) {
       throwForReadErrorResult(result)
@@ -320,7 +326,7 @@ export async function readDesktopFileDataUrl(path: string, scope?: DesktopFsSess
   }
 
   const result = await remoteFsApi<string | { dataUrl?: string }>(
-    fsPath('read-data-url', path, route.sessionId),
+    fsPath('read-data-url', path, route.sessionId) + (media ? '&media_attach=true' : ''),
     undefined,
     route.owner
   )

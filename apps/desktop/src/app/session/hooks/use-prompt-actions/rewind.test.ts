@@ -1117,6 +1117,7 @@ describe('failed-turn notice retry payload', () => {
     const request = vi.fn(async () => ({ status: 'streaming' }))
     await runRewindSubmit(request as never, 'session', plan.text, undefined, undefined, false,
       undefined, undefined, undefined, undefined, false, plan.submissionId, plan.attachmentRefs, plan.mediaClips)
+    expect(readDesktopFileDataUrl).toHaveBeenCalledWith('/srv/movie.mp4', expect.objectContaining({ sessionId: 'session' }), 'media-attach')
     expect(vi.mocked(hermesApi).mock.calls.map(([args]) => args.path)).toEqual([
       '/api/chat/media-upload', '/api/chat/media-upload'
     ])

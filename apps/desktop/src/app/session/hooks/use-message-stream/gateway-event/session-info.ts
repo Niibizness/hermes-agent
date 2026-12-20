@@ -552,7 +552,9 @@ function reconcileCredentialWarning({ deps, event, payload, sessionId }: Gateway
   if (event.profile || foreground) {
     requestDesktopOnboardingForCredentialWarning(
       payload?.credential_warning,
-      sessionInfoApprovalOwner(sessionId, event.connectionId, event.profile || deps.activeGatewayProfile)
+      event.profile && !event.connectionId
+        ? event.profile
+        : sessionInfoApprovalOwner(sessionId, event.connectionId, event.profile || deps.activeGatewayProfile)
     )
   }
 }

@@ -19,6 +19,8 @@ export const frNotices = {
     }
   },
   promptNotices: {
+    rewindCommitted: 'L’historique a été restauré, mais l’envoi du nouveau message n’a pas été confirmé. Vérifiez la conversation avant de réessayer.',
+    rewindUnconfirmed: 'Hermes n’a pas pu confirmer la restauration de l’historique. Vérifiez la conversation avant de réessayer.',
     legacySendUnconfirmed:
       "Ce serveur n'a pas pu confirmer l'envoi précédent de ce message ; il a peut-être déjà été exécuté. Vérifiez la conversation avant de le renvoyer.",
     restoredDraftAttachmentsDropped:

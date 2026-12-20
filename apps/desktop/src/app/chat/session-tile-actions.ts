@@ -12,7 +12,7 @@ import type { AppendMessage, ThreadMessage } from '@assistant-ui/react'
 import { isUndeliveredCorrectionRefusal } from '@hermes/shared'
 import { useCallback, useMemo, useRef } from 'react'
 
-import { RewindCommittedError } from '@/api/canonical-protocol'
+import { RewindRecoveryError } from '@/api/canonical-protocol'
 import type { ClientSessionState } from '@/app/types'
 import type { WorkspaceMode } from '@/contrib/types'
 import { useI18n } from '@/i18n'
@@ -62,6 +62,7 @@ import {
   planRestore,
   rebindSurvivorRowIds,
   revalidateEditPlan,
+  type RewindSnapshot,
   runRewindSubmit,
   sealAcceptedCorrection,
   type SurvivorUserRowIds
@@ -630,9 +631,9 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
     [update]
   )
 
-  const settleFailedRewind = useCallback(async (messages: ChatMessage[], error: unknown) => {
-    update(state => failedRewindState(state, messages, error))
-    if (error instanceof RewindCommittedError) {
+  const settleFailedRewind = useCallback(async (snapshot: RewindSnapshot, error: unknown) => {
+    update(state => failedRewindState(state, snapshot, error))
+    if (error instanceof RewindRecoveryError) {
       await sessionTileDelegate()?.resumeTile(storedIdRef.current, { authoritativeSnapshot: true })
     }
   }, [update])
@@ -684,7 +685,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
           )
         )
       } catch (err) {
-        await settleFailedRewind(messages, err)
+        await settleFailedRewind({ messages, cutIndex: plan.userIndex }, err)
 
         if (!isDeepTruncateRefusal(err) || plan.confirmDeepTruncate) {
           notifyError(err, copy.regenerateFailed)
@@ -739,6 +740,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
           )
         )
       } catch (err) {
+        let snapshot = { messages, cutIndex: plan.sourceIndex }
         // Same stale-target hazard as the primary chat's restore (#107593): a
         // tile's cached durable row ids go stale after optimistic sends, resume
         // drift, or session.branch remapping, and the gateway refuses with 4018.
@@ -762,6 +764,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
             })
 
             if (retryPlan.truncateMessageId || retryPlan.truncateRowId !== undefined) {
+              snapshot = { messages: freshMessages, cutIndex: retryPlan.sourceIndex }
               update(state => applyRewindOptimistic(state, retryPlan.sourceIndex, undefined, retryPlan.submissionId))
               applySurvivorRowIds(
                 await submitRewind(
@@ -782,14 +785,14 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
               return
             }
           } catch (retryError) {
-            if (retryError instanceof RewindCommittedError) {
-              await settleFailedRewind(messages, retryError)
+            if (retryError instanceof RewindRecoveryError) {
+              await settleFailedRewind(snapshot, retryError)
               throw retryError
             }
           }
         }
 
-        await settleFailedRewind(messages, err)
+        await settleFailedRewind(snapshot, err)
         throw err
       }
     },
@@ -851,7 +854,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
           )
         )
       } catch (err) {
-        await settleFailedRewind(messages, err)
+        await settleFailedRewind({ messages, cutIndex: plan.sourceIndex }, err)
 
         if (!isDeepTruncateRefusal(err) || plan.confirmDeepTruncate) {
           notifyError(err, copy.editFailed)

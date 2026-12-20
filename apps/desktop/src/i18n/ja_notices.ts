@@ -19,6 +19,8 @@ export const jaNotices = {
     }
   },
   promptNotices: {
+    rewindCommitted: '履歴を巻き戻しましたが、変更後のメッセージの送信を確認できませんでした。再試行する前に会話を確認してください。',
+    rewindUnconfirmed: '履歴が巻き戻されたかどうかを確認できませんでした。再試行する前に会話を確認してください。',
     legacySendUnconfirmed:
       'このサーバーはこのメッセージの前回の送信を確認できなかったため、すでに実行された可能性があります。再送信する前に会話を確認してください。',
     restoredDraftAttachmentsDropped:

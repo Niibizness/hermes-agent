@@ -9,7 +9,7 @@ import { HermesGateway } from './client'
 // admission is known. The attached /retry therefore sends a plain submit and never a rewind.
 const IMAGE = { path: '/tmp/a.png', mime: 'image/png' }
 
-async function wire(params: Record<string, unknown>, refuseSubmit: boolean) {
+async function wire(params: Record<string, unknown>, outcome: 'admit' | 'refuse' | 'drop' | 'stale' | 'voice') {
   const wsPackage = 'ws'
   const { WebSocketServer } = await import(wsPackage)
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
@@ -34,10 +34,19 @@ async function wire(params: Record<string, unknown>, refuseSubmit: boolean) {
       }
 
       if (frame.method === 'session.mutate') {
+        if (outcome === 'drop') {
+          return socket.terminate()
+        }
+        if (outcome === 'stale') {
+          return reply({ error: { code: 4018, message: 'stale target', data: { reason: 'stale_target' } } })
+        }
         return reply({ result: { session_id: 's', revision: 5, rewound_count: 2 } })
       }
 
-      if (refuseSubmit) {
+      if (outcome === 'voice') {
+        return reply({ result: { voice_stopped: true } })
+      }
+      if (outcome === 'refuse') {
         return reply({ error: { code: 4009, message: 'admission refused', data: { reason: 'attachment_rejected' } } })
       }
 
@@ -53,12 +62,12 @@ async function wire(params: Record<string, unknown>, refuseSubmit: boolean) {
     const address = server.address() as { port: number }
     await client.connect(`ws://127.0.0.1:${address.port}/api/ws?native_dial=fixture&ticket=one-use`)
     let failure: unknown
-    const outcome = await client.request('prompt.submit', params).then(() => 'admitted', error => {
+    const admission = await client.request('prompt.submit', params).then(() => 'admitted', error => {
       failure = error
       return 'refused'
     })
 
-    return { failure, outcome, methods: sent.map(frame => frame.method).filter(name => name !== 'session.resume'), sent }
+    return { failure, outcome: admission, methods: sent.map(frame => frame.method).filter(name => name !== 'session.resume'), sent }
   } finally {
     client.close()
 
@@ -71,7 +80,7 @@ async function wire(params: Record<string, unknown>, refuseSubmit: boolean) {
 }
 
 test('the attached /retry resend reaches the owner as one plain submit: never a rewind', async () => {
-  const run = await wire({ session_id: 's', submission_id: 'r1', text: 'second question', attachments: [IMAGE] }, false)
+  const run = await wire({ session_id: 's', submission_id: 'r1', text: 'second question', attachments: [IMAGE] }, 'admit')
 
   expect(run.outcome).toBe('admitted')
   expect(run.methods).toEqual(['prompt.submit'])
@@ -81,7 +90,7 @@ test('the attached /retry resend reaches the owner as one plain submit: never a 
 })
 
 test('a refused attached /retry admission destroyed nothing on the owner', async () => {
-  const run = await wire({ session_id: 's', submission_id: 'r2', text: 'second question', attachments: [IMAGE] }, true)
+  const run = await wire({ session_id: 's', submission_id: 'r2', text: 'second question', attachments: [IMAGE] }, 'refuse')
 
   expect(run.outcome).toBe('refused')
   expect(run.methods).toEqual(['prompt.submit'])
@@ -92,10 +101,32 @@ test('a refused attached /retry admission destroyed nothing on the owner', async
 test('a truncating canonical submit is not atomic: the rewind lands before a refused admission', async () => {
   const run = await wire(
     { session_id: 's', submission_id: 'r3', text: 'again', attachments: [IMAGE], confirm_truncate: true, truncate_before_row_id: 9 },
-    true
+    'refuse'
   )
 
   expect(run.outcome).toBe('refused')
   expect(run.methods).toEqual(['session.mutate', 'prompt.submit'])
-  expect(run.failure).toMatchObject({ name: 'RewindCommittedError', cause: expect.any(Error) })
+  expect(run.failure).toMatchObject({ outcome: 'committed', cause: expect.any(Error) })
+})
+
+const replacement = { session_id: 's', submission_id: 'r4', text: 'again', truncate_before_row_id: 9 }
+
+test('a lost mutation reply requires recovery without submitting a replacement or repeating the cut', async () => {
+  const run = await wire(replacement, 'drop')
+  expect(run.methods).toEqual(['session.mutate'])
+  expect(run.failure).toMatchObject({ outcome: 'unconfirmed', cause: { kind: 'disconnected' } })
+})
+
+test('a refused cut keeps its original error for stale-target handling', async () => {
+  const run = await wire(replacement, 'stale')
+  expect(run.methods).toEqual(['session.mutate'])
+  expect(run.failure).toMatchObject({ code: 4018 })
+})
+
+test('stopping voice after the cut did not admit a replacement', async () => {
+  const run = await wire(replacement, 'voice')
+  expect(run.methods).toEqual(['session.mutate', 'prompt.submit'])
+  expect(run.failure).toMatchObject({ outcome: 'committed' })
+  const plain = await wire({ session_id: 's', text: 'stop', submission_id: 'voice' }, 'voice')
+  expect(plain.failure).toBeUndefined()
 })

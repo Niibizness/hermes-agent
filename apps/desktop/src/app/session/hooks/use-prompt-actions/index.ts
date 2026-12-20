@@ -4,7 +4,7 @@ import { stripAnsi } from '@hermes/shared/ansi'
 import { useStore } from '@nanostores/react'
 import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
 
-import { RewindCommittedError } from '@/api/canonical-protocol'
+import { RewindRecoveryError } from '@/api/canonical-protocol'
 import { type ResolvedOwner, transcribeAudio } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { attachmentPathNeedsUpload } from '@/lib/attachment-upload-policy'
@@ -80,6 +80,7 @@ import {
   planRestore,
   rebindSurvivorRowIds,
   retryKeepsDeepConfirm,
+  type RewindSnapshot,
   runRewindSubmit,
   sealAcceptedCorrection,
   type SurvivorUserRowIds
@@ -464,6 +465,10 @@ export function usePromptActions({
   )
 
   const eagerUploadInFlight = useRef(new Map<string, Promise<ComposerAttachment>>())
+  const captureEagerUploads = useCallback(
+    () => eagerUploadInFlight.current.size ? new Map(eagerUploadInFlight.current) : undefined,
+    []
+  )
 
   const syncAttachmentsForSubmit = useCallback(
     async (
@@ -471,6 +476,7 @@ export function usePromptActions({
       attachments: ComposerAttachment[],
       options: {
         updateComposerAttachments?: boolean
+        eagerUploads?: ReadonlyMap<string, Promise<ComposerAttachment>>
         storedSessionId?: string | null
         requestGateway?: GatewayRequest
       } = {}
@@ -516,13 +522,9 @@ export function usePromptActions({
         liveSessionId = recoveredId
       }
 
-      // Send cleared the composer. Capture every task before awaiting the first:
-      // a later file can finish and leave the map while an earlier one uploads.
-      const uploads = attachments.map(original => ({
-        original,
-        inFlight: eagerUploadInFlight.current.get(uploadKey(sessionId, original))
-      }))
-      for (const { original, inFlight } of uploads) {
+      const uploads = options.eagerUploads ?? captureEagerUploads()
+      for (const original of attachments) {
+        const inFlight = uploads?.get(uploadKey(sessionId, original))
         const attachment = inFlight ? await inFlight : original
 
         // Already-synced or pathless refs (terminal, url, etc.) pass through.
@@ -571,7 +573,7 @@ export function usePromptActions({
 
       return { attachments: synced, sessionId: liveSessionId }
     },
-    [activeSessionIdRef, requestGateway, runtimeIdByStoredSessionIdRef, selectedStoredSessionIdRef, updateSessionState]
+    [activeSessionIdRef, captureEagerUploads, requestGateway, runtimeIdByStoredSessionIdRef, selectedStoredSessionIdRef, updateSessionState]
   )
 
   // Stage a freshly dropped file as soon as it lands (when a session already
@@ -655,6 +657,7 @@ export function usePromptActions({
   const submitPromptText = useSubmitPrompt({
     activeSessionIdRef,
     busyRef,
+    captureEagerUploads,
     copy,
     createBackendSessionForSend,
     getRoutedStoredSessionId,
@@ -1238,11 +1241,11 @@ export function usePromptActions({
   )
 
   const settleFailedRewind = useCallback(
-    async (sessionId: string, messages: ChatMessage[], error: unknown) => {
+    async (sessionId: string, snapshot: RewindSnapshot, error: unknown) => {
       const storedId = $sessionStates.get()[sessionId]?.storedSessionId ??
         (activeSessionIdRef.current === sessionId ? selectedStoredSessionIdRef.current : null)
       const runtimeId = (storedId && runtimeIdByStoredSessionIdRef.current.get(storedId)) || sessionId
-      updateSessionState(runtimeId, current => failedRewindState(current, messages, error))
+      updateSessionState(runtimeId, current => failedRewindState(current, snapshot, error))
       if (activeSessionIdRef.current !== runtimeId) {
         return
       }
@@ -1251,7 +1254,7 @@ export function usePromptActions({
       setBusy(false)
       setAwaitingResponse(false)
 
-      if (error instanceof RewindCommittedError && storedId && storedId === selectedStoredSessionIdRef.current) {
+      if (error instanceof RewindRecoveryError && storedId && storedId === selectedStoredSessionIdRef.current) {
         const owner = knownOwnerForSession(runtimeId)
         await resumeStoredSession(storedId, true, owner && typeof owner === 'object' ? owner : undefined, {
           authoritativeSnapshot: true
@@ -1320,7 +1323,7 @@ export function usePromptActions({
 
         applySurvivorRowIds(sessionId, survivorRowIds)
       } catch (err) {
-        await settleFailedRewind(sessionId, messages, err)
+        await settleFailedRewind(sessionId, { messages, cutIndex: plan.userIndex }, err)
 
         if (!isDeepTruncateRefusal(err) || plan.confirmDeepTruncate) {
           notifyError(err, copy.regenerateFailed)
@@ -1412,6 +1415,7 @@ export function usePromptActions({
         applySurvivorRowIds(sessionId, survivorRowIds)
       } catch (err) {
         let surfaced: unknown = err
+        let snapshot = { messages, cutIndex: plan.sourceIndex }
 
         // A restore target can be addressed by a cached durable row id that
         // went stale after optimistic sends, resume drift, or session.branch
@@ -1439,6 +1443,7 @@ export function usePromptActions({
             })
 
             if (retryPlan.truncateMessageId || retryPlan.truncateRowId !== undefined) {
+              snapshot = { messages: refreshed, cutIndex: retryPlan.sourceIndex }
               updateSessionState(sessionId, state =>
                 applyRewindOptimistic({ ...state, messages: refreshed }, retryPlan.sourceIndex, undefined, retryPlan.submissionId)
               )
@@ -1466,7 +1471,7 @@ export function usePromptActions({
           }
         }
 
-        await settleFailedRewind(sessionId, messages, surfaced)
+        await settleFailedRewind(sessionId, snapshot, surfaced)
         throw surfaced
       }
     },
@@ -1518,8 +1523,9 @@ export function usePromptActions({
       edited: AppendMessage,
       plan: EditPlan & { confirmDeepTruncate: boolean },
       messages: ChatMessage[]
-    ): Promise<'done' | { surfaced?: unknown; surfacedConfirmed?: boolean; unavailable: boolean }> => {
+    ): Promise<'done' | { surfaced?: unknown; surfacedConfirmed?: boolean; unavailable: boolean; snapshot: RewindSnapshot }> => {
       let surfacedConfirmed: boolean | undefined
+      let snapshot = { messages, cutIndex: plan.sourceIndex }
 
       try {
         const storedId = selectedStoredSessionIdRef.current
@@ -1531,7 +1537,7 @@ export function usePromptActions({
         // The resume can rebind the runtime (or the user switched away meanwhile): surface that as
         // unavailable rather than drop the edit.
         if (activeSessionIdRef.current !== sessionId) {
-          return { unavailable: true }
+          return { unavailable: true, snapshot }
         }
 
         // A refresh that keeps the same later turns keeps the user's answer; one that reveals more
@@ -1541,7 +1547,7 @@ export function usePromptActions({
         const first = planEdit(refreshed, edited)
 
         if (!first || first.isFailedTurn) {
-          return { unavailable: true }
+          return { unavailable: true, snapshot }
         }
 
         const planned = await planEditAfterConfirm({
@@ -1572,6 +1578,7 @@ export function usePromptActions({
         }
 
         const { messages: target, plan: retryPlan } = planned
+        snapshot = { messages: target, cutIndex: retryPlan.sourceIndex }
         surfacedConfirmed = retryPlan.confirmDeepTruncate
         updateSessionState(sessionId, state =>
           applyRewindOptimistic({ ...state, messages: target }, retryPlan.sourceIndex, retryPlan.editedMessage, retryPlan.submissionId)
@@ -1598,6 +1605,7 @@ export function usePromptActions({
       } catch (retryErr) {
         return {
           surfaced: retryErr,
+          snapshot,
           surfacedConfirmed,
           unavailable: isCompressedAwayError(retryErr) || isStaleTargetError(retryErr)
         }
@@ -1692,6 +1700,7 @@ export function usePromptActions({
         applySurvivorRowIds(sessionId, survivorRowIds)
       } catch (err) {
         let surfaced: unknown = err
+        let snapshot = { messages, cutIndex: plan.sourceIndex }
         let unavailable = isCompressedAwayError(err)
         // Whether the submit that produced *surfaced* carried a deep-cut confirm.
         let surfacedConfirmed = plan.confirmDeepTruncate
@@ -1705,6 +1714,7 @@ export function usePromptActions({
           }
 
           unavailable = retried.unavailable
+          snapshot = retried.snapshot
 
           if (retried.surfaced !== undefined) {
             surfaced = retried.surfaced
@@ -1715,7 +1725,7 @@ export function usePromptActions({
           }
         }
 
-        await settleFailedRewind(sessionId, messages, surfaced)
+        await settleFailedRewind(sessionId, snapshot, surfaced)
 
         if (!isDeepTruncateRefusal(surfaced) || surfacedConfirmed) {
           notifyError(surfaced, unavailable ? copy.editTurnUnavailable : copy.editFailed)

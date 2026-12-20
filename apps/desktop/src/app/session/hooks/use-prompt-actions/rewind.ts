@@ -12,7 +12,7 @@
 import type { AppendMessage, ThreadMessage } from '@assistant-ui/react'
 import { JsonRpcGatewayError, randomUuid } from '@hermes/shared'
 
-import { RewindCommittedError } from '@/api/canonical-protocol'
+import { RewindRecoveryError } from '@/api/canonical-protocol'
 import { agentOnlyNoteFor } from '@/app/chat/composer/contrib'
 import type { ClientSessionState, ImageAttachResponse } from '@/app/types'
 import { unquoteReferenceValue } from '@/components/assistant-ui/reference-kinds'
@@ -64,9 +64,13 @@ type RequestGateway = <T = unknown>(method: string, params?: Record<string, unkn
  */
 export type SurvivorUserRowIds = readonly (null | number)[] | Map<number, null | number>
 
-/** While a fresh snapshot is pending, show only the prefix the owner kept. */
-export function failedRewindState(state: ClientSessionState, messages: ChatMessage[], error: unknown): ClientSessionState {
-  const cut = error instanceof RewindCommittedError ? messages.findIndex(message => message.rowId === error.rowId) : null
+export interface RewindSnapshot {
+  messages: ChatMessage[]
+  cutIndex: number
+}
+
+/** A history lookup may have resolved a row ID that was never on the bubble. */
+export function failedRewindState(state: ClientSessionState, { messages, cutIndex }: RewindSnapshot, error: unknown): ClientSessionState {
   return {
     ...state,
     busy: false,
@@ -74,7 +78,7 @@ export function failedRewindState(state: ClientSessionState, messages: ChatMessa
     turnLive: false,
     turnStartedAt: null,
     pendingBranchGroup: null,
-    messages: cut === null ? messages : messages.slice(0, Math.max(0, cut))
+    messages: error instanceof RewindRecoveryError ? messages.slice(0, cutIndex) : messages
   }
 }
 
@@ -350,13 +354,10 @@ async function uploadRetryMedia(
   const images = paths.map(path => ({ path, kind: 'image' as const, local: localPaths.has(path) }))
   for (const { path, kind, local } of [...images, ...clips]) {
     const label = path.split(/[\\/]/).pop() || path
-    // A remote canonical owner stages bytes over HTTP: read through the session's
-    // own FS route (local bridge or `/api/fs/read-data-url`) instead of assuming
-    // this client can see the path. A dropped file whose upload never staged it is
-    // on this machine: read it here first.
-    const dataUrl = local
-      ? await readDesktopFileDataUrlLocalFirst(path)
-      : await readDesktopFileDataUrl(path, { owner, sessionId })
+    // Unstaged clips belong to this machine. Let the uploader use its local attach reader.
+    const dataUrl = kind === 'image'
+      ? local ? await readDesktopFileDataUrlLocalFirst(path) : await readDesktopFileDataUrl(path, { owner, sessionId })
+      : local ? undefined : await readDesktopFileDataUrl(path, { owner, sessionId }, 'media-attach')
     const attachment: ComposerAttachment = { id: `retry-${kind}:${path}`, kind, label, path }
     const staged = await uploadServerOwnedImage(attachment, destination, path, label, sessionId, kind !== 'image', dataUrl)
 

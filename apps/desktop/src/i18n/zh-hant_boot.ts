@@ -91,6 +91,8 @@ export const zhHantBoot = {
     }
   },
   promptNotices: {
+    rewindCommitted: '已回溯歷史記錄，但無法確認新訊息是否傳送成功。請先檢查對話再重試。',
+    rewindUnconfirmed: 'Hermes 無法確認歷史記錄是否已回溯。請先檢查對話再重試。',
     legacySendUnconfirmed: '此伺服器無法確認這則訊息先前的傳送，它可能已經執行過。再次傳送前請先查看對話。',
     restoredDraftAttachmentsDropped: '未傳送訊息中的附件沒有還原。傳送前請重新附加。',
     mcpReloadDeferred: '此對話正忙：MCP 變更會在目前輪次結束並再次重新載入 MCP 後生效，或在重新開啟對話時生效',

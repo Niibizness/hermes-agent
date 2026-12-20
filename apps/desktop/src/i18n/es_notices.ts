@@ -19,6 +19,8 @@ export const esNotices = {
     }
   },
   promptNotices: {
+    rewindCommitted: 'Se rebobinó el historial, pero no se pudo confirmar el envío del nuevo mensaje. Revisa la conversación antes de volver a intentarlo.',
+    rewindUnconfirmed: 'Hermes no pudo confirmar si se rebobinó el historial. Revisa la conversación antes de volver a intentarlo.',
     legacySendUnconfirmed:
       'Este servidor no pudo confirmar el envío anterior de este mensaje, así que es posible que ya se haya ejecutado. Revisa la conversación antes de volver a enviarlo.',
     restoredDraftAttachmentsDropped:

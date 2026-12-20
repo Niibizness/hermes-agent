@@ -107,10 +107,16 @@ export interface SubmitPromptDeps {
   runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>>
   resumeStoredSession: (storedSessionId: string) => Promise<void> | void
   selectedStoredSessionIdRef: MutableRefObject<string | null>
+  captureEagerUploads?: () => ReadonlyMap<string, Promise<ComposerAttachment>> | undefined
   syncAttachmentsForSubmit: (
     sessionId: string,
     attachments: ComposerAttachment[],
-    options?: { updateComposerAttachments?: boolean; storedSessionId?: string | null; requestGateway?: GatewayRequest }
+    options?: {
+      eagerUploads?: ReadonlyMap<string, Promise<ComposerAttachment>>
+      updateComposerAttachments?: boolean
+      storedSessionId?: string | null
+      requestGateway?: GatewayRequest
+    }
   ) => Promise<StagedAttachments>
   updateSessionState: (
     sessionId: string,
@@ -572,6 +578,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
   const {
     activeSessionIdRef,
     busyRef,
+    captureEagerUploads,
     copy,
     createBackendSessionForSend,
     getRoutedStoredSessionId,
@@ -602,6 +609,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         Boolean(a)
       )
 
+      // The composer may already be clear and eager tasks can retire during session recovery or the staging lease.
+      const eagerUploads = captureEagerUploads?.()
       const titlePreview = firstTitlePreview(attachments)
 
       // Freeze `@terminal:` chips into transport text before send. Queue drains
@@ -804,7 +813,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       if (!options?.fromQueue) {
         const warning = consumePendingCredentialWarning(captured.owner)
         if (warning) {
-          requestDesktopOnboarding(warning)
+          requestDesktopOnboarding(warning, captured.owner)
           return false
         }
       }
@@ -1365,6 +1374,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           settleCreatedView('publish') // Uploads wait; a held new-chat view goes up first.
           releaseStaging = await retainForStaging(destination.owner)
           attachResult = await syncAttachmentsForSubmit(sessionId, attachments, {
+            eagerUploads,
             updateComposerAttachments: usingComposerAttachments,
             storedSessionId: targetStoredSessionId,
             requestGateway
@@ -1732,6 +1742,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
     [
       activeSessionIdRef,
       busyRef,
+      captureEagerUploads,
       copy,
       createBackendSessionForSend,
       getRoutedStoredSessionId,
