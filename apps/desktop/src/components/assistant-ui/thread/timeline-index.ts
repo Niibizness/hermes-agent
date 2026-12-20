@@ -104,32 +104,9 @@ export function fetchTimelineIndex(id: string, scope: ProfileScope, beyondRowId?
   return request
 }
 
-/**
- * The mark before the anchor, in the index's own order: compaction leaves row ids out of display
- * order (a protected head copied into a newer segment sorts above older middle prompts). An anchor
- * the loaded marks don't list yet falls back to the greatest smaller id.
- */
-function promptBefore(entries: readonly TimelineEntry[], rowId: number): number | null {
-  const at = entries.findIndex(entry => entry.rowId === rowId)
-
-  if (at >= 0) {
-    return entries.slice(0, at).findLast(entry => entry.rowId !== undefined)?.rowId ?? null
-  }
-
-  let previous: number | null = null
-
-  for (const entry of entries) {
-    if (entry.rowId !== undefined && entry.rowId < rowId) {
-      previous = entry.rowId
-    }
-  }
-
-  return previous
-}
-
-/** Whether the loaded marks reach the anchor, i.e. `promptBefore` is its neighbour. */
+/** Compaction can put a higher-numbered copied head before the requested prompt. */
 const marksReach = (entries: readonly TimelineEntry[], rowId: number) =>
-  entries.some(entry => entry.rowId !== undefined && entry.rowId >= rowId)
+  entries.some(entry => entry.rowId === rowId)
 
 export interface WindowMarks {
   /** The last of the window's user rows that the index lists as a prompt. */
@@ -190,22 +167,15 @@ export async function previousPromptRowId(
     return null
   }
 
-  let previous: number | null = null
-  let known = -1
-
   for (let page = 0; page < MAX_INDEX_PAGES_PER_LOOKUP; page++) {
     const index = await fetchTimelineIndex(id, scope, rowId)
+    const at = index.entries.findIndex(entry => entry.rowId === rowId)
 
-    previous = promptBefore(index.entries, rowId)
-
-    // A complete index that gained nothing cannot name the anchor (an unpersisted
-    // or non-prompt row); stop rather than re-read the tail page.
-    if (previous === null || marksReach(index.entries, rowId) || (index.complete && index.entries.length === known)) {
-      return previous
+    if (at >= 0 || index.complete) {
+      return at > 0 ? (index.entries[at - 1].rowId ?? null) : null
     }
-
-    known = index.entries.length
   }
 
-  return previous
+  // A partial index cannot prove adjacency. The next lookup resumes at its cursor.
+  return null
 }

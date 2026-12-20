@@ -7,12 +7,13 @@ import type { ChatMessage } from '@/lib/chat-messages'
 import { TIMELINE_REVEAL_EVENT, type TimelineRevealRequest } from './timeline-data'
 
 const view = { $messages: atom<ChatMessage[]>([]) }
+let indexed: { id: string; rowId: number; preview: string }[] | undefined
 
 vi.mock('@/app/chat/session-view', () => ({ useSessionView: () => view }))
 vi.mock('@/components/pane-shell/pane-visibility', () => ({ usePaneVisible: () => true }))
 vi.mock('@/lib/haptics', () => ({ triggerHaptic: () => {} }))
 vi.mock('./use-timeline-history', () => ({
-  useTimelineHistory: () => ({ entries: undefined, complete: true, failed: false, loadMore: async () => {} })
+  useTimelineHistory: () => ({ entries: indexed, complete: true, failed: false, loadMore: async () => {} })
 }))
 vi.mock('@assistant-ui/react', () => ({
   useAui: () => ({ thread: () => ({ getState: () => ({ messages: [] }) }) }),
@@ -45,6 +46,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  indexed = undefined
   cleanup()
   window.document.body.innerHTML = ''
   vi.unstubAllGlobals()
@@ -79,6 +81,16 @@ function mount(count: number) {
 }
 
 describe('timeline jump marker', () => {
+  it('merges an indexed prompt when submit binds its row without changing its id', () => {
+    const { host } = mount(12)
+    indexed = [{ id: 'history:42', rowId: 42, preview: 'prompt 11' }]
+    act(() => {
+      view.$messages.set(view.$messages.get().map(m => m.id === 'u11' ? { ...m, rowId: 42 } : m))
+    })
+    expect(host.querySelector('[data-timeline-id]')?.getAttribute('data-timeline-id')).toBe('u11')
+    expect(host.querySelectorAll('[data-timeline-id]')).toHaveLength(12)
+  })
+
   it('keeps the marker for a jump that replaced a pending one', async () => {
     const { host, requests, viewport } = mount(12)
     const [first, second] = [...host.querySelectorAll<HTMLButtonElement>('[data-timeline-id]')]

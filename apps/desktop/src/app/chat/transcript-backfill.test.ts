@@ -307,6 +307,16 @@ describe('mergeNewerTranscriptPage', () => {
 })
 
 describe('graftRefreshedTailOntoBackfill', () => {
+  it('keeps copied head prompts ahead of lower-numbered middle rows across refreshes', () => {
+    const held = [chat('a', 9), chat('b', 11), chat('c', 5)]
+    const page = [chat('fresh-c', 5), chat('d', 14)]
+    const merged = graftRefreshedTailOntoBackfill(page, held)
+    expect(merged).toEqual([...held.slice(0, 2), ...page])
+    expect(graftRefreshedTailOntoBackfill(page, merged)).toEqual(merged)
+    expect(graftRefreshedTailOntoBackfill([chat('middle', 4), ...page], held).map(m => m.rowId))
+      .toEqual([9, 11, 4, 5, 14])
+  })
+
   it('keeps the backfilled prefix when the refreshed tail anchors inside it', () => {
     const previous = [chat('a', 1), chat('b', 2), chat('c', 3)]
     const refreshed = [chat('b', 2), chat('c', 3), chat('d', 4)]
@@ -377,6 +387,13 @@ describe('graftRefreshedTailOntoBackfill', () => {
 })
 
 describe('extendRefreshPageToOverlap', () => {
+  it('continues past lower-numbered middle rows to reach a copied head', async () => {
+    const older = vi.fn().mockResolvedValueOnce([chat('c', 5)]).mockResolvedValueOnce([chat('b', 11)])
+    const held = [chat('a', 9), chat('b', 11)]
+    const page = await extendRefreshPageToOverlap([chat('d', 14)], held, older)
+    expect(page.map(m => m.rowId)).toEqual([11, 5, 14])
+  })
+
   it('reads older pages until a long refresh shares a durable row with the rendered transcript', async () => {
     const previous = [chat('earlier', 1), chat('prompt', 2), chat('reply', 3)]
     const readOlderPage = vi.fn().mockResolvedValueOnce([chat('reply-refetched', 3), chat('tool-fold', 4)])

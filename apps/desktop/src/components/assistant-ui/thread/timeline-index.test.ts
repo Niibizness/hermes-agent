@@ -19,6 +19,20 @@ const page = (id = 1, more = false) => ({
 })
 
 describe('timeline metadata index', () => {
+  it('continues past a copied head until the actual anchor arrives', async () => {
+    api.mockResolvedValueOnce(page(90, true)).mockResolvedValueOnce(page(3, true)).mockResolvedValueOnce(page(5))
+    const { previousPromptRowId } = await import('./timeline-index')
+    expect(await previousPromptRowId('rotated', 'default', 5)).toBe(3)
+    expect(api).toHaveBeenCalledTimes(3)
+  })
+
+  it('does not guess a predecessor for an absent anchor after the index ends', async () => {
+    api.mockResolvedValueOnce(page(3))
+    const { previousPromptRowId } = await import('./timeline-index')
+    expect(await previousPromptRowId('unlisted', 'default', 5)).toBeNull()
+    expect(api).toHaveBeenCalledTimes(1)
+  })
+
   it('fetches one lightweight page and coalesces concurrent callers', async () => {
     api.mockResolvedValue(page(1, true))
     const { fetchTimelineIndex } = await import('./timeline-index')
@@ -99,7 +113,7 @@ describe('timeline metadata index', () => {
     expect(api).toHaveBeenCalledTimes(2)
     // A session whose index never completes nor covers the anchor: the lookup
     // stops at its per-lookup ceiling instead of walking the whole session.
-    expect(await previousPromptRowId('endless', 'default', 99_999)).toBe(1)
+    expect(await previousPromptRowId('endless', 'default', 99_999)).toBeNull()
     expect(api).toHaveBeenCalledTimes(5)
   })
 

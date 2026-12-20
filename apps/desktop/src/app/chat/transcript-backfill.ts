@@ -461,6 +461,29 @@ interface StoredRowSlot {
   leading: ChatMessage[]
 }
 
+/** Fresh rows define the order of shared anchors. Keep each held-only run
+ *  immediately before its next anchor, including copied heads after rotation.
+ *  Only break ties between two unanchored runs by id on an unrotated timeline. */
+function mergedRowOrder(held: number[], page: number[]): number[] {
+  const increasing = (rows: number[]) => rows.every((id, i) => !i || rows[i - 1] < id)
+  const ordered = increasing(held) && increasing(page)
+  const positions = new Map(page.map((id, i) => [id, i]))
+  const result: number[] = []
+  let cursor = 0
+
+  for (const id of held) {
+    const anchor = positions.get(id)
+    while (cursor < page.length && (anchor !== undefined ? cursor <= anchor : ordered && page[cursor] < id)) {
+      result.push(page[cursor++])
+    }
+    if (anchor === undefined) {
+      result.push(id)
+    }
+  }
+
+  return result.concat(page.slice(cursor))
+}
+
 /** A running turn has no receipt yet. When the page stores its send, drop that live prompt and
  *  everything trailing it from the grafted window so the pending-turn reconcilers every caller
  *  runs next see the same boundary as the short-chat path and re-attach live streams and queued
@@ -502,21 +525,18 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
   }
 
   const pageNewest = Math.max(...refreshedBySource.keys())
-
-  const newestShared = Math.max(
-    ...previous.flatMap(message => transcriptRowIds(message).filter(rowId => refreshedBySource.has(rowId)))
-  )
+  const lastShared = cut.window.findLastIndex(message => transcriptRowIds(message).some(id => refreshedBySource.has(id)))
 
   // The overlap check above can pass on a live copy the boundary swap put in
   // the page, which the raw page does not hold. With no row both sides really
   // share there is no gap to prove, so nothing is dropped.
-  const noLongerStored = (message: ChatMessage): boolean => {
+  const noLongerStored = (message: ChatMessage, index: number): boolean => {
     const rowIds = transcriptRowIds(message)
 
     return (
-      Number.isFinite(newestShared) &&
+      lastShared >= 0 && index > lastShared &&
       rowIds.length > 0 &&
-      rowIds.every(rowId => rowId > newestShared && rowId < pageNewest)
+      rowIds.every(rowId => rowId < pageNewest)
     )
   }
 
@@ -588,16 +608,18 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
   }
 
   const rawPreviousTrailing = place(
-    cut.window.filter(message => !anchorNotice(message) && !noLongerStored(message)),
+    cut.window.filter((message, index) => !anchorNotice(message) && !noLongerStored(message, index)),
     false
   )
 
+  const heldOrder = [...byRowId.keys()]
   const freshRows = dropPageRowsOfStoppedTurns(previous, dropPageFoldsCutByTheBoundary(previous, cut.page))
   const refreshedTrailing = place(freshRows, true)
 
-  const stored = [...byRowId.entries()]
-    .sort((left, right) => left[0] - right[0])
-    .flatMap(([rowId, { leading, message }]) => [...leading, ...(anchored.get(rowId) ?? []), message])
+  const stored = mergedRowOrder(heldOrder, [...durableRowIds(freshRows)]).flatMap(rowId => {
+    const { leading, message } = byRowId.get(rowId)!
+    return [...leading, ...(anchored.get(rowId) ?? []), message]
+  })
 
   const previousTrailing = withoutLiveTurnsThePageStores(rawPreviousTrailing, [...stored, ...refreshedTrailing])
 
@@ -620,15 +642,11 @@ export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], pre
 
   const anchor = firstDurable === undefined ? -1 : previous.findIndex(message => message.rowId === firstDurable.rowId)
 
-  const anchorRowId = firstDurable?.rowId
-
-  // A hit on the first row, or a hit after a prefix whose stored ids are all
-  // earlier, is the backfill anchor. A hit further down on a row that was
-  // glued on late is not: the prefix is newer than the match.
+  // A late-glued row can precede rows the page itself puts after it. Only
+  // the displayed overlap proves that conflict, since compaction renumbers rows.
   const prefixIsEarlier =
     anchor > 0 &&
-    anchorRowId !== undefined &&
-    previous.slice(0, anchor).every(message => message.rowId === undefined || message.rowId < anchorRowId)
+    previous.slice(0, anchor).every(message => message.rowId === undefined || !refreshedRowIds.has(message.rowId))
 
   if (anchor === 0) {
     return retainCompletedTurnTools(refreshedTail, previous)
@@ -700,8 +718,7 @@ export function olderPageReader(
  * that page entirely, putting its first durable row after the rendered
  * transcript. Read a small, bounded number of older pages until one shares a
  * durable row, so graftRefreshedTailOntoBackfill can retain the live prefix.
- * Stored ids only grow, so once a page reaches below the oldest rendered id
- * no older page can overlap.
+ * A copied head may have higher ids than every intervening page.
  */
 export async function extendRefreshPageToOverlap(
   refreshedTail: ChatMessage[],
@@ -726,7 +743,6 @@ export async function extendRefreshPageToOverlap(
     return refreshedTail
   }
 
-  const oldestPrevious = Math.min(...previousRowIds)
   let extended = refreshedTail
 
   for (let page = 0; page < REFRESH_OVERLAP_PAGE_LIMIT; page += 1) {
@@ -747,10 +763,6 @@ export async function extendRefreshPageToOverlap(
 
     if (sharesPrevious(older)) {
       return extended
-    }
-
-    if (older.some(message => message.rowId !== undefined && message.rowId < oldestPrevious)) {
-      return refreshedTail
     }
   }
 

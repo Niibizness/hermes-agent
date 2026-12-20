@@ -78,7 +78,9 @@ export function sameTimelineEntries(a: readonly TimelineEntry[], b: readonly Tim
     return false
   }
 
-  return a.every((entry, index) => entry.id === b[index].id && entry.preview === b[index].preview)
+  return a.every(
+    (entry, index) => entry.id === b[index].id && entry.rowId === b[index].rowId && entry.preview === b[index].preview
+  )
 }
 
 /** Last user prompt at/above the viewport top (with slack); else first rendered. */

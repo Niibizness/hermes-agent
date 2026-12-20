@@ -52,18 +52,18 @@ const ActiveThreadTimeline: FC = () => {
   auiRef.current = aui
 
   // The store contains older prompts even when the runtime/DOM only paints a tail.
-  // Read text only when user IDs change, never for assistant streaming deltas.
+  // Submit binds a durable row without changing the optimistic prompt id.
   const storeIds = useStoreSelector(view.$messages, messages =>
     messages
       .filter(m => m.role === 'user')
-      .map(m => m.id)
+      .map(m => `${m.id}\t${m.rowId ?? ''}`)
       .join('\n')
   )
 
   const runtimeIds = useAuiState(s =>
     s.thread.messages
       .filter(m => m.role === 'user')
-      .map(m => m.id)
+      .map(m => `${m.id}\t${m.metadata?.custom?.rowId ?? ''}`)
       .join('\n')
   )
 
@@ -80,7 +80,12 @@ const ActiveThreadTimeline: FC = () => {
           .thread()
           .getState()
           .messages.filter(m => m.role === 'user')
-          .map(m => ({ id: m.id, role: m.role, text: messageContentText(m.content) }))
+          .map(m => ({
+            id: m.id,
+            rowId: typeof m.metadata?.custom?.rowId === 'number' ? m.metadata.custom.rowId : undefined,
+            role: m.role,
+            text: messageContentText(m.content)
+          }))
 
     const next = deriveTimelineEntries(rows)
 
