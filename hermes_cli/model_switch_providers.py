@@ -549,12 +549,13 @@ def _aws_live_or_curated_ids(slug: str, curated: dict, *fallback_keys: str,
         return _first_curated(curated, fallback_keys or (slug,)) or []
 
 
-def _nous_picker_model_ids(curated: dict, force_fresh_nous_tier: bool, *, non_blocking: bool = False) -> list:
+def _nous_picker_model_ids(curated: dict, force_fresh_nous_tier: bool, *, non_blocking: bool = False,
+                           declared=(), incomplete: set[str] | None = None) -> list:
     """Nous serves a huge live catalog; the picker shows ONLY the curated agentic list, augmented
     with the Portal's free/paid recommendations and paid-tier sale models, then narrowed by org
     policy. Mirrors ``_model_flow_nous`` so GUI pickers match the CLI. A failed
     recommendation fetch still yields a policy-filtered curated list."""
-    model_ids = curated.get("nous", [])
+    model_ids = list(dict.fromkeys([*declared, *curated.get("nous", [])]))
     try:
         from hermes_cli.models_pricing import get_pricing_for_provider, nous_policy_allowed_ids
         from hermes_cli.models import (
@@ -593,9 +594,15 @@ def _nous_picker_model_ids(curated: dict, force_fresh_nous_tier: bool, *, non_bl
     try:
         from hermes_cli.models_pricing import nous_policy_allowed_ids, restrict_to_nous_policy
         allowed = nous_policy_allowed_ids(cached_only=non_blocking)
+        if non_blocking and allowed == set():
+            if incomplete is not None:
+                incomplete.add("nous")
+            return []
         model_ids = restrict_to_nous_policy(model_ids, allowed, rescue_empty=True)
     except Exception:
         logger.debug("Nous model policy filter failed", exc_info=True)
+        if non_blocking:
+            return []
     try:
         # Window plans: the plan's featured picks lead the list. Plan shape only (it rarely changes), so
         # the last snapshot at any age answers — a long-running gateway's 60s cache has usually lapsed
@@ -1064,6 +1071,8 @@ def _lap_overlay_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
             continue
         if b.offer_reauth(hermes_slug, pid) or not _overlay_has_creds(b, pid, hermes_slug, overlay):
             continue
+        configured = user_providers.get(hermes_slug) or user_providers.get(pid) if isinstance(user_providers, dict) else None
+        declared = _declared_model_ids(configured.get("models")) if isinstance(configured, dict) else []
         if hermes_slug == "openai-codex":
             # Live OAuth-backed discovery so Pro-only Codex slugs not in the static catalog
             # appear; falls back to curated when unreachable (or not yet cached on the read path).
@@ -1078,15 +1087,15 @@ def _lap_overlay_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
             tier_row = _free_tier_nous_row({"name": get_label(hermes_slug), "models": []})
             real_account = tier_row is not None and not tier_row["models"]
             model_ids = _nous_picker_model_ids(
-                b.curated, b.force_fresh_nous_tier, non_blocking=b.non_blocking_catalogs) if real_account else []
+                b.curated, b.force_fresh_nous_tier, non_blocking=b.non_blocking_catalogs,
+                declared=declared, incomplete=b.incomplete_catalogs) if real_account else []
         else:
             model_ids = _live_or_curated_ids(hermes_slug, b.curated, hermes_slug, pid,
                                              non_blocking=b.non_blocking_catalogs, incomplete=b.incomplete_catalogs)
         # A providers.<overlay>.models block extends the row exactly as it does for built-in rows
         # (section 1); section 3 never emits it because this row owns the slug (#27989).
-        configured = user_providers.get(hermes_slug) or user_providers.get(pid) if isinstance(user_providers, dict) else None
-        if isinstance(configured, dict):
-            model_ids = list(dict.fromkeys([*_declared_model_ids(configured.get("models")), *model_ids]))
+        if declared and hermes_slug != "nous":
+            model_ids = list(dict.fromkeys([*declared, *model_ids]))
         b.add_builtin_row(
             hermes_slug, get_label(hermes_slug), b.current_provider in (hermes_slug, pid), model_ids, "hermes")
         b.seen_slugs.add(pid.lower())
@@ -1355,7 +1364,7 @@ def _build_curated_lists(current_provider: str, current_base_url: str, current_m
         if not curated.get(_pp.name) and (rows := list(_pp.static_models or _pp.fallback_models)):
             curated[_pp.name] = rows
     # Remote manifest so new Portal models surface without a release; in-repo snapshot fallback.
-    curated["nous"] = get_curated_nous_model_ids()
+    curated["nous"] = get_curated_nous_model_ids(non_blocking=True) if non_blocking else get_curated_nous_model_ids()
     if "ollama-cloud" not in curated:
         from hermes_cli.models import fetch_ollama_cloud_models
         # Read path: cache only; the row's own SWR refresh (cached_provider_model_ids) warms it.
@@ -1477,6 +1486,20 @@ def list_authenticated_providers(
     return _finalize_picker_rows(b.results, user_providers, current_model)
 
 
+def _can_offer_current_model(row: dict, current_model: str) -> bool:
+    from hermes_cli.model_retirement import model_retirement
+    from hermes_cli.models import _model_requires_account_discovery
+
+    slug = row.get("slug")
+    if _model_requires_account_discovery(slug, current_model) or model_retirement(str(slug or ""), current_model):
+        return False
+    if slug == "nous":
+        from hermes_cli.models_pricing import nous_policy_allowed_ids, restrict_to_nous_policy
+        allowed = nous_policy_allowed_ids(cached_only=True)
+        return allowed is None or bool(allowed and restrict_to_nous_policy([current_model], allowed))
+    return True
+
+
 def _finalize_picker_rows(results: list, user_providers, current_model: str) -> list:
     """Post-passes: drop ``providers.<name>.enabled: false`` rows, inject the current model, sort."""
     # The enabled post-filter covers built-in rows (sections 1-2) that bypass the per-section
@@ -1503,14 +1526,7 @@ def _finalize_picker_rows(results: list, user_providers, current_model: str) -> 
             if not row.get("is_current") or row.get("native_catalog_empty") or row.get("reauth_required"):
                 continue
             models = row.get("models") or []
-            if current_model not in models:
-                from hermes_cli.model_retirement import model_retirement
-                from hermes_cli.models import _model_requires_account_discovery
-
-                # A retired saved model is not re-offered; a live catalog that lists it still does.
-                if (_model_requires_account_discovery(row.get("slug"), current_model)
-                        or model_retirement(str(row.get("slug") or ""), current_model)):
-                    break
+            if current_model not in models and _can_offer_current_model(row, current_model):
                 row["models"] = [current_model, *models]
                 row["total_models"] = row.get("total_models", len(models)) + 1
             break

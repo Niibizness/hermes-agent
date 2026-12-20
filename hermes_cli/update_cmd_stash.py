@@ -500,7 +500,7 @@ def _warn_orphaned_update_autostashes(git_cmd: list[str], cwd: Path) -> int:
             print(f"    {selector}  ({_AUTOSTASH_NAME_PREFIX}{stamp})")
         print("  These hold local changes stashed by earlier updates and never")
         print("  restored. Review with: git stash show -p <entry>")
-        print("  Restore with: git stash apply <entry>   Discard with: git stash drop <entry>")
+        print("  Restore with: git stash apply --index <entry>   Discard with: git stash drop <entry>")
         return len(stale)
     except Exception as exc:
         logger.debug("Autostash age check failed: %s", exc)
@@ -581,7 +581,7 @@ def _park_stashed_changes(stash_ref: str) -> None:
     print()
     print("ℹ️  Local changes were stashed before updating and were NOT re-applied (--keep-stash).")
     print(f"  Stash ref: {stash_ref}")
-    print(f"  Restore manually with: git stash apply {stash_ref}")
+    print(f"  Restore manually with: git stash apply --index {stash_ref}")
     _record_stash_disposition("parked", stash_ref, "--keep-stash", chosen=True)
 
 
@@ -654,6 +654,22 @@ def _restore_is_non_runtime(git_cmd: list[str], cwd: Path, stash_ref: str) -> bo
     return True
 
 
+def _safe_restore_target(git_cmd, cwd: Path, path: str) -> bool:
+    """Git diff misses ignored files recreated after a staged deletion, even dangling links."""
+    try:
+        (cwd / path).lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    # A directory would make even a literal pathspec recursive. Any other occupant
+    # must be tracked for the preceding worktree comparison to cover its contents.
+    if (cwd / path).is_dir():
+        return False
+    indexed = _git_quiet(git_cmd, ["ls-files", "--error-unmatch", *_pathspec([path])], cwd)
+    return indexed is not None and indexed.returncode == 0
+
+
 def _undo_restored_paths(git_cmd, cwd: Path, ref: str, preexisting: set[str], *, conflicts=()) -> bool:
     """Undo only files still matching the stash. Merged or subsequently edited paths stay put."""
     from hermes_cli.update_cmd import _git_untracked_paths
@@ -668,16 +684,13 @@ def _undo_restored_paths(git_cmd, cwd: Path, ref: str, preexisting: set[str], *,
         return False
     for path in sorted(tracked - current - preexisting):
         spec = _pathspec([path])
-        # A file turned directory would make even a literal pathspec recursive.
-        if (cwd / path).is_dir():
-            continue
         if path in conflicts:
             # ort records the exact conflict markers it wrote. Older Git may lack this tree.
             matches = ok("diff", "--quiet", "AUTO_MERGE", *spec)
         else:
             matches = (ok("diff", "--cached", "--quiet", f"{ref}^2", *spec)
                        and ok("diff", "--quiet", ref, *spec))
-        if matches:
+        if matches and _safe_restore_target(git_cmd, cwd, path):
             ok("restore", "--source=HEAD", "--staged", "--worktree", *spec)
 
     added = current - preexisting
@@ -719,7 +732,7 @@ def _reject_unsafe_stash_restore(
     print("  Platform connectivity alone does not mean the agent can execute turns.")
     print(f"  Your local changes remain preserved in stash: {stash_ref}")
     print(f"  Inspect them with: git stash show --stat {stash_ref}")
-    print(f"  Restore manually after fixing them: git stash apply {stash_ref}")
+    print(f"  Restore manually after fixing them: git stash apply --index {stash_ref}")
     _clear_pending_autostash()  # named right above, and the update fails
     _record_stop("stash_restore_rejected")
     raise SystemExit(1)
@@ -745,7 +758,7 @@ def _confirm_restore(stash_ref: str, input_fn) -> bool:
         return True
     print("Skipped restoring local changes.")
     print("Your changes are still preserved in git stash.")
-    print(f"Restore manually with: git stash apply {stash_ref}")
+    print(f"Restore manually with: git stash apply --index {stash_ref}")
     return False
 
 
@@ -832,7 +845,7 @@ def _restore_stashed_changes(
     preexisting_untracked = _git_untracked_paths(git_cmd, cwd)
     if preexisting_untracked is None:
         print("  The stash was not restored because its cleanup baseline is unknown.")
-        print(f"  Restore manually with: git stash apply {stash_ref}")
+        print(f"  Restore manually with: git stash apply --index {stash_ref}")
         _record_stash_disposition("parked", stash_ref, "untracked baseline unknown")
         return False
     clean_import_failures = _critical_module_import_failures(cwd, report_runtime_errors=True)

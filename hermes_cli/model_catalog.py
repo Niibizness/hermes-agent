@@ -367,7 +367,7 @@ def _in_process_catalog() -> dict[str, Any] | None:
     return None
 
 
-def get_catalog(*, force_refresh: bool = False) -> dict[str, Any]:
+def get_catalog(*, force_refresh: bool = False, non_blocking: bool = False) -> dict[str, Any]:
     """Parsed model catalog manifest, or ``{}`` on failure — never raises, so the CLI works offline
     (callers treat a missing provider/model as "use the in-repo fallback")."""
     cfg = _load_catalog_config()
@@ -384,11 +384,13 @@ def get_catalog(*, force_refresh: bool = False) -> dict[str, Any]:
         if not disk_fresh:
             # Stale-while-revalidate: serve the expired disk copy now and revalidate off-thread so the
             # /model picker (which calls this on every open) never blocks on the manifest fetch.
-            # Only a cold cache (no disk copy at all) still blocks.
             _spawn_catalog_swr_refresh(cfg["url"])
         return _remember(copy.body, copy.mtime)
 
     if not force_refresh and copy is None and _backing_off("manifest", cfg["url"]):
+        return {}
+    if non_blocking and not force_refresh:
+        _spawn_catalog_swr_refresh(cfg["url"])
         return {}
     outcome = _revalidate(cfg["url"], DEFAULT_FETCH_TIMEOUT, copy)
     if (new_copy := _read_disk_cache()) is not None:
@@ -426,7 +428,10 @@ def refresh_catalogs() -> bool:
     return bool(get_catalog(force_refresh=True))
 
 
-def _fetch_provider_override(provider: str) -> dict[str, Any] | None:
+_override_cache: dict[tuple[Path, str], dict[str, Any]] = {}
+
+
+def _fetch_provider_override(provider: str, *, non_blocking: bool = False) -> dict[str, Any] | None:
     """If ``model_catalog.providers.<name>.url`` is set, fetch that instead."""
     cfg = _load_catalog_config()
     if not cfg["enabled"]:
@@ -442,9 +447,22 @@ def _fetch_provider_override(provider: str) -> dict[str, Any] | None:
     override_url = override_url.strip()
     if _backing_off("override", override_url):
         return None
-    outcome = _fetch_manifest(override_url, DEFAULT_FETCH_TIMEOUT)
-    _note_fetch_result("override", override_url, isinstance(outcome, Changed))
-    return outcome.body if isinstance(outcome, Changed) else None
+    key = (_cache_path(), override_url)
+
+    def refresh() -> None:
+        outcome = _fetch_manifest(override_url, DEFAULT_FETCH_TIMEOUT)
+        _note_fetch_result("override", override_url, isinstance(outcome, Changed))
+        if isinstance(outcome, Changed):
+            _override_cache[key] = outcome.body
+        else:
+            _override_cache.pop(key, None)
+
+    if non_blocking:
+        from hermes_cli.models import _spawn_swr_refresh
+        _spawn_swr_refresh(f"catalog-override:{provider}", refresh)
+    else:
+        refresh()
+    return _override_cache.get(key)
 
 
 def _block_of(manifest: dict[str, Any] | None, provider: str) -> dict[str, Any] | None:
@@ -452,9 +470,10 @@ def _block_of(manifest: dict[str, Any] | None, provider: str) -> dict[str, Any] 
     return block if isinstance(block, dict) else None
 
 
-def _get_provider_block(provider: str) -> dict[str, Any] | None:
+def _get_provider_block(provider: str, *, non_blocking: bool = False) -> dict[str, Any] | None:
     """Return the provider's manifest block, respecting per-provider overrides."""
-    return _block_of(_fetch_provider_override(provider), provider) or _block_of(get_catalog(), provider)
+    override = _fetch_provider_override(provider, non_blocking=non_blocking)
+    return _block_of(override, provider) or _block_of(get_catalog(non_blocking=non_blocking), provider)
 
 
 def _block_ids(block: dict[str, Any] | None) -> list[tuple[str, dict[str, Any]]]:
@@ -469,9 +488,10 @@ def get_curated_openrouter_models() -> list[tuple[str, str]] | None:
     return [(mid, str(m.get("description") or "")) for mid, m in rows] or None
 
 
-def get_curated_nous_models() -> list[str] | None:
+def get_curated_nous_models(*, non_blocking: bool = False) -> list[str] | None:
     """Nous Portal's curated model ids from the manifest."""
-    return [mid for mid, _ in _block_ids(_get_provider_block("nous"))] or None
+    block = _get_provider_block("nous", non_blocking=non_blocking)
+    return [mid for mid, _ in _block_ids(block)] or None
 
 
 def _default_model_from_block(block: dict[str, Any] | None) -> str | None:
@@ -523,6 +543,7 @@ def reset_cache() -> None:
     global _catalog_cache, _catalog_cache_source_mtime, _catalog_cache_source_path
     with _fetch_retry_lock:
         _fetch_retry_after.clear()
+    _override_cache.clear()
     _catalog_cache = None
     _catalog_cache_source_mtime = 0.0
     _catalog_cache_source_path = ""

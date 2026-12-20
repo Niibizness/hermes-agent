@@ -428,7 +428,8 @@ def nous_policy_allowed_ids(*, force_refresh: bool = False, cached_only: bool = 
     """The Nous model ids the caller's org may reach (keys of an authenticated ``GET /v1/models``,
     which omits policy-blocked rows), or ``None`` to not filter: no policy (or a token too old to
     say), an anonymous read (unfiltered catalog), or an empty read (a fetch failure, not an org
-    that may reach nothing)."""
+    that may reach nothing). A cache-only lookup returns an empty set while a known policy
+    awaits its authenticated catalog, distinct from an unrestricted account."""
     try:
         from hermes_cli.nous_account import nous_policy_present
 
@@ -445,8 +446,8 @@ def nous_policy_allowed_ids(*, force_refresh: bool = False, cached_only: bool = 
         key = (get_provider_auth_state("nous") or {}).get("agent_key")
         cache_key = _pricing_provider_cache_keys.get((_pricing_profile_key(), "nous"))
         if not key or not cache_key or not cache_key.endswith(_pricing_auth_fingerprint(key)):
-            return None
-        return set(_cached_catalog(cache_key) or {}) or None
+            return set()
+        return set(_cached_catalog(cache_key) or {})
     api_key, base_url = _resolve_nous_pricing_credentials()
     if not api_key or not base_url:
         return None

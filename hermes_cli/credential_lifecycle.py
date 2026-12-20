@@ -9,7 +9,8 @@ provider credential should route through :func:`save_provider_env_credential` /
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from typing import Any, Dict, List
 
 __all__ = [
@@ -81,30 +82,34 @@ def _prune_env_pool_entries(env_var: str) -> list[str]:
     return pruned
 
 
-def _scrub_config_yaml_mirrors(old_value: str, new_value: str | None) -> list[str]:
-    """Reconcile config.yaml api_key mirrors holding ``old_value``; return dotted paths touched.
+@contextmanager
+def _edit_config_yaml_mirrors(old_value: str | None, new_value: str | None) -> Iterator[list[str]]:
+    """Lock before the .env mutation so a lock failure leaves the old value available for retry.
 
     Value-matched on purpose: only an entry holding the SAME credential that just changed in
     ``.env`` is touched. ``new_value=None`` removes the field. Operates on the RAW user config
     so defaults are never baked into the user's file.
     """
     from hermes_cli.config_backend import config_exists
-    if not old_value:
-        return []
+    if not old_value or old_value == new_value:
+        yield []
+        return
     from hermes_cli.config import atomic_config_replace, get_config_path, user_config_edit
 
     config_path = get_config_path()
     if not config_exists(config_path):
-        return []
+        yield []
+        return
     with ExitStack() as stack:
         try:
             user_config = stack.enter_context(user_config_edit(config_path))
-        except (OSError, RuntimeError):
-            return []  # unreadable config: leave it alone, as before
+        except RuntimeError:  # strict read refused an unreadable document
+            yield []
+            return
         touched = _update_mirrors(user_config, old_value, new_value)
+        yield touched
         if touched:
             atomic_config_replace(config_path, user_config)
-        return touched
 
 
 def _update_mirrors(user_config: dict, old_value: str, new_value: str | None) -> list[str]:
@@ -189,11 +194,8 @@ def save_provider_env_credential(env_var: str, value: str) -> dict[str, Any]:
     # scrub below would still move the new value into config.yaml.
     require_env_writable(env_var, "set")
     old_value = load_env().get(env_var)
-    save_env_value(env_var, value)
-
-    config_updates: list[str] = []
-    if value and old_value and old_value != value:
-        config_updates = _scrub_config_yaml_mirrors(old_value, value)
+    with _edit_config_yaml_mirrors(old_value if value else None, value) as config_updates:
+        save_env_value(env_var, value)
 
     # A prior removal may have suppressed this env source; a fresh save is an explicit re-add.
     providers = _providers_for_env_var(env_var)
@@ -214,9 +216,9 @@ def remove_provider_env_credential(env_var: str) -> dict[str, Any]:
     # Before the pool prune and mirror scrub: a refused remove must not strip the other stores.
     require_env_writable(env_var, "remove")
     old_value = load_env().get(env_var)
-    removed_from_env = remove_env_value(env_var)
+    with _edit_config_yaml_mirrors(old_value, None) as config_scrubbed:
+        removed_from_env = remove_env_value(env_var)
     refs = purge_env_credential_references(env_var)
-    config_scrubbed = _scrub_config_yaml_mirrors(old_value, None) if old_value else []
 
     return {
         "ok": True,

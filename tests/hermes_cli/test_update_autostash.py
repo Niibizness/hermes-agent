@@ -147,7 +147,7 @@ def test_restore_validates_real_stash_and_each_import(probe_root, monkeypatch, c
         assert git(tmp_path, 'stash', 'list')
         output = capsys.readouterr().out
         assert message in output and 'gateway was not restarted' in output
-        assert f'git stash apply {ref}' in output
+        assert f'git stash apply --index {ref}' in output
 
 
 def test_restore_without_python_is_not_judged_by_install_state_imports(probe_root, monkeypatch):
@@ -211,7 +211,7 @@ def test_unreadable_stash_prompt_keeps_work(tmp_path, monkeypatch, capsys, error
         raise error
     monkeypatch.setattr('builtins.input', unreadable)
     assert hermes_main._restore_stashed_changes(['git'], tmp_path, 'stash@{0}', prompt_user=True) is False
-    assert 'git stash apply stash@{0}' in capsys.readouterr().out
+    assert 'git stash apply --index stash@{0}' in capsys.readouterr().out
 
 
 def test_unreadable_upstream_prompt_does_not_add_remote(tmp_path, monkeypatch):
@@ -387,7 +387,7 @@ def test_restore_stays_parked_when_untracked_baseline_is_unknown(
     assert restored is False
     output = capsys.readouterr().out
     assert "cleanup baseline is unknown" in output
-    assert "git stash apply stash@{0}" in output
+    assert "git stash apply --index stash@{0}" in output
 
 
 
@@ -688,6 +688,29 @@ def test_rejected_restore_keeps_concurrent_edits(tmp_path, monkeypatch, edit):
         assert not (tmp_path / "notes.md").exists()
     else:
         assert (tmp_path / "mod.py").read_text(encoding="utf-8-sig") == "X = 1\n"
+
+
+def test_rejected_restore_keeps_ignored_recreation_of_staged_deletion(tmp_path, monkeypatch):
+    git, _ = _repo_with_stash(tmp_path, "X = 2\n")
+    (tmp_path / ".gitignore").write_text("mod.py\n", encoding="utf-8")
+    git("add", ".gitignore")
+    git("commit", "-qm", "ignore tracked module")
+    git("rm", "mod.py")
+    git("stash", "push", "-qm", "staged deletion")
+    ref = git("rev-parse", "stash@{0}").stdout.strip()
+    monkeypatch.setattr(update_cmd, "_UPDATE_CRITICAL_MODULES", ())
+
+    def reject(*args):
+        assert not (tmp_path / "mod.py").exists()
+        (tmp_path / "mod.py").write_bytes(b"editor contents")
+        return False, "mod.py", "validation failed"
+
+    monkeypatch.setattr(update_cmd, "_validate_python_files_syntax", reject)
+    with pytest.raises(SystemExit):
+        hermes_main._restore_stashed_changes(["git"], tmp_path, ref)
+    assert (tmp_path / "mod.py").read_bytes() == b"editor contents"
+    assert git("rev-parse", "stash@{0}").stdout.strip() == ref
+    assert git("diff", "--cached", "--name-status").stdout == "D\tmod.py\n"
 
 
 def test_index_conflict_keeps_stash_and_unrelated_staged_work(tmp_path, monkeypatch):

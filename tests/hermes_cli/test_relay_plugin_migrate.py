@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from hermes_cli.dotenv_parser import load_dotenv_dict
 from hermes_cli.relay_plugin_migrate import (
     RELAY_PLUGINS_TOML_NAME, migrate_all_profile_relay_envs, migrate_profile_relay_env,
     validate_relay_plugin_payload)
@@ -28,12 +29,7 @@ HERMES_NEMO_RELAY_ATIF_SUBAGENT_EXPORT_MODE=all
 
 
 def _parse_env(path: Path) -> dict[str, str]:
-    out = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip() and not line.startswith("#") and "=" in line:
-            k, _, v = line.partition("=")
-            out[k.strip()] = v.strip().strip('"')
-    return out
+    return load_dotenv_dict(path, lookup_env={})
 
 
 @pytest.fixture
@@ -46,11 +42,12 @@ def profile_env(tmp_path, monkeypatch):
 
 
 def test_legacy_env_becomes_validated_toml_selected_from_env(profile_env):
-    (profile_env / ".env").write_text(LEGACY_ENV.format(home=profile_env), encoding="utf-8")
+    (profile_env / ".env").write_text(LEGACY_ENV.format(home=profile_env), encoding="utf-8", newline="\r\n")
 
     result = migrate_profile_relay_env(profile_env)
 
     assert result.migrated, (result.skipped_reason, result.validation_error)
+    assert (profile_env / ".env").read_bytes().startswith(b"OPENAI_API_KEY=sk-test\r\n")
     assert result.diagnostics == []
     toml_path = profile_env / RELAY_PLUGINS_TOML_NAME
     document = tomllib.loads(toml_path.read_text(encoding="utf-8"))

@@ -30,13 +30,66 @@ def test_nonblocking_nous_warms_tier_recommendations_and_policy_off_request(monk
     def open_picker():
         return msp._nous_picker_model_ids({"nous": ["blocked", "allowed"]}, False, non_blocking=True)
 
-    assert open_picker() == ["blocked", "allowed"]
+    assert open_picker() == []
     assert not calls
     work.pop()()
     assert set(calls) == {"tier", "portal", "policy"}
     calls.clear()
     assert open_picker() == ["allowed"]
     assert not calls
+
+    # A cached paid entitlement must not expose another account's catalog.
+    monkeypatch.setattr(models, "get_cached_nous_free_tier", lambda: False)
+    monkeypatch.setattr("hermes_cli.auth.get_provider_auth_state", lambda slug: {"agent_key": "other"})
+    assert open_picker() == []
+
+
+def test_nonblocking_listing_filters_configured_and_current_nous_models(monkeypatch):
+    from hermes_cli import auth, models, nous_account
+
+    monkeypatch.setattr("agent.models_dev.fetch_models_dev", dict)
+    monkeypatch.setattr(auth, "_load_auth_store", lambda: {"providers": {"nous": {"agent_key": "key"}}})
+    monkeypatch.setattr(models, "_spawn_swr_refresh", lambda *args: None)
+    monkeypatch.setattr(models, "get_cached_nous_free_tier", lambda: False)
+    monkeypatch.setattr(nous_account, "nous_policy_present", lambda: True)
+    monkeypatch.setattr(mp, "_pricing_provider_cache_keys", {})
+    monkeypatch.setattr(msp, "_build_curated_lists", lambda *a, **kw: {"nous": ["blocked", "allowed"]})
+    incomplete = set()
+
+    def listing():
+        rows = msp.list_authenticated_providers(
+            current_provider="nous", current_model="blocked", non_blocking_catalogs=True,
+            user_providers={"nous": {"models": ["configured"]}}, incomplete_catalogs=incomplete)
+        return next(row["models"] for row in rows if row["slug"] == "nous")
+
+    assert listing() == []
+    assert "nous" in incomplete
+    monkeypatch.setattr(mp, "nous_policy_allowed_ids", lambda **kw: {"allowed"})
+    assert listing() == ["allowed"]
+
+
+def test_nonblocking_curated_lists_warm_cold_manifest_and_override(monkeypatch):
+    from hermes_cli import model_catalog as catalog, models
+
+    scheduled, overrides, fetched = [], [], []
+    url, override = "https://manifest.test", "https://override.test"
+    monkeypatch.setattr(catalog, "_load_catalog_config", lambda: {
+        "enabled": True, "url": url, "ttl_hours": 1, "providers": {"nous": {"url": override}}})
+    monkeypatch.setattr(catalog, "_read_disk_cache", lambda: None)
+    monkeypatch.setattr(catalog, "_spawn_catalog_swr_refresh", scheduled.append)
+    monkeypatch.setattr(catalog, "_override_cache", {})
+    monkeypatch.setattr(models, "_spawn_swr_refresh", lambda key, fn: overrides.append(fn))
+    body = {"providers": {"nous": {"models": [{"id": "custom"}]}}}
+    monkeypatch.setattr(catalog, "_fetch_manifest", lambda url, timeout: (
+        fetched.append(url) or catalog.Changed(body, "", url)))
+
+    first = msp._build_curated_lists("", "", "", non_blocking=True)
+    assert first["nous"] == models._PROVIDER_MODELS["nous"]
+    assert scheduled == [url] and not fetched
+    overrides.pop()()
+    assert fetched == [override]
+    assert msp._build_curated_lists("", "", "", non_blocking=True)["nous"] == ["custom"]
+    assert fetched == [override]
 
 
 def test_nous_picker_model_ids_reads_pricing_cache_only(monkeypatch):

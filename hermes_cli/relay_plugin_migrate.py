@@ -194,7 +194,7 @@ def migrate_profile_relay_env(home: Path, *, validate: bool = True) -> RelayMigr
         if new_lines and not new_lines[-1].endswith("\n"):
             new_lines[-1] += "\n"
         new_lines.append(f"{RELAY_PLUGINS_CONFIG_ENV}={_quote_env_value(str(toml_path))}\n")
-    _write_env_lines(env_path, new_lines, preserve_mode=True)
+    _write_env_lines(env_path, new_lines, preserve_mode=True, newline="")
     result.toml_path = toml_path
     result.migrated_vars = legacy
     return result

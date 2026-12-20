@@ -21,6 +21,15 @@ def test_backup_journal_failure_closes_and_removes_temp(tmp_path, monkeypatch):
     source = tmp_path / "original"
     source.write_bytes(b"keep")
     monkeypatch.setattr(update_cmd_zip, "_hardlink_backup", lambda *_: False)
+    fdopen = update_cmd_zip.os.fdopen
+    files = []
+
+    def observe_fd(*args, **kwargs):
+        stream = fdopen(*args, **kwargs)
+        files.append(stream)
+        return stream
+
+    monkeypatch.setattr(update_cmd_zip.os, "fdopen", observe_fd)
 
     def fail_journal(temp):
         assert Path(temp).stat().st_size == 0
@@ -28,6 +37,7 @@ def test_backup_journal_failure_closes_and_removes_temp(tmp_path, monkeypatch):
 
     with pytest.raises(OSError, match="journal full"):
         update_cmd_zip._file_backup(str(source), str(tmp_path / "backup"), on_temp=fail_journal)
+    assert files and all(stream.closed for stream in files)
     assert not list(tmp_path.glob("backup*"))
 
 

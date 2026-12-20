@@ -21,6 +21,17 @@ def test_rotation_replaces_whole_duplicate_bindings(tmp_path, monkeypatch):
         ("RACE_TOKEN", "rotated"), ("OTHER", "first\nRACE_TOKEN=inside\n  last")]
 
 
+def test_rotation_preserves_interpolation_after_bare_key(tmp_path, monkeypatch):
+    from hermes_cli.dotenv_parser import load_dotenv_dict
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("RACE_TOKEN", raising=False)
+    path = tmp_path / ".env"
+    path.write_bytes(b"RACE_TOKEN\nOTHER=${RACE_TOKEN:-fallback}\nRACE_TOKEN=old\n")
+    save_env_value("RACE_TOKEN", "rotated")
+    assert load_dotenv_dict(path, lookup_env={}) == {"OTHER": "fallback", "RACE_TOKEN": "rotated"}
+
+
 def test_save_env_value_drops_only_what_each_value_cannot_hold(tmp_path):
     """#55335: NUL/CR/LF never reach .env or the process, nor an ESC (#40840), and a credential also loses
     TAB and non-ASCII. #159132: any other value (a bare ``_KEY`` path, a name) keeps Unicode and TAB."""

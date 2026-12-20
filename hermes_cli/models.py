@@ -710,12 +710,11 @@ def model_ids(*, force_refresh: bool = False) -> list[str]:
     return [mid for mid, _ in fetch_openrouter_models(force_refresh=force_refresh)]
 
 
-def get_curated_nous_model_ids() -> list[str]:
-    """Curated Nous Portal model ids: the remote catalog manifest, else the in-repo
-    ``_PROVIDER_MODELS["nous"]`` snapshot. Always a list."""
+def get_curated_nous_model_ids(*, non_blocking: bool = False) -> list[str]:
+    """Return Nous manifest ids or the bundled snapshot while a nonblocking fetch runs."""
     try:
         from hermes_cli.model_catalog import get_curated_nous_models
-        remote = get_curated_nous_models()
+        remote = get_curated_nous_models(non_blocking=non_blocking)
     except Exception:
         remote = None
     return list(remote or _PROVIDER_MODELS.get("nous", []))
@@ -1788,13 +1787,9 @@ def _ollama_native_probe_reachable() -> bool:
 
 
 def _spawn_swr_refresh(cache_key: str, refresh_fn=None) -> None:
-    """Fire-and-forget daemon refresh of *cache_key*'s cache entry, at most one in flight per key.
-    Failures are swallowed — the stale entry stays served until a later refresh succeeds.
-    ``refresh_fn`` (no-args → fresh entry dict or None) lets ``custom:<base_url>`` keys from
-    :func:`cached_fetch_api_models` reuse the same inflight-dedupe scaffolding."""
-    # Under a routed profile the inflight key includes the home: the same provider slug names a
-    # different disk cache and credential set per profile, so one profile's refresh must not
-    # suppress another's. Unscoped keeps the bare key (tests inspect the set by slug).
+    """Run one background refresh per profile and key. A callback can return a cache entry
+    or update its own cache and return None. Failures leave the stale entry available."""
+    # Routed profiles have separate credentials and disk caches, even for the same provider.
     from hermes_constants import get_hermes_home_override, hermes_home_key
     inflight_key = cache_key if get_hermes_home_override() is None else (hermes_home_key(), cache_key)
     with _swr_refresh_lock:

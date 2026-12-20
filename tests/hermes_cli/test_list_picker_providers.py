@@ -195,7 +195,23 @@ def test_distinct_kimi_china_credential_still_listed(monkeypatch):
     assert "kimi-coding-cn" in slugs    # distinct China endpoint preserved
 
 
-def test_presence_checks_share_one_auth_read_per_listing(monkeypatch):
+def test_headerless_discovery_does_not_overwrite_sibling_catalogs(monkeypatch):
+    url = "https://gateway.example.com/v1"
+    entries = [
+        {"base_url": url},
+        {"base_url": url, "extra_headers": {"X-Tenant": "sibling"}, "models": ["private"]},
+        {"base_url": url, "discover_models": False, "models": ["pinned"]},
+    ]
+    saved = {}
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"custom_providers": entries})
+    monkeypatch.setattr("hermes_cli.config.save_config", saved.update)
+    model_switch_providers._save_discovered_models_to_config(url, ["live"], credential_identity="")
+    assert [entry["models"] for entry in saved["custom_providers"]] == [
+        {"live": {}}, ["private"], ["pinned"]]
+
+
+def test_direct_presence_checks_share_one_auth_snapshot_per_listing(monkeypatch):
+    """Pool hydration and OAuth expiry do their own reads and can discover external credentials."""
     from hermes_cli import auth, models_catalog_static
 
     picker = model_switch_providers

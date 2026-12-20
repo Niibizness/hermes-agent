@@ -11,6 +11,7 @@ lands in the repo.
 """
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pytest
@@ -53,10 +54,68 @@ def test_rotation_preserves_setting_written_before_config_lock(hermes_home, monk
             yield current
 
     monkeypatch.setattr(config, "user_config_edit", desktop_writes_first)
-    credential_lifecycle._scrub_config_yaml_mirrors(FAKE_ZAI_KEY, NEW_KEY)
+    _write_env(hermes_home, ZAI_API_KEY=FAKE_ZAI_KEY)
+    credential_lifecycle.save_provider_env_credential("ZAI_API_KEY", NEW_KEY)
     saved = config.read_user_config_raw(path)
     assert saved["model"]["api_key"] == NEW_KEY
     assert saved["display"]["skin"] == "ares"
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_config_lock_failure_leaves_credential_retryable(hermes_home, monkeypatch, remove):
+    from hermes_cli import config, credential_lifecycle
+
+    _write_env(hermes_home, ZAI_API_KEY=FAKE_ZAI_KEY)
+    _write_auth(hermes_home, _zai_pool_fixture())
+    path = hermes_home / "config.yaml"
+    config.atomic_config_write(path, {"model": {"api_key": FAKE_ZAI_KEY}})
+    lock = config._path_write_lock
+
+    def busy_config(target, label):
+        if label == "config":
+            raise TimeoutError("busy config lock")
+        return lock(target, label)
+
+    def change():
+        if remove:
+            return credential_lifecycle.remove_provider_env_credential("ZAI_API_KEY")
+        return credential_lifecycle.save_provider_env_credential("ZAI_API_KEY", NEW_KEY)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(config, "_path_write_lock", busy_config)
+        with pytest.raises(TimeoutError, match="busy config lock"):
+            change()
+    assert config.load_env()["ZAI_API_KEY"] == FAKE_ZAI_KEY
+    assert _read_auth(hermes_home)["credential_pool"] == _zai_pool_fixture()
+    assert config.read_user_config_raw(path)["model"]["api_key"] == FAKE_ZAI_KEY
+    assert change()["ok"]
+    expected = None if remove else NEW_KEY
+    assert config.load_env().get("ZAI_API_KEY") == expected
+    assert config.read_user_config_raw(path)["model"].get("api_key") == expected
+
+
+def test_config_lock_held_through_mirror_replacement(hermes_home, monkeypatch):
+    from hermes_cli import auth, config, credential_lifecycle
+
+    path = hermes_home / "config.yaml"
+    _write_env(hermes_home, ZAI_API_KEY=FAKE_ZAI_KEY)
+    config.atomic_config_write(path, {"model": {"api_key": FAKE_ZAI_KEY}})
+    file_lock, replace = auth._file_lock, config.atomic_config_replace
+
+    def competing_writer():
+        with config._path_write_lock(path, "config"):
+            replace(path, {"display": {"skin": "ares"}})
+
+    def replace_while_contended(target, doc):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with pytest.raises(TimeoutError):
+                pool.submit(competing_writer).result()
+        replace(target, doc)
+
+    monkeypatch.setattr(auth, "_file_lock", lambda path, holder, timeout, message: file_lock(path, holder, 0, message))
+    monkeypatch.setattr(config, "atomic_config_replace", replace_while_contended)
+    result = credential_lifecycle.save_provider_env_credential("ZAI_API_KEY", NEW_KEY)
+    assert result["config_updates"] == ["model.api_key"]
 
 
 def _write_env(home, **pairs):

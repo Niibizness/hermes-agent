@@ -145,13 +145,13 @@ def parse_dotenv_bindings_text(text: str) -> list[Any]:
 
 
 def replace_dotenv_assignment(text: str, key: str, value: str, normalize: Callable[[str], str]) -> list[str]:
-    """Replace the first binding in place for interpolation, dropping any later overrides."""
+    """Replace the first assignment in place for interpolation, dropping any later overrides."""
     assignment = f"{key}={value}\n"
     lines = []
     replaced = False
     for binding in parse_dotenv_bindings_text(text):
         original = binding.original.string
-        if binding.error or binding.key is None or normalize(binding.key) != normalize(key):
+        if binding.error or binding.key is None or binding.value is None or normalize(binding.key) != normalize(key):
             lines.append(original)
             continue
         # python-dotenv includes preceding blank lines in the binding's source span.
