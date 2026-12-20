@@ -3,11 +3,13 @@
 import json
 import logging
 import os
+from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional
 
 from agent.redact import redact_sensitive_text
 from gateway.systemd_scope import _stop_systemd_unit
+from terminal_backends.process_registry_output_log import _exit_path, adoptable_log, retire_lost_log
 
 logger = logging.getLogger("terminal_backends.process_registry")
 
@@ -72,8 +74,6 @@ class ProcessCheckpointMixin:
     def _foreign_handoffs(self, path, known) -> list[dict[str, Any]]:
         """On-disk worker handoffs this registry never tracked whose log still decides an outcome:
         the process is alive (same start time) or its recorded exit is waiting to be read."""
-        from pathlib import Path
-        from terminal_backends.process_registry_output_log import _exit_path, adoptable_log, retire_lost_log
         try:
             on_disk = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
@@ -100,7 +100,6 @@ class ProcessCheckpointMixin:
             ProcessSession, _CHECKPOINT_FIELDS, _checkpoint_path,
             _CHECKPOINT_DEFAULTS, _WATCHER_ROUTE_KEYS,
         )
-        from terminal_backends.process_registry_output_log import adoptable_log
 
         # This host adopts what a crashed predecessor left running, so the jobs it starts must
         # survive its own crash for the next one: they stay out of the owner-death supervisor.

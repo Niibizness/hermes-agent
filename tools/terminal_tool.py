@@ -52,6 +52,7 @@ from terminal_backends.config import (
     translate_mounted_host_path,
 )
 from terminal_backends.docker_mount_guard import is_within_host_dir
+from terminal_backends.local import LocalEnvironment, _msys_to_windows_path, _resolve_local_initial_cwd
 from terminal_backends.backends import (
     _REQUIREMENT_CHECKERS, _VERCEL_SANDBOX_DEFAULT_CWD, _check_plugin_requirements,
     _record_unavailable_reason, bound_env_type, task_env_type, terminal_backend_unavailable_reason,
@@ -1610,16 +1611,12 @@ def _run_foreground(
 _PRE_EXEC_GUARD_MIN_TIMEOUT_S = 30
 
 
-def _refuse_missing_local_workdir(workdir: str, env: Any) -> str:
-    """An explicit ``workdir`` the model named is never swapped for a parent: a typo would run
-    ``rm -f ./*`` one level up. Only a cwd the session inherited falls back (``_usable_cwd``);
-    sandbox wrappers refuse it themselves (``execute(allow_cwd_fallback=False)``)."""
-    from terminal_backends.local import LocalEnvironment, _msys_to_windows_path
+def _local_workdir(workdir: str, env: Any, cwd: str, session_key: str) -> str:
+    """Pin explicit workdirs before approval. A shared env's cwd may belong to a sibling."""
     if not isinstance(env, LocalEnvironment):
         return workdir
-    # Pin a relative workdir to the same base the guard checked, before approval
-    # can yield to another command that changes the shared environment's cwd.
-    target = os.path.join(env.cwd, _msys_to_windows_path(os.path.expanduser(workdir)))
+    base = _resolve_local_initial_cwd(get_session_cwd(session_key) or cwd)
+    target = os.path.join(base, _msys_to_windows_path(os.path.expanduser(workdir)))
     _, fallback = env._usable_cwd(target)
     if fallback:
         raise _Rejected(_error_json(
@@ -1636,23 +1633,19 @@ def _pre_exec_block(
     command: str, *, env: Any, env_type: str, cwd: str,
     workdir: Optional[str], session_key: str,
 ) -> Optional[str]:
-    """Raise :class:`_Rejected` with the blocked-result JSON when the command must not run.
-
-    Order matters: gateway lifecycle first (protects the running gateway),
-    then the dangerous-workdir check, then the self-repo guard (local only).
-    """
-    blocked = gateway_lifecycle_block(
-        command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=session_key,
-    )
-    if blocked:
-        raise _Rejected(blocked)
+    """Validate the caller's spelling before expanding it for the command guards."""
     if workdir:
         workdir_error = _validate_workdir(workdir)
         if workdir_error:
             logger.warning("Blocked dangerous workdir: %s (command: %s)",
                            workdir[:200], _safe_command_preview(command))
             raise _Rejected(_error_json(workdir_error, status="blocked"))
-        workdir = _refuse_missing_local_workdir(workdir, env)
+        workdir = _local_workdir(workdir, env, cwd, session_key)
+    blocked = gateway_lifecycle_block(
+        command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=session_key,
+    )
+    if blocked:
+        raise _Rejected(blocked)
     if env_type == "local":
         blocked = (self_repo_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key)
                    or locked_skill_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key))
@@ -1809,7 +1802,7 @@ def terminal_tool(
             return _metered(None if _host_local else plan, _run_foreground(
                 command, env, plan,
                 task_id=task_id, session_id=session_id, session_key=session_key, cwd_key=cwd_key,
-                workdir=workdir, approval_note=verdict.note, clear_interrupt=verdict.approved_run,
+                workdir=bounded_guard.value, approval_note=verdict.note, clear_interrupt=verdict.approved_run,
                 metered=not _host_local,
             ))
     except _Rejected as r:

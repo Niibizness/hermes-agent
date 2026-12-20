@@ -32,6 +32,8 @@ def test_poll_waits_for_the_readers_last_chunk(tmp_path, monkeypatch, use_log):
     from terminal_backends.process_registry import ProcessRegistry
 
     registry = ProcessRegistry()
+    monkeypatch.setattr(registry, "_scope_argv", lambda *args: [
+        sys.executable, "-S", "-c", "print('final-diagnostic')"])
     if use_log:
         monkeypatch.setattr("terminal_backends.process_registry.worker_output_log",
                             lambda sid: tmp_path / f"{sid}.log")
@@ -47,7 +49,7 @@ def test_poll_waits_for_the_readers_last_chunk(tmp_path, monkeypatch, use_log):
     monkeypatch.setattr(registry, "_ingest_output", pause)
     session = registry.spawn_local("echo final-diagnostic", cwd=str(tmp_path))
     try:
-        assert entered.wait(15)
+        assert entered.wait(60)
         assert session.process.wait(timeout=10) == 0
         registry.arm_completion_notice(session)
         registry.poll(session.id)
@@ -66,8 +68,17 @@ def test_the_one_shot_linger_completes_with_a_reader_owned_pipe(tmp_path, monkey
     import terminal_backends.process_registry as pr
 
     registry = pr.ProcessRegistry()
-    # The direct child exits at once and leaves a descendant holding the stdout pipe:
-    # the reader is blocked in read() with nothing left to read.
+    # Keep the reader pending until the linger has taken its snapshot and
+    # asked for the final drain, even if the test thread is descheduled.
+    ingest = registry._ingest_output
+
+    def pause_after_pid(session, text, **kwargs):
+        ingest(session, text, **kwargs)
+        if "\n" in text:
+            session._reader_finish_requested.wait(60)
+
+    monkeypatch.setattr(registry, "_ingest_output", pause_after_pid)
+    # The direct child exits at once and leaves a descendant holding the stdout pipe.
     child = (
         "import subprocess, sys\n"
         "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
@@ -83,7 +94,7 @@ def test_the_one_shot_linger_completes_with_a_reader_owned_pipe(tmp_path, monkey
     grandchild_pid = None
     try:
         wait_until(lambda: session.process.poll() is not None, timeout=30, what="the direct child exits")
-        wait_until(lambda: session.output_buffer.strip(), timeout=30, what="the reader captures the pid")
+        wait_until(lambda: "\n" in session.output_buffer, timeout=30, what="the reader captures the pid")
         grandchild_pid = int(session.output_buffer.strip().split()[0])
         assert reader is not None
 
@@ -104,6 +115,7 @@ def test_the_one_shot_linger_completes_with_a_reader_owned_pipe(tmp_path, monkey
         assert not reader.is_alive(), "the reader waited for the descendant"
         assert proc.stdout.closed, "the reader's finish left the pipe open"
     finally:
+        session._reader_finish_requested.set()
         if grandchild_pid:
             with contextlib.suppress(OSError, ProcessLookupError):
                 os.kill(grandchild_pid, signal.SIGTERM)

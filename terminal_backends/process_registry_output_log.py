@@ -8,11 +8,12 @@ env-backend wrapper already uses), so whichever interpreter adopts the checkpoin
 (the session's next worker, the owner at startup) tails the same file and collects the exit.
 """
 import codecs
+from contextlib import contextmanager, suppress
 import logging
 import os
 from pathlib import Path
 import time
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from hermes_dir_acl import make_user_dir
 
 from hermes_constants import get_hermes_home
@@ -56,9 +57,21 @@ def adoptable_log(path) -> str:
     return str(log) if path and log.parent == output_dir() and log.suffix == ".log" else ""
 
 
-def open_output_log(log: Path) -> int:
-    """Owner-only append descriptor for the child's stdout+stderr (the parent closes its copy)."""
-    return os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
+@contextmanager
+def open_output_log(log: Path):
+    """Close the parent's descriptor before removing a failed spawn's log on Windows."""
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
+    spawned = False
+    try:
+        yield fd
+        spawned = True
+    finally:
+        os.close(fd)
+        if not spawned:
+            try:
+                log.unlink(missing_ok=True)
+            except OSError:
+                retire_lost_log(log)
 
 
 def _exit_path(log) -> Path:
@@ -92,8 +105,34 @@ def recorded_exit_code(log) -> Optional[int]:
 
 
 class ProcessOutputLogMixin:
-    """The subclass supplies ``_ingest_output``, ``_clean_shell_noise``, ``_finish_reader``,
-    ``_finish_exited`` and ``_detached_host_fate``. See ProcessRegistry."""
+    """Worker log tailing and shared reader finalization for ProcessRegistry."""
+
+    if TYPE_CHECKING:
+        def _finish_exited(self, session, exit_code, reason: str = "exited", source: str = "") -> bool: ...
+
+    @staticmethod
+    def _reader_finalizing(session) -> bool:
+        """An observed exit cannot be consumed while the reader still owns the final drain."""
+        reader = session._reader_thread
+        return (session._reader_finish_requested.is_set() and not session._completion_event.is_set()
+                and reader is not None and reader.is_alive())
+
+    def _finish_reader(self, session, decoder, append, label, wait, exit_code) -> None:
+        """Flush the decoder and reap the child. Closing stdout can precede exit by hours."""
+        with suppress(Exception):
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                append(tail)
+        try:
+            wait()
+        except Exception as e:
+            # A PTY child reaped by isalive() already has its exitstatus; only an
+            # unknown status must stay tracked for later reconciliation.
+            if exit_code() is None:
+                logger.warning("%s wait failed; leaving process tracked: %s", label, e, exc_info=True)
+                return
+            logger.warning("%s wait failed; recording known exit status: %s", label, e, exc_info=True)
+        self._finish_exited(session, exit_code())
 
     def _log_reader_loop(self, session) -> None:
         """Tail ``session.output_log`` until its process ends. The spawner decides the exit from
@@ -143,8 +182,6 @@ class ProcessOutputLogMixin:
             logger.warning("Process output log %s unreadable: %s", session.output_log, exc)
         if proc is not None:
             self._finish_reader(session, decoder, ingest, "Log", proc.wait, lambda: proc.returncode)
-            if proc.returncode is not None:
-                retire_lost_log(session.output_log)
             return
         if tail := decoder.decode(b"", final=True):
             ingest(tail)

@@ -5,7 +5,7 @@ Nothing runs on the host unless TERMINAL_ENV=local; other backends run in their 
 """
 
 import codecs
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import logging
 import os
 import platform
@@ -37,7 +37,8 @@ from agent.completion_notices.rendering import (
     format_process_notification, heartbeat_output_tail, is_child_process_notification, should_surface_notification)
 from terminal_backends.process_registry_checkpoint import ProcessCheckpointMixin
 from terminal_backends.process_registry_env_scope import ProcessEnvScopeMixin
-from terminal_backends.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
+from terminal_backends.process_registry_output_log import (
+    ProcessOutputLogMixin, open_output_log, record_exit_command, retire_lost_log, worker_output_log)
 from terminal_backends.process_registry_ownership import ProcessOwnershipMixin
 from terminal_backends.process_registry_termination import ProcessTerminationMixin
 from terminal_backends.process_registry_results import (
@@ -844,15 +845,11 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # share the foreground process group and background spawns would stop the whole
         # session (observed as dead TUIs in state T). Cgroup isolation is unaffected —
         # the scope attaches to the invoked process, not the spawning session.
-        output = open_output_log(log) if log else subprocess.PIPE
-        try:
+        with open_output_log(log) if log else nullcontext(subprocess.PIPE) as output:
             proc = self._spawn_job(
                 session, spawn_argv, persist_on_release, text=True, cwd=session.cwd, env=spawn_env,
                 encoding="utf-8", errors="replace", stdout=output, stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL, **_popen_kwargs)
-        finally:
-            if log:
-                os.close(output)
         session.process, session.output_log = proc, str(log or "")
         session.pid = proc.pid
         session.host_start_time = self._safe_host_start_time(session.pid)
@@ -860,6 +857,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             self._track_started(session, self._log_reader_loop if log else self._reader_loop, f"proc-reader-{session.id}")
         except Exception:
             self._reap_untracked(session, proc)
+            if log and proc.returncode is not None:
+                retire_lost_log(log)
             raise
         return session
 
@@ -922,14 +921,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     # ----- Reader / Poller Threads -----
 
     def _reader_loop(self, session: ProcessSession):
-        """Background thread: read stdout from a local Popen process.
-        ``buffer.read1(4096)`` not ``TextIOWrapper.read(4096)``: on pipes the latter
-        blocks until EOF, landing "live" output in one burst at exit. Orphaned-pipe
-        guard: a backgrounded grandchild (``node server.js &``) inherits our pipe's write
-        end so EOF never arrives while it lives, which would park this thread and never
-        fire ``notify_on_complete``; on POSIX we wait on an ``fd_wait`` selector (no FD_SETSIZE
-        cap, #94928) and stop draining shortly after the direct child exits.
-        Windows pipes lack select(), so the lazy ``_reconcile_local_exit`` is the net (#68915, #8340).
+        """Stream stdout with read1 so a short write is visible before EOF.
+
+        A grandchild can keep the pipe open after the direct child exits. Use fd_wait
+        on POSIX and PeekNamedPipe on Windows to bound the final drain.
         """
         # ``bash -lic`` without a tty writes its startup warnings one write() per line, so the
         # reader can wake between them; strip leading noise from every chunk until the
@@ -1014,30 +1009,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             self._finish_reader(
                 session, decoder, _append_chunk, "Process",
                 session.process.wait, lambda: session.process.returncode)
-
-    def _finish_reader(self, session, decoder, append, label, wait, exit_code) -> None:
-        """Reader-thread teardown: flush the decoder (a truncated multibyte tail becomes
-        one U+FFFD instead of vanishing), reap the child (no zombies), record the exit.
-
-        A process may close stdout long before it exits.  The reader owns a dedicated
-        daemon thread, so it must keep waiting rather than publish a false completion
-        and discard the only ``Popen`` handle that can reap the child.
-        """
-        with suppress(Exception):
-            tail = decoder.decode(b"", final=True)
-            if tail:
-                append(tail)
-        try:
-            wait()
-        except Exception as e:
-            # A PTY child reaped by isalive() already has its exitstatus; only an
-            # unknown status must stay tracked for later reconciliation.
-            if exit_code() is None:
-                logger.warning("%s wait failed; leaving process tracked: %s", label, e)
-                return
-            logger.warning("%s wait failed; recording known exit status: %s", label, e)
-        self._finish_exited(session, exit_code())
-
 
     def _env_poller_loop(self, session: ProcessSession, env: Any, log_path: str, pid_path: str, exit_path: str):
         """Background thread: poll a sandbox log file for non-local backends.
@@ -1159,6 +1130,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         Idempotent: kill_process() and the reader thread can both call this; only
         the FIRST move enqueues the completion notification, so no duplicates.
         Returns True when this call is the one that persisted the session."""
+        # A verified kill can beat the reader here. Mark the log before removing
+        # the checkpoint or releasing a worker that may immediately shut down.
+        if session.output_log and (session.process is not None or session.completion_reason == "killed"):
+            retire_lost_log(session.output_log)
         with self._lock:
             was_running = session.id in self._running
             # Read under the lock: arm_completion_notice flips the flag under it, so a spawn that
@@ -1263,15 +1238,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 session._pty.close()
 
     # ----- Query Methods -----
-
-    @staticmethod
-    def _reader_finalizing(session: ProcessSession) -> bool:
-        """A reconcile saw the direct child exit and set ``exited``, but the reader that owns the
-        output is still on its final drain: the buffer is not the whole output yet, so nothing
-        may consume it as the completion."""
-        reader = session._reader_thread
-        return (session._reader_finish_requested.is_set() and not session._completion_event.is_set()
-                and reader is not None and reader.is_alive())
 
     def is_completion_consumed(self, session_id: str) -> bool:
         """True once wait/log/kill/acked poll consumed it; keyed by the full id, never a short prefix."""

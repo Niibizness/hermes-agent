@@ -27,6 +27,7 @@ from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape
 from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
 from tools.skill_provenance import is_background_review
 from tools.builtin.files.operations import ShellFileOperations
+from tools.builtin.files.search import split_search_paths
 from tools.builtin.files.models import (
     DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing,
     normalize_read_pagination, normalize_search_pagination, settle_tail, tail_offset,
@@ -1219,6 +1220,20 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         return tool_error(str(e))
 
 
+def _host_search_fallbacks(path: str, task_id: str):
+    """Only split the caller's spelling, and only after the literal root missed."""
+    parts = split_search_paths(path)
+    if len(parts) < 2:
+        return
+    for part in parts:
+        if error := get_nt_namespace_error(part, verb="Search"):
+            raise ValueError(error)
+        resolved = str(_resolve_path_for_task(part, task_id))
+        if error := get_read_block_error(resolved):
+            raise ValueError(error)
+        yield resolved
+
+
 def search_tool(pattern: str, target: str = "content", path: str = ".",
                 file_glob: str | None = None, limit: int = 50, offset: int = 0,
                 output_mode: str = "content", context: int = 0,
@@ -1273,9 +1288,11 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             return cached_search_nf
 
         file_ops = _get_file_ops(task_id)
-        search_root = resolved_search_path if _file_ops_uses_host_paths(file_ops) else path
+        host = _file_ops_uses_host_paths(file_ops)
+        search_root = resolved_search_path if host else path
         result = file_ops.search(
             pattern=pattern, path=search_root, target=target, file_glob=file_glob,
+            fallback_paths=_host_search_fallbacks(path, task_id) if host else None,
             limit=limit, offset=offset, output_mode=output_mode, context=context, order=order)
         omitted = _filter_read_blocked_search_results(result, task_id)
         for m in getattr(result, "matches", None) or ():

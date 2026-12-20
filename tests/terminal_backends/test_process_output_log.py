@@ -1,10 +1,15 @@
 """Worker output survives a late adoption, a missed EXIT trap and cleanup races."""
 
+import json
 import os
 from pathlib import Path
+import sys
+import threading
 import time
 
-from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+import pytest
+
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession, _checkpoint_path
 from terminal_backends.process_registry_output_log import output_dir, worker_output_log
 from terminal_backends.process_registry_results import RESULT_RETENTION_SECONDS
 
@@ -52,20 +57,57 @@ def test_locked_expired_entry_does_not_block_cleanup_or_launch(monkeypatch):
     assert not other.exists() and not other.with_suffix(".exit").exists()
 
 
-def test_lost_worker_log_expires_but_quiet_log_is_preserved(monkeypatch):
+@pytest.fixture
+def worker_registry(monkeypatch):
     monkeypatch.setattr("agent.runtime_session_store.is_worker_process", lambda: True)
     registry = ProcessRegistry()
-    monkeypatch.setattr(registry, "_write_checkpoint", lambda: None)
-    lost = worker_output_log("proc_lost")
+    # Execute a real child without a shell EXIT trap.
+    monkeypatch.setattr(registry, "_scope_argv", lambda *args: [sys.executable, "-S", "-c", "raise SystemExit(7)"])
+    return registry
+
+
+def test_lost_worker_log_expires_but_quiet_log_is_preserved(tmp_path, monkeypatch, worker_registry):
+    registry = worker_registry
+    release = threading.Event()
+    reader = registry._log_reader_loop
+    checkpoint = registry._write_checkpoint
+    retired = []
+
+    def wait_for_checkpoint(session):
+        release.wait(90)
+        reader(session)
+
+    def observe_checkpoint():
+        checkpoint()
+        if not json.loads(_checkpoint_path().read_text(encoding="utf-8-sig")):
+            retired.append(lost.with_suffix(".exit").exists())
+
+    monkeypatch.setattr(registry, "_log_reader_loop", wait_for_checkpoint)
+    monkeypatch.setattr(registry, "_write_checkpoint", observe_checkpoint)
+    session = registry.spawn_local("build", cwd=str(tmp_path))
+    lost = Path(session.output_log)
+    try:
+        assert json.loads(_checkpoint_path().read_text(encoding="utf-8-sig"))[0]["pid"] == session.pid
+        assert session.process.wait(timeout=60) == 7
+        assert not lost.with_suffix(".exit").exists()
+    finally:
+        release.set()
+    assert session._completion_event.wait(60)
+    assert retired == [True]
     quiet = worker_output_log("proc_quiet")
-    for path in (lost, quiet):
-        path.write_bytes(b"unfinished")
-        _expire(path)
-    session = ProcessSession(id=lost.stem, command="build", task_id="t", started_at=time.time(),
-                             output_log=str(lost), detached=True)
-    registry._log_reader_loop(session)
-    assert session.completion_reason == "lost"
-    monkeypatch.setattr(time, "time", lambda now=time.time(): now + RESULT_RETENTION_SECONDS + 60)
+    quiet.write_bytes(b"unfinished")
+    _expire(quiet)
+    _expire(lost.with_suffix(".exit"))
     worker_output_log("proc_next")
     assert not lost.exists()
     assert quiet.exists()
+
+
+def test_failed_spawn_removes_worker_log(tmp_path, monkeypatch, worker_registry):
+    def fail_spawn(*args, **kwargs):
+        raise OSError("launch failed")
+
+    monkeypatch.setattr(worker_registry, "_spawn_job", fail_spawn)
+    with pytest.raises(OSError, match="launch failed"):
+        worker_registry.spawn_local("build", cwd=str(tmp_path))
+    assert not list(output_dir().glob("proc_*.log"))

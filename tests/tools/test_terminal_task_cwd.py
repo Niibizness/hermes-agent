@@ -1,8 +1,13 @@
 """Regression tests for task/session cwd propagation in terminal_tool."""
 
 import json
+import sys
 from types import SimpleNamespace
 
+import pytest
+
+from terminal_backends.local import LocalEnvironment
+from terminal_backends.process_registry import ProcessRegistry
 from tools import terminal_tool
 
 
@@ -118,28 +123,46 @@ def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
     assert all(cwd != "/one/off/dir" for _, cwd in recorded), recorded
 
 
-def test_background_explicit_workdir_removed_during_approval_never_falls_back(tmp_path, monkeypatch):
-    from terminal_backends.process_registry import ProcessRegistry
-    from tools.terminal_tool_background import spawn_background_process
-
+@pytest.mark.parametrize("removed", [False, True])
+def test_background_relative_workdir_is_pinned_before_approval(tmp_path, monkeypatch, removed):
+    parent, child = tmp_path / "parent", tmp_path / "child"
+    for base in (parent, child):
+        (base / "build").mkdir(parents=True)
+    monkeypatch.setattr(LocalEnvironment, "init_session", lambda self: None)
+    env = LocalEnvironment(cwd=str(child))
     registry = ProcessRegistry()
+    # Observe the actual Popen cwd without a login script changing it.
+    monkeypatch.setattr(registry, "_scope_argv", lambda *args: [
+        sys.executable, "-S", "-c", "import os; print(os.getcwd())"])
     monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)
-    attempted = []
+    monkeypatch.setattr(terminal_tool, "_active_environments", {"shared": env})
+    monkeypatch.setattr(terminal_tool, "_last_activity", {})
+    monkeypatch.setattr(terminal_tool, "_session_cwd", {})
+    monkeypatch.setattr(terminal_tool, "_task_env_overrides", {"parent": {"cwd": str(tmp_path)}})
+    monkeypatch.setattr(terminal_tool, "_get_env_config", lambda: _minimal_terminal_config(str(tmp_path)))
+    monkeypatch.setattr(terminal_tool, "_resolve_container_task_id", lambda _: "shared")
+    terminal_tool.record_session_cwd("parent", str(parent))
+    approved = []
 
-    def spawn(*args, **kwargs):
-        attempted.append(kwargs["cwd"])
-        raise AssertionError("spawn should have been refused")
+    def approve(*args, **kwargs):
+        approved.append(True)
+        terminal_tool.record_session_cwd("parent", str(child))
+        if removed:
+            (parent / "build").rmdir()
+        return {"approved": True}
 
-    monkeypatch.setattr(registry, "_spawn_job", spawn)
-    workdir = tmp_path / "removed"
-    workdir.mkdir()
-    workdir.rmdir()
-    result = json.loads(spawn_background_process(
-        command="pwd", env=SimpleNamespace(env={}), env_type="local", effective_task_id="task",
-        task_id="task", session_key="task", workdir=str(workdir), cwd=str(tmp_path), effective_pty=False,
-        notify_on_complete=False, watch_patterns=None, approval_note=None, pty_disabled_reason=None))
-    assert not attempted
-    assert result["error"] and "removed" in result["error"]
+    monkeypatch.setattr(terminal_tool, "_check_all_guards", approve)
+    result = json.loads(terminal_tool.terminal_tool(
+        command="pwd", task_id="parent", workdir="build", background=True))
+    assert approved, result
+    if "session_id" in result:
+        session = registry.get(result["session_id"])
+        assert session._completion_event.wait(60)
+    if removed:
+        assert "session_id" not in result and "build" in result["error"], result
+    else:
+        assert result["exit_code"] == 0, result
+        assert registry.get(result["session_id"]).output_buffer.strip() == str(parent / "build")
 
 
 def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monkeypatch):

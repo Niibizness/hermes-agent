@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, List, Optional
+from typing import TYPE_CHECKING, Any, Iterable, List, Optional
 
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from gateway.status import get_process_start_time
@@ -579,6 +579,13 @@ def _find_literal_path_expressions(roots: list[str]) -> list[str]:
     return [re.sub(r"([*?\[\]])", r"\\\1", root) for root in roots]
 
 
+def split_search_paths(path: str) -> list[str]:
+    """Commas delimit roots with internal spaces. Otherwise accept whitespace."""
+    if "," in path:
+        return [part.strip() for part in path.split(",") if part.strip()]
+    return path.split()
+
+
 class Searcher:
     """File-name and content search via rg with find/grep fallbacks, backed by a ``Shell``."""
 
@@ -589,7 +596,7 @@ class Searcher:
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
                output_mode: str = "content", context: int = 0,
-               order: str = "discovery") -> SearchResult:
+               order: str = "discovery", *, fallback_paths: Iterable[str] | None = None) -> SearchResult:
         """Search for content (regex, ``target="content"``) or files (glob,
         ``target="files"``)."""
         offset, limit = normalize_search_pagination(offset, limit)
@@ -607,8 +614,9 @@ class Searcher:
                                        "(the sandbox may still be starting or was removed). Retry shortly."))
         if "not_found" in exists_probe:
             # Models often pass several paths in one string: search the parts that exist.
+            parts = list(fallback_paths) if fallback_paths is not None else split_search_paths(path)
             multi = self._try_multi_path_search(
-                pattern, path, target, file_glob, limit, offset, output_mode, context, order)
+                pattern, parts, target, file_glob, limit, offset, output_mode, context, order)
             if multi is not None:
                 return multi
             return self._path_not_found_result(path)
@@ -897,7 +905,7 @@ class Searcher:
                     hint_parts.append("Similar paths: " + ", ".join(candidates[:5]))
         return SearchResult(error=". ".join(hint_parts), total_count=0)
 
-    def _try_multi_path_search(self, pattern: str, path: str, target: str,
+    def _try_multi_path_search(self, pattern: str, parts: list[str], target: str,
                                file_glob: Optional[str], limit: int, offset: int,
                                output_mode: str, context: int,
                                order: str = "discovery") -> Optional[SearchResult]:
@@ -905,10 +913,6 @@ class Searcher:
         Commas explicitly delimit paths (internal spaces preserved); without commas
         split on whitespace. Search every existing part, merge, and note skipped
         parts. None when it doesn't look like a multi-path string."""
-        if "," in path:
-            parts = [part.strip() for part in path.split(",") if part.strip()]
-        else:
-            parts = path.split()
         if len(parts) < 2:
             return None
         existing, missing, unresolved = [], [], []
