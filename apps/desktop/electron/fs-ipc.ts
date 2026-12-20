@@ -31,7 +31,7 @@ export interface FsIpcDeps {
   isLaunchedProfile: (profile: string) => boolean
   readActiveDesktopProfile: () => null | string
   expandUserPath: (value: string) => string
-  resolveRequestedPathForIpc: (value: string, options: { purpose: string }) => string
+  resolveRequestedPathForIpc: (value: string, options: { purpose: string; preserveWhitespace?: boolean }) => string
   directoryExists: (value: string) => boolean
   resolveGitBinary: () => string | null
 }
@@ -239,10 +239,10 @@ export function registerFsIpc({
   // base name; the destination is resolved in the SAME parent dir so a rename can
   // never move the item elsewhere or traverse out. Rejects on a name collision.
   ipcMain.handle('hermes:fs:rename', async (_event, targetPath, newName) => {
-    const src = String(targetPath || '').trim()
+    const src = String(targetPath || '')
     const name = String(newName || '').trim()
 
-    if (!src || !name || name === '.' || name === '..' || name.includes('/') || name.includes('\\')) {
+    if (!src.trim() || !name || name === '.' || name === '..' || name.includes('/') || name.includes('\\')) {
       throw new Error('Invalid rename')
     }
 
@@ -266,9 +266,9 @@ export function registerFsIpc({
   // this never creates directory trees or escapes the allowed roots, and content
   // is size-capped so it can't be abused as a bulk-write primitive.
   ipcMain.handle('hermes:fs:writeText', async (_event, filePath, content) => {
-    const raw = String(filePath || '').trim()
+    const raw = String(filePath || '')
 
-    if (!raw) {
+    if (!raw.trim()) {
       throw new Error('Invalid path')
     }
 
@@ -278,7 +278,10 @@ export function registerFsIpc({
       throw new Error('Content too large')
     }
 
-    const resolved = resolveRequestedPathForIpc(expandUserPath(raw), { purpose: 'Write text file' })
+    const resolved = resolveRequestedPathForIpc(expandUserPath(raw), {
+      purpose: 'Write text file',
+      preserveWhitespace: true
+    })
 
     if (!directoryExists(path.dirname(resolved))) {
       throw new Error('Parent directory does not exist')
@@ -302,9 +305,9 @@ export function registerFsIpc({
   // Move a file/folder to the OS trash (recoverable) — the VS Code "Delete"
   // default. `shell.trashItem` routes to Finder/Explorer/Files trash per platform.
   ipcMain.handle('hermes:fs:trash', async (_event, targetPath) => {
-    const target = String(targetPath || '').trim()
+    const target = String(targetPath || '')
 
-    if (!target) {
+    if (!target.trim()) {
       throw new Error('Invalid delete')
     }
 

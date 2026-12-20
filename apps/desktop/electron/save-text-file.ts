@@ -2,8 +2,9 @@
 // remote, so it only returns the rendered content; this module asks the user where the file goes
 // (native save dialog) and writes it from the main process. Never a gateway write to the client's disk.
 
-import fs from 'node:fs'
 import path from 'node:path'
+
+import { realSaveTarget, writeTextFileSafe } from './atomic-text-write'
 
 export interface SaveTextFileRequest {
   content?: unknown
@@ -97,8 +98,11 @@ export async function saveTextFileAs(
     return { saved: false, canceled: true }
   }
 
-  const write = deps.writeFile ?? ((filePath: string, text: string) => fs.promises.writeFile(filePath, text, 'utf8'))
-  await write(result.filePath, content)
+  if (deps.writeFile) {
+    await deps.writeFile(result.filePath, content)
+  } else {
+    await writeTextFileSafe(await realSaveTarget(result.filePath), content)
+  }
 
   return { saved: true, path: result.filePath }
 }

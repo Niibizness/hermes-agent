@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { registerSaveDialogIpc, SAVE_TEXT_FILE_MAX_BYTES, saveTextFileAs } from './save-text-file'
 
@@ -16,12 +16,30 @@ function tempDir(): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks()
   for (const dir of scratch.splice(0)) {
     fs.rmSync(dir, { force: true, recursive: true })
   }
 })
 
 describe('saveTextFileAs (Electron-side /save write)', () => {
+  it('keeps the previous transcript when staging runs out of space', async () => {
+    const dir = tempDir()
+    const target = path.join(dir, 'chat.md')
+    fs.writeFileSync(target, 'previous')
+    const full = Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+    vi.spyOn(fs.promises, 'open').mockRejectedValueOnce(full)
+
+    await expect(
+      saveTextFileAs({ content: 'replacement' }, {
+        defaultDir: () => dir,
+        showSaveDialog: async () => ({ canceled: false, filePath: target })
+      })
+    ).rejects.toMatchObject({ code: 'ENOSPC' })
+    expect(fs.readFileSync(target, 'utf8')).toBe('previous')
+    expect(fs.readdirSync(dir)).toEqual(['chat.md'])
+  })
+
   it('writes the content where the user chose, defaulting to a bare name in the default dir', async () => {
     const dir = tempDir()
     const target = path.join(dir, 'picked.md')

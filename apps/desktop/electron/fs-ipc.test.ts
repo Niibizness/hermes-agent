@@ -12,7 +12,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const electron = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
-  showItemInFolder: vi.fn()
+  showItemInFolder: vi.fn(),
+  trashItem: vi.fn()
 }))
 
 vi.mock('electron', () => ({
@@ -23,6 +24,7 @@ vi.mock('electron', () => ({
     handle: (channel: string, handler: (...args: unknown[]) => unknown) => electron.handlers.set(channel, handler)
   },
   shell: {
+    trashItem: electron.trashItem,
     showItemInFolder: electron.showItemInFolder,
     openPath: vi.fn(async () => '')
   }
@@ -37,6 +39,7 @@ vi.mock('./desktop-plugins-root', () => ({
 }))
 
 import { registerFsIpc } from './fs-ipc'
+import { resolveRequestedPathForIpc } from './hardening'
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-fs-ipc-'))
 
@@ -46,7 +49,7 @@ registerFsIpc({
   readActiveDesktopProfile: () => 'launch-profile',
   // `~/` resolves under the scratch dir so tilde paths can be exercised.
   expandUserPath: value => (value.startsWith('~/') ? path.join(scratch, value.slice(2)) : value),
-  resolveRequestedPathForIpc: value => value,
+  resolveRequestedPathForIpc,
   directoryExists: value => fs.existsSync(value),
   resolveGitBinary: () => 'git'
 })
@@ -56,6 +59,26 @@ const reveal = (target: string) => electron.handlers.get('hermes:fs:reveal')!({}
 afterEach(() => {
   electron.showItemInFolder.mockClear()
 })
+
+// A non-breaking space is also legal at the end of a Windows filename.
+it.each(process.platform === 'win32' ? ['\u00a0'] : [' ', '\u00a0'])(
+  'writes, renames and trashes the exact selected filename ending in %j',
+  async suffix => {
+    const dir = fs.mkdtempSync(path.join(scratch, 'exact-'))
+    const sibling = path.join(dir, 'report.txt')
+    const selected = sibling + suffix
+    fs.writeFileSync(sibling, 'untouched')
+    fs.writeFileSync(selected, 'selected')
+
+    await electron.handlers.get('hermes:fs:writeText')!({}, selected, 'edited')
+    expect(fs.readFileSync(selected, 'utf8')).toBe('edited')
+    await electron.handlers.get('hermes:fs:trash')!({}, selected)
+    expect(electron.trashItem).toHaveBeenCalledWith(selected)
+    await electron.handlers.get('hermes:fs:rename')!({}, selected, 'renamed.txt')
+    expect(fs.readFileSync(path.join(dir, 'renamed.txt'), 'utf8')).toBe('edited')
+    expect(fs.readFileSync(sibling, 'utf8')).toBe('untouched')
+  }
+)
 
 describe('hermes:fs:reveal', () => {
   it('reveals a path that exists on this computer', async () => {

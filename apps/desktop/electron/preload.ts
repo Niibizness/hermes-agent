@@ -402,7 +402,20 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   writeClipboard: text => ipcRenderer.invoke('hermes:writeClipboard', text),
   readClipboard: () => ipcRenderer.invoke('hermes:readClipboard'),
   saveGatewayFile: payload => ipcRenderer.invoke('hermes:saveGatewayFile', payload),
-  saveImageFromUrl: url => ipcRenderer.invoke('hermes:saveImageFromUrl', url),
+  saveImageFromUrl: async url => {
+    // Only the renderer that owns the composer blob can resolve its object URL.
+    if (/^blob:/i.test(url)) {
+      const response = await fetch(url)
+      if (!response.ok) { throw new Error('Could not read the image') }
+
+      return ipcRenderer.invoke('hermes:saveImageFromUrl', url, {
+        data: await response.arrayBuffer(),
+        mimeType: response.headers.get('content-type')
+      })
+    }
+
+    return ipcRenderer.invoke('hermes:saveImageFromUrl', url)
+  },
   contextMenuEdit: command => ipcRenderer.invoke('hermes:context-menu:edit', command),
   contextMenuCopyImage: () => ipcRenderer.invoke('hermes:context-menu:copy-image'),
   contextMenuSpellcheck: action => ipcRenderer.invoke('hermes:context-menu:spellcheck', action),

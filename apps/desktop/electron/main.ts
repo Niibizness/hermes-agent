@@ -232,7 +232,6 @@ import { liveWindowState, overlayWindowState } from './connection-window-state'
 import { describeCrashReason, installCrashForensics } from './crash-forensics'
 import { createCrashRecoveryTracker, fileRunStateStore } from './crash-recovery-notice'
 import { resolveDesktopUserData } from './data-paths'
-import { parseDataUrl } from './data-url'
 import { extractDeepLink, handleLaunchDeepLink, registerDeepLinkProtocol as registerDeepLinkProtocolWith } from './deep-link-protocol'
 import { createPreflightGatewayRunner, DEFAULT_PLUGINS_BOOT_MESSAGE, DEFAULT_PLUGINS_BOOT_PHASE, DEFAULT_PLUGINS_POOL_PREFLIGHT_TIMEOUT_SECONDS } from './default-plugins-preflight'
 import { looksLikeDesktopAppBinary } from './desktop-app-binary'
@@ -472,7 +471,7 @@ import { registerPreparedSubmissions } from './prepared-submissions'
 import { attachPresenceSource, sendToEveryWindow } from './presence'
 import { capturePreviewContents } from './preview-capture'
 import { installPreviewFileScope } from './preview-file-scope'
-import { onPreviewWatchOwnerDestroyed, sendPreviewFileChangedToOwner } from './preview-file-watch'
+import { previewWatchDocument, sendPreviewFileChangedToOwner } from './preview-file-watch'
 import { previewGuestInputAction } from './preview-guest-escape'
 import { registerPreviewGuestIpc } from './preview-guest-ipc'
 import { commandFocusedGuest } from './preview-guest-offscreen'
@@ -592,6 +591,7 @@ import { loadRendererLoadErrorPage } from './renderer-load-error-page'
 import { attachRendererConsoleCapture, formatRendererBoundaryReport } from './renderer-log'
 import { fetchRosterSourceData } from './roster-source-fetch'
 import { rosterSourceStatus } from './roster-source-status'
+import { extensionForMimeType, saveImageFromUrl } from './save-image'
 import { registerSaveDialogIpc } from './save-text-file'
 import {
   classifyStoredSecret,
@@ -705,7 +705,6 @@ import {
 } from './updater/relaunch'
 import { startUpdateRelaunchWaiter } from './updater/relaunch-waiter'
 import { preflightStateDb } from './updater/state-db-preflight'
-import { filenameFromUrl } from './url-filename'
 import { registerUserDeviceIpc } from './user-device/ipc'
 import { isExternalVenvHolder, isHermesOwnedVenvDaemon } from './venv-holder-select'
 import { createWakeIndicatorWindowController } from './wake-indicator-window'
@@ -5261,116 +5260,6 @@ function mimeTypeForPath(filePath) {
   return MEDIA_MIME_TYPES[ext] || 'application/octet-stream'
 }
 
-function extensionForMimeType(mimeType) {
-  const type = String(mimeType || '')
-    .split(';')[0]
-    .trim()
-    .toLowerCase()
-
-  if (type === 'image/png') {
-    return '.png'
-  }
-
-  if (type === 'image/jpeg') {
-    return '.jpg'
-  }
-
-  if (type === 'image/gif') {
-    return '.gif'
-  }
-
-  if (type === 'image/webp') {
-    return '.webp'
-  }
-
-  if (type === 'image/bmp') {
-    return '.bmp'
-  }
-
-  if (type === 'image/svg+xml') {
-    return '.svg'
-  }
-
-  return ''
-}
-
-async function resourceBufferFromUrl(rawUrl) {
-  if (!rawUrl) {
-    throw new Error('Missing URL')
-  }
-
-  if (rawUrl.startsWith('data:')) {
-    return parseDataUrl(rawUrl)
-  }
-
-  if (/^file:/i.test(rawUrl)) {
-    const { resolvedPath } = await resolveReadableFileForIpc(rawUrl, { purpose: 'Image file' })
-    const buffer = await fs.promises.readFile(resolvedPath)
-
-    return { buffer, mimeType: mimeTypeForPath(resolvedPath) }
-  }
-
-  const parsed = new URL(rawUrl)
-  const client = parsed.protocol === 'https:' ? https : http
-
-  return new Promise((resolve, reject) => {
-    const req = client.get(parsed, res => {
-      if ((res.statusCode || 500) >= 400) {
-        reject(new Error(`Failed to fetch ${rawUrl}: ${res.statusCode}`))
-        res.resume()
-
-        return
-      }
-
-      const chunks: Buffer[] = []
-      res.on('error', reject)
-      res.on('data', chunk => chunks.push(chunk))
-      res.on('end', () => {
-        resolve({
-          buffer: Buffer.concat(chunks),
-          mimeType: res.headers['content-type'] || 'application/octet-stream'
-        })
-      })
-    })
-
-    req.on('error', reject)
-  })
-}
-
-async function saveImageFromUrl(rawUrl) {
-  const { buffer, mimeType } = (await resourceBufferFromUrl(rawUrl)) as any
-  const extension = extensionForMimeType(mimeType) || '.png'
-  // Generated-image URLs (fal.media etc.) usually end in an extensionless
-  // content hash. Keep the name but always guarantee an extension — without
-  // one Windows saves an unopenable "All Files" blob (#image18 report).
-  const baseName = filenameFromUrl(rawUrl, `image${extension}`)
-  const fallbackName = path.extname(baseName) ? baseName : `${baseName}${extension}`
-
-  let downloadsDir = ''
-
-  try {
-    downloadsDir = app.getPath('downloads')
-  } catch {
-    // Leave the dialog at its last-used location when the OS has no
-    // Downloads directory to offer.
-  }
-
-  const saveOpts = {
-    title: 'Save Image',
-    defaultPath: downloadsDir ? path.join(downloadsDir, fallbackName) : fallbackName,
-    filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'] }, { name: 'All Files', extensions: ['*'] }]
-  }
-  const result = await (mainWindow ? dialog.showSaveDialog(mainWindow, saveOpts) : dialog.showSaveDialog(saveOpts))
-
-  if (result.canceled || !result.filePath) {
-    return false
-  }
-
-  await fs.promises.writeFile(result.filePath, buffer)
-
-  return true
-}
-
 async function writeComposerImage(buffer, ext = '.png', name = '') {
   const rawExt = String(ext || '.png')
     .trim()
@@ -5401,7 +5290,7 @@ async function writeComposerImage(buffer, ext = '.png', name = '') {
 }
 
 function expandUserPath(filePath) {
-  const value = String(filePath || '').trim()
+  const value = String(filePath || '')
 
   if (value === '~') {
     return app.getPath('home')
@@ -5553,6 +5442,7 @@ async function filePathFromPreviewUrl(rawUrl) {
 }
 
 async function watchPreviewFile(owner, rawUrl) {
+  const lifetime = previewWatchDocument(owner)
   let filePath
 
   try {
@@ -5572,11 +5462,8 @@ async function watchPreviewFile(owner, rawUrl) {
   const targetName = path.basename(filePath)
   const id = crypto.randomBytes(12).toString('base64url')
   const initialSnapshot = process.platform === 'darwin' ? await fileWatchSnapshot(filePath).catch(() => null) : undefined
-  if (!owner || owner.isDestroyed()) { return { id, path: filePath } }
+  if (lifetime.aborted || owner.isDestroyed()) { return { id, path: filePath } }
   let timer: ReturnType<typeof setTimeout> | null = null
-  // Proactive teardown: the watch must not outlive the window that asked for
-  // it by whole quit-cycles waiting on a change event that never comes.
-  const offOwnerDestroyed = onPreviewWatchOwnerDestroyed(owner, () => stopPreviewFileWatch(id))
 
   const emit = () => {
     if (!fileExists(filePath)) {
@@ -5616,10 +5503,12 @@ async function watchPreviewFile(owner, rawUrl) {
       console.warn(`[hermes] fs.watch storm on ${watchDir} (${events} events within ${windowMs}ms); polling instead`)
   })
 
+  const retire = () => stopPreviewFileWatch(id)
+  lifetime.addEventListener('abort', retire)
   previewWatchers.set(id, {
     owner,
     close: () => {
-      offOwnerDestroyed()
+      lifetime.removeEventListener('abort', retire)
 
       if (timer) {
         clearTimeout(timer)
@@ -5667,6 +5556,7 @@ function requestOptionsWithHeaders(options: any = {}, headers = {}) {
  *  (the renderer reconciles on any tick; per-file edits stay on their own
  *  watches), so stopPreviewFileWatch/closePreviewWatchers manage these too. */
 async function watchDirectory(owner, rawDir) {
+  const lifetime = previewWatchDocument(owner)
   const watchDir = path.resolve(String(rawDir || ''))
 
   if (!fs.existsSync(watchDir) || !fs.statSync(watchDir).isDirectory()) {
@@ -5675,11 +5565,8 @@ async function watchDirectory(owner, rawDir) {
 
   const id = crypto.randomBytes(12).toString('base64url')
   const initialSnapshot = process.platform === 'darwin' ? await dirWatchSnapshot(watchDir).catch(() => null) : undefined
-  if (!owner || owner.isDestroyed()) { return { id, path: watchDir } }
+  if (lifetime.aborted || owner.isDestroyed()) { return { id, path: watchDir } }
   let timer: ReturnType<typeof setTimeout> | null = null
-  // Same proactive teardown as a file watch: a closed window's directory
-  // watch must not keep polling the disk-plugin door until quit.
-  const offOwnerDestroyed = onPreviewWatchOwnerDestroyed(owner, () => stopPreviewFileWatch(id))
 
   const emit = () => {
     sendPreviewFileChangedToOwner(owner, { id, path: watchDir, url: pathToFileURL(watchDir).toString() }, () =>
@@ -5709,10 +5596,12 @@ async function watchDirectory(owner, rawDir) {
       console.warn(`[hermes] fs.watch storm on ${watchDir} (${events} events within ${windowMs}ms); polling instead`)
   })
 
+  const retire = () => stopPreviewFileWatch(id)
+  lifetime.addEventListener('abort', retire)
   previewWatchers.set(id, {
     owner,
     close: () => {
-      offOwnerDestroyed()
+      lifetime.removeEventListener('abort', retire)
 
       if (timer) {
         clearTimeout(timer)
@@ -15478,7 +15367,13 @@ registerSaveDialogIpc(ipcMain, {
 
 ipcMain.handle('hermes:saveGatewayFile', (_event, payload) => saveGatewayFile(payload))
 
-ipcMain.handle('hermes:saveImageFromUrl', (_event, url) => saveImageFromUrl(String(url || '')))
+ipcMain.handle('hermes:saveImageFromUrl', (_event, url, blob) =>
+  saveImageFromUrl(String(url || ''), {
+    defaultDir: () => app.getPath('downloads'),
+    mimeTypeForPath,
+    showSaveDialog: options => (mainWindow ? dialog.showSaveDialog(mainWindow, options) : dialog.showSaveDialog(options))
+  }, blob)
+)
 
 // The custom context menu's edit verbs. They act on the SENDER's focused
 // element, so the renderer restores focus to the editable before invoking.

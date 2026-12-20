@@ -133,6 +133,7 @@ test.each(authCases)(
           // a default extension to append; the resolved name reaches it intact.
           expect(settings.defaultPath).toBe('server.bin')
           expect(settings.title).toBe('Save File')
+          expect(settings).toMatchObject({ properties: expect.arrayContaining(['showOverwriteConfirmation']) })
           expect(settings.filters).toEqual([
             { name: 'BIN File', extensions: ['bin'] },
             { name: 'All Files', extensions: ['*'] }
@@ -554,6 +555,7 @@ test('the data-url save dialog carries a file type too', async (): Promise<void>
   expect(seen).toEqual([
     {
       defaultPath: suggested,
+      properties: expect.arrayContaining(['showOverwriteConfirmation']),
       filters: [
         { name: 'BIN File', extensions: ['bin'] },
         { name: 'All Files', extensions: ['*'] }

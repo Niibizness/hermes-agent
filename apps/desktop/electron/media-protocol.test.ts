@@ -303,16 +303,20 @@ describe('createMediaProtocolHandler', () => {
     expect(url.searchParams.get('profile')).toBe('research')
   })
 
-  it('forwards the clip\'s session so the gateway resolves a session-relative path (#167008)', async () => {
+  it.each([
+    ['attachments/voice.m4a', 'attachments/voice.m4a'],
+    ['/workspace/clip.mp4', '/workspace/clip.mp4'],
+    ['file:///workspace/clip.mp4', '/workspace/clip.mp4']
+  ])('forwards the owning session to the gateway for %s', async (path, expectedPath) => {
     const deps = dependencies()
 
     await createMediaProtocolHandler(deps)(
-      request('hermes-media://remote/attachments%2Fvoice.m4a?connectionId=cloud&sessionId=sess-phone')
+      request(`hermes-media://remote/${encodeURIComponent(path)}?connectionId=cloud&sessionId=sess-phone`)
     )
 
     const url = new URL(vi.mocked(deps.fetchRemote).mock.calls[0][0])
 
-    expect(url.searchParams.get('path')).toBe('attachments/voice.m4a')
+    expect(url.searchParams.get('path')).toBe(expectedPath)
     expect(url.searchParams.get('session_id')).toBe('sess-phone')
   })
 

@@ -412,6 +412,7 @@ export interface GatewayFileSaveResult {
 export interface GatewaySaveDialogOptions {
   defaultPath: string
   filters?: SaveDialogFilter[]
+  properties: Array<'showOverwriteConfirmation'>
   title: string
 }
 
@@ -441,10 +442,13 @@ export interface StallWatchableBody {
 export function destroyStalledBody(res: StallWatchableBody, idleMs: number): void {
   let timer: ReturnType<typeof setTimeout> | undefined
   let watching = false
+  let paused = false
   const stop = (): void => clearTimeout(timer)
 
   const arm = (): void => {
     stop()
+    // The pump's earlier data listener may already have paused this very chunk.
+    if (paused) { return }
     timer = setTimeout(() => res.destroy(new Error(`Hermes backend download stalled: no data for ${idleMs}ms`)), idleMs)
   }
 
@@ -459,8 +463,14 @@ export function destroyStalledBody(res: StallWatchableBody, idleMs: number): voi
   res.on('newListener', (event: string) => {
     if (event === 'data' || event === 'readable') { queueMicrotask(watch) }
   })
-  res.on('pause', stop)
-  res.on('resume', () => { if (watching) { arm() } })
+  res.on('pause', () => {
+    paused = true
+    stop()
+  })
+  res.on('resume', () => {
+    paused = false
+    if (watching) { arm() }
+  })
   res.once('end', stop)
   res.once('close', stop)
 }
@@ -494,6 +504,7 @@ export async function finalizeGatewayDownload(
     const result: GatewaySaveDialogResult = await deps.showSaveDialog({
       defaultPath: filename,
       filters: saveDialogFilters(filename),
+      properties: ['showOverwriteConfirmation'],
       title: 'Save File'
     })
 
@@ -565,6 +576,7 @@ export async function saveGatewayDownload(
   const result: GatewaySaveDialogResult = await deps.showSaveDialog({
     defaultPath: context.suggested || context.fallbackName,
     filters: saveDialogFilters(context.suggested || context.fallbackName),
+    properties: ['showOverwriteConfirmation'],
     title: 'Save File'
   })
 

@@ -710,9 +710,14 @@ function assertExistingPathForOpen(resolvedPath: string, purpose = 'Open file') 
   }
 }
 
-function resolveRequestedPathForIpc(filePath, options: { purpose?: string; baseDir?: fs.PathOrFileDescriptor } = {}) {
+function resolveRequestedPathForIpc(
+  filePath,
+  options: { purpose?: string; baseDir?: fs.PathOrFileDescriptor; preserveWhitespace?: boolean } = {}
+) {
   const purpose = String(options.purpose || 'File read')
-  let raw = rejectUnsafePathSyntax(filePath, purpose)
+  const trimmed = rejectUnsafePathSyntax(filePath, purpose)
+  // A selected filesystem entry can have a distinct sibling at the trimmed path.
+  let raw = options.preserveWhitespace ? filePath : trimmed
 
   // Gateway-reported cwds (config `terminal.cwd`, remote sessions) routinely
   // arrive as `~/...`. Node's fs has no shell — without expansion the path

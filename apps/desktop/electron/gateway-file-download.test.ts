@@ -2,11 +2,12 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import path from 'node:path'
 
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 
 import { pathForRegistryBackendRequest } from './connection-config'
 import type { PumpDeps } from './gateway-file-download'
 import {
+  destroyStalledBody,
   downloadTempPath,
   filenameFromContentDisposition,
   gatewayFilePath,
@@ -27,10 +28,12 @@ class FakeResponse extends EventEmitter {
 
   pause() {
     this.paused = true
+    this.emit('pause')
   }
 
   resume() {
     this.resumed = true
+    this.emit('resume')
   }
 
   destroy() {
@@ -185,6 +188,27 @@ test('pumpStreamToFile applies backpressure: pauses on a full buffer and resumes
 
   res.emit('end')
   await promise
+})
+
+test('the idle timer excludes disk backpressure and restarts on drain', async () => {
+  vi.useFakeTimers()
+  try {
+    const res = new FakeResponse()
+    const ws = new FakeWriteStream([false])
+    destroyStalledBody(res, 100)
+    const pending = pumpStreamToFile(res, '/tmp/out.bin', recordingDeps(ws).deps)
+    await Promise.resolve()
+    res.emit('data', Buffer.from('chunk'))
+    vi.advanceTimersByTime(200)
+    assert.equal(res.destroyed, false)
+    ws.emit('drain')
+    vi.advanceTimersByTime(100)
+    assert.equal(res.destroyed, true)
+    res.emit('end')
+    await pending
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 test('pumpStreamToFile removes only the temp file and rejects on a write error', async () => {

@@ -311,6 +311,21 @@ describe('resolveMediaPlaybackSrc', () => {
     )
   })
 
+  it.each(['/workspace/clip.mp4', 'file:///workspace/clip.mp4', 'file:///work%73pace/clip.mp4'])(
+    'routes Electron playback of %s through its verified session workspace',
+    async path => {
+      vi.stubGlobal('window', { hermesDesktop: {} })
+      $connection.set({ connectionId: 'vps', mode: 'remote', profile: 'default' } as never)
+      setSessionOwnerResolver(id => (id === 'sess-ws' ? { connectionId: 'vps', profile: 'work' } : null))
+
+      const owned = new URL(await resolveMediaPlaybackSrc(path, undefined, 'sess-ws'))
+      expect(owned.searchParams.get('profile')).toBe('work')
+      expect(owned.searchParams.get('sessionId')).toBe('sess-ws')
+      const unknown = new URL(await resolveMediaPlaybackSrc(path, undefined, 'unknown'))
+      expect(unknown.searchParams.has('sessionId')).toBe(false)
+    }
+  )
+
   it('names the owning session on Electron playback of a session-relative clip (#167008)', async () => {
     vi.stubGlobal('window', { hermesDesktop: {} })
     $connection.set({ connectionId: 'vps', mode: 'remote', profile: 'default' } as never)
