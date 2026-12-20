@@ -1006,6 +1006,43 @@ class TestScopedLocks:
         assert json.loads(lock_path.read_text())["pid"] == 424242
 
 
+    def test_scoped_lock_cannot_reclaim_an_in_progress_write(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path))
+        acquire = status.acquire_scoped_lock
+        path = status._get_scope_lock_path("bot", "secret")
+        # Pause between exclusive creation and publishing the holder. A contender
+        # must hit kernel contention before it can interpret the empty record.
+        attempted = threading.Event()
+        write, lock = status._write_json_excl, status._try_acquire_file_lock
+        results = []
+
+        def observe_lock(*args, **kwargs):
+            held = lock(*args, **kwargs)
+            if not held:
+                attempted.set()
+            return held
+
+        def contend():
+            results.append(acquire("bot", "secret"))
+            attempted.set()
+
+        other = threading.Thread(target=contend)
+
+        def publish(file, record):
+            if threading.current_thread() is other:
+                return write(file, record)
+            path.touch(exist_ok=False)
+            other.start()
+            assert attempted.wait(10)
+            path.write_text(json.dumps(record), encoding="utf-8")
+
+        monkeypatch.setattr(status, "_try_acquire_file_lock", observe_lock)
+        monkeypatch.setattr(status, "_write_json_excl", publish)
+        assert acquire("bot", "secret")[0]
+        other.join(10)
+        # Same-PID reacquisition must see the first owner's complete record.
+        assert results[0][1]["pid"] == os.getpid()
+
     def test_acquire_scoped_lock_replaces_stale_record(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "locks"))
         lock_path = tmp_path / "locks" / "telegram-bot-token-2bb80d537b1da3e3.lock"

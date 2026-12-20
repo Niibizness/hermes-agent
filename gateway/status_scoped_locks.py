@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -119,13 +120,29 @@ def _scoped_lock_record_is_stale(existing: dict[str, Any], existing_pid: Optiona
     return _status._process_is_stopped(existing_pid)
 
 
+@contextlib.contextmanager
+def scoped_lock_guard(path: Path):
+    """Serialize record inspection and replacement on a stable inode, never the removable record."""
+    with path.with_suffix(".guard").open("a+", encoding="utf-8") as handle:
+        deadline = time.monotonic() + 5.0
+        while not _status._try_acquire_file_lock(handle):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out locking {path}")
+            time.sleep(0.01)
+        try:
+            yield
+        finally:
+            _status._release_file_lock(handle)
+
+
 def release_scoped_lock(scope: str, identity: str) -> None:
     """Release a scope lock owned by this PID. No start_time equality check: on-disk null vs a live
     fingerprint would wedge reconnects."""
     lock_path = _status._get_scope_lock_path(scope, identity)
-    record = _status._read_json_file(lock_path) or {}
-    if record.get("pid") == os.getpid() and scoped_lock_pid_is_ours(record):
-        _status._unlink_quietly(lock_path)
+    with contextlib.suppress(OSError), scoped_lock_guard(lock_path):
+        record = _status._read_json_file(lock_path) or {}
+        if record.get("pid") == os.getpid() and scoped_lock_pid_is_ours(record):
+            _status._unlink_quietly(lock_path)
 
 
 def release_all_scoped_locks(
@@ -138,13 +155,13 @@ def release_all_scoped_locks(
         return 0
     removed = 0
     for lock_file in lock_dir.glob("*.lock"):
-        if owner_pid is not None:
-            record = _status._read_json_file(lock_file) or {}
-            if _status._pid_from_record(record) != owner_pid or not scoped_lock_pid_is_ours(record) or (
-                owner_start_time is not None and record.get("start_time") != owner_start_time
-            ):
-                continue
-        with contextlib.suppress(OSError):
-            lock_file.unlink(missing_ok=True)
+        with contextlib.suppress(OSError), scoped_lock_guard(lock_file):
+            if owner_pid is not None:
+                record = _status._read_json_file(lock_file) or {}
+                if _status._pid_from_record(record) != owner_pid or not scoped_lock_pid_is_ours(record) or (
+                    owner_start_time is not None and record.get("start_time") != owner_start_time
+                ):
+                    continue
+            lock_file.unlink()
             removed += 1
     return removed

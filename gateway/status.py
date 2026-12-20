@@ -1487,7 +1487,10 @@ def acquire_scoped_lock(
     not use the lock dir at all."""
     lock_path = _get_scope_lock_path(scope, identity)
     try:
-        acquired = _acquire_scoped_lock_at(lock_path, scope, identity, metadata)
+        from gateway.status_scoped_locks import scoped_lock_guard
+        make_user_dir(lock_path.parent, parents=True, exist_ok=True)
+        with scoped_lock_guard(lock_path):
+            acquired = _acquire_scoped_lock_at(lock_path, scope, identity, metadata)
     except PermissionError as exc:
         raise unusable_lock_dir(lock_path.parent, exc) from exc
     unusable_lock_dir_recovered(lock_path.parent)
@@ -1499,7 +1502,6 @@ def _acquire_scoped_lock_at(
 ) -> tuple[bool, Optional[dict[str, Any]]]:
     from gateway.status_scoped_locks import _scoped_lock_record_is_stale
 
-    make_user_dir(lock_path.parent, parents=True, exist_ok=True)
     # An existing lock this token may not read (left by an elevated gateway) must raise here:
     # ``_read_json_file`` would call it empty and O_EXCL "in use", a conflict with no holder.
     with contextlib.suppress(FileNotFoundError), open(lock_path, "rb"):
@@ -1530,9 +1532,7 @@ def _acquire_scoped_lock_at(
             return True, existing
         if not _scoped_lock_record_is_stale(existing, existing_pid):
             return False, existing
-        # Rename to a tombstone instead of unlink(): with unlink()+O_EXCL two racing starters
-        # could both win. os.replace() lets exactly one claim it; a failed replace means another
-        # racer claimed it and O_EXCL below decides.
+        # Keep the tombstone + exclusive create for older writers without the guard.
         with contextlib.suppress(OSError):
             tombstone = lock_path.with_name(lock_path.name + ".stale")
             os.replace(lock_path, tombstone)
