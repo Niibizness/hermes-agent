@@ -160,14 +160,19 @@ async def _commit(adapter, session_key, burst, previous):
             raise  # every absorbed caller sees it (``_settle``)
         # A cursor snapshot may already include every absorbed event. Invalidate it before
         # releasing the commit barrier, even if the reader is still inside the batch.
-        if '_durable_persist' in adapter.__dict__:
-            adapter._durable_persist = None
-        if failed := getattr(adapter, '_busy_burst_failed', None):
-            failed([burst.head, *burst.absorbed])
+        invalidate_busy_inputs(adapter, [burst.head, *burst.absorbed])
         if isinstance(exc, asyncio.CancelledError):
             raise
         # No caller waits on a serial reader's burst: log it as its receive loop would have.
         logger.exception('[%s] Busy burst for %s was not queued', adapter.name, session_key)
+
+
+def invalidate_busy_inputs(adapter, events):
+    """Roll back the reader's snapshot before releasing an unsuccessful admission."""
+    if '_durable_persist' in adapter.__dict__:
+        adapter._durable_persist = None
+    if failed := getattr(adapter, '_busy_burst_failed', None):
+        failed(events)
 
 
 def _settle(burst, task):

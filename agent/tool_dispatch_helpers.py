@@ -432,7 +432,7 @@ def _extract_parallel_scope_paths(
             resolved = (_resolve_path_for_task(raw, task_id) for raw in raw_paths if isinstance(raw, str) and raw.strip())
             # Remote paths live in their own namespace. Only host paths have local symlinks.
             return list(dict.fromkeys(_canonical_path(str(p)) if isinstance(p, Path) else p for p in resolved))
-        except (ValueError, OSError):
+        except (ValueError, OSError, RuntimeError):
             return []  # an unknown workspace is a sequential barrier
     # dict.fromkeys dedupes while preserving first-seen order.
     return list(dict.fromkeys(_canonical_path(raw, execution_cwd) for raw in raw_paths if isinstance(raw, str) and raw.strip()))

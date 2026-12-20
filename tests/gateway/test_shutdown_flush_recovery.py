@@ -165,6 +165,43 @@ def test_unreadable_predecessor_holds_back_its_session(flush_dir, monkeypatch, s
     assert _contents(db) == ["independent", "call", "result"]
 
 
+@pytest.mark.parametrize("recovery", ["restart", "live", "legacy"])
+def test_unreadable_transcript_holds_resolved_shutdown_queue(flush_dir, monkeypatch, make_store, boot_db, recovery):
+    from gateway import shutdown_flush
+
+    db = MagicMock()
+    boot_db(db)
+    store = make_store(db)
+    monkeypatch.setattr(store, "resolve_session_id_for_key", lambda key, **kw: ("one", _beside(db)))
+    monkeypatch.setattr(store, "_persistence_for_key", lambda key: _beside(db))
+    first = shutdown_flush.spool_dropped_transcript_message("one", {"role": "assistant", "content": "old"})
+    assert first
+    if recovery == "legacy":
+        first = first.rename(flush_dir / "pending-legacy.json")
+    ts = json.loads(first.read_text())["ts"]
+    with patch("gateway.shutdown_flush.time.time", return_value=ts + 1 if recovery == "restart" else ts):
+        assert shutdown_flush.flush_pending_to_file({"route": "head"}) == 1
+        assert shutdown_flush.flush_overflow_to_file({"route": ["tail"]}) == 1
+    read = Path.read_text
+
+    def unavailable(path, *args, **kwargs):
+        if path == first:
+            raise PermissionError("temporarily unavailable")
+        return read(path, *args, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(Path, "read_text", unavailable)
+        assert _boot(store) == 0
+        assert not _contents(db)
+    if recovery != "restart":
+        store.append_to_transcript("one", {"role": "user", "content": "live"})
+        assert _contents(db) == ["old", "head", "tail", "live"]
+    else:
+        assert _boot(store) == 3
+        assert _contents(db) == ["old", "head", "tail"]
+    assert not list(flush_dir.glob("*.json"))
+
+
 def test_unreadable_legacy_spool_defers_live_rows_until_indexed(flush_dir, monkeypatch, make_store, boot_db):
     first = _write_spool(flush_dir, "pending-z.json", "one", {"role": "assistant", "content": "call"}, ts=1, seq=0)
     _write_spool(flush_dir, "pending-a.json", "one", {"role": "tool", "content": "result"}, ts=1, seq=1)

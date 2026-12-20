@@ -2,6 +2,7 @@
 
 import os
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -48,7 +49,8 @@ def _seed_pending_recovery(store, session_id):
 
 
 @pytest.mark.parametrize("operation", ["rewind", "rewrite"])
-def test_history_edit_invalidates_stalled_spool(tmp_path, monkeypatch, operation):
+@pytest.mark.parametrize("locked", [False, True])
+def test_history_edit_invalidates_stalled_spool(tmp_path, monkeypatch, operation, locked):
     from gateway.shutdown_flush import recover_pending_to_db
 
     store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
@@ -63,13 +65,53 @@ def test_history_edit_invalidates_stalled_spool(tmp_path, monkeypatch, operation
         patch.setattr(store, "_append_transcript_message", offline)
         for i in range(3):
             store.append_to_transcript(sid, {"role": "assistant", "content": f"stale {i}"})
+    if locked:
+        def lock_json(method):
+            def guarded(path, *args, **kwargs):
+                if path.suffix == ".json" and path.parent.name == "pending_messages":
+                    raise PermissionError("locked")
+                return method(path, *args, **kwargs)
+            return guarded
+
+        monkeypatch.setattr(Path, "unlink", lock_json(Path.unlink))
+        monkeypatch.setattr(Path, "replace", lock_json(Path.replace))
     if operation == "rewind":
         assert store.rewind_session(sid)
     else:
         assert store.rewrite_transcript(sid, [])
+    monkeypatch.setattr("gateway.shutdown_flush._REPLAYED_UNREMOVABLE", set())
     assert recover_pending_to_db(store.persistence) == 0
     store.append_to_transcript(sid, {"role": "user", "content": "new"})
     assert [row["content"] for row in transcript_rows(store.persistence, sid)] == ["new"]
+
+
+@pytest.mark.parametrize("operation", ["rewind", "rewrite"])
+def test_history_edit_defers_before_commit_if_legacy_spool_is_unreadable(tmp_path, monkeypatch, operation):
+    from gateway.shutdown_flush import spool_dropped_transcript_message
+
+    store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
+    sid = "legacy-history"
+    seed_session(store.persistence, sid, "test")
+    seed_messages(store.persistence, sid, {"role": "user", "content": "old ask"})
+    path = spool_dropped_transcript_message(sid, {"role": "assistant", "content": "answer"})
+    assert path
+    legacy = path.rename(path.with_name("pending-legacy.json"))
+    store.mark_spooled_drop_sessions({""})
+    read = Path.read_text
+
+    def unavailable(path, *args, **kwargs):
+        if path == legacy:
+            raise PermissionError("locked")
+        return read(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", unavailable)
+        if operation == "rewind":
+            assert store.rewind_session(sid) is None
+        else:
+            assert not store.rewrite_transcript(sid, [])
+    store.append_to_transcript(sid, {"role": "user", "content": "next"})
+    assert [row["content"] for row in transcript_rows(store.persistence, sid)] == ["old ask", "answer", "next"]
 
 
 def test_rewrite_transcript_keeps_pending_recovery_state_when_lease_rejects(
@@ -80,6 +122,8 @@ def test_rewrite_transcript_keeps_pending_recovery_state_when_lease_rejects(
     seed_session(store.persistence, session_id, "test")
     seed_messages(store.persistence, session_id, {"role": "user", "content": "old ask"})
     pending = _seed_pending_recovery(store, session_id)
+    spooled = store._spool_pending_row(session_id, {"role": "assistant", "content": "on disk"})
+    assert spooled
     before = transcript_rows(store.persistence, session_id, ALL_ROWS)
     holder = f"pid={os.getpid()}:turn=foreign"
     assert store.persistence.coordination.try_acquire_turn_lease(
@@ -96,6 +140,8 @@ def test_rewrite_transcript_keeps_pending_recovery_state_when_lease_rejects(
     assert transcript_rows(store.persistence, session_id, ALL_ROWS) == before
     assert store._dirty_transcripts[session_id] == [pending]
     assert store._transcript_append_failures[session_id] == 3
+    from gateway.shutdown_flush import transcript_spool_index
+    assert list(transcript_spool_index()[session_id]) == [spooled]
 
     store.persistence.coordination.release_turn_lease(session_id=session_id, holder=holder)
     assert store.rewrite_transcript(
@@ -106,6 +152,7 @@ def test_rewrite_transcript_keeps_pending_recovery_state_when_lease_rejects(
     )
     assert session_id not in store._dirty_transcripts
     assert session_id not in store._transcript_append_failures
+    assert not spooled.exists()
 
 
 def test_rewind_session_keeps_pending_recovery_state_when_lease_rejects(

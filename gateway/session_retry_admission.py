@@ -30,6 +30,15 @@ class RetryRewrite:
     applied: bool = False
     taken: bool = field(default=False, repr=False)
 
+    def admit(self, session_store, **kwargs):
+        """Fence the old spool in the same worker that commits the retry, before any drain can run."""
+        with session_store.transcript_edit(self.rewrite.session_id) as commit:
+            row, created = self.store.admissions.admit(**kwargs, rewrite=self.rewrite)
+            if created:
+                self.applied = True
+                commit()
+            return row, created
+
 
 def bind(rewrite: RetryRewrite):
     return _bound.set(rewrite)

@@ -719,8 +719,13 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
             delivery_event._turn_marker_handoff = event._turn_marker_handoff
             _hand_back_delivery_choice(event, delivery_event)
             delivered = await deliver_response(adapter, delivery_event, session_key, response)
-        except Exception as exc:
-            if not accepted.done() or (durable and not committed.done()):
+        except (Exception, asyncio.CancelledError) as exc:
+            if not durable and not committed.done() and getattr(adapter, 'serial_receive_loop', False):
+                # Direct inputs have no burst commit task to invalidate the cursor. Do it
+                # before this observer finishes and releases _hold_until_committed.
+                from gateway.session_ingress_burst import invalidate_busy_inputs
+                invalidate_busy_inputs(adapter, [event])
+            if isinstance(exc, asyncio.CancelledError) or not accepted.done() or (durable and not committed.done()):
                 # A position behind an earlier capture can be reserved before admission fails.
                 raise
             logger.error('[%s] Queued busy follow-up failed: %s', adapter.name, exc, exc_info=True)

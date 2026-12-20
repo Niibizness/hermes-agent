@@ -65,8 +65,8 @@ class BuzzCursorMixin:
     def _save_cursors(self) -> None:
         """Persist every watched channel's cursor.  Never raises."""
         payload = self._cursor_payload()
-        self._write_cursors(self._cursor_path(), payload)
-        self._committed_channels = payload["channels"]
+        if self._write_cursors(self._cursor_path(), payload):
+            self._committed_channels = payload["channels"]
 
     def _busy_burst_failed(self, events) -> None:
         """Allow redelivery and keep this channel at its last durable cursor until then."""
@@ -78,12 +78,14 @@ class BuzzCursorMixin:
             state["last_ts"] = self._committed_channels.get(channel, {}).get("last_ts", 0)
 
     @staticmethod
-    def _write_cursors(path: Path, payload: dict) -> None:
+    def _write_cursors(path: Path, payload: dict) -> bool:
         try:
             from utils import atomic_json_write
             atomic_json_write(path, payload, indent=None)
+            return True
         except Exception:
             logger.debug("Buzz: could not persist channel cursors", exc_info=True)
+            return False
 
     @staticmethod
     def _cursor_mark(state: dict) -> tuple:
@@ -101,8 +103,8 @@ class BuzzCursorMixin:
         async def persist() -> None:
             # The write fsyncs + renames, and on the WebSocket transport this runs once per inbound event.
             async with self._cursor_write_lock:
-                if generation > self._cursor_written:
+                if generation > self._cursor_written and await asyncio.to_thread(
+                        self._write_cursors, self._cursor_path(), payload):
                     self._cursor_written = generation
                     self._committed_channels = payload["channels"]
-                    await asyncio.to_thread(self._write_cursors, self._cursor_path(), payload)
         return persist

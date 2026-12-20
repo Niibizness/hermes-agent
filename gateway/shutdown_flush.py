@@ -168,10 +168,11 @@ def spool_dropped_transcript_message(session_id: str, message: dict[str, Any]) -
         return None
 
 
-def transcript_spool_index() -> dict[str, deque[Path]]:
+def transcript_spool_index(*, pending_store=None) -> dict[str, deque[Path]]:
     """Build the live queue once. Legacy UUID-only files need a payload read to identify them."""
     sessions: dict[Path, str] = {}
-    paths = _order_flush_files(_get_flush_dir().glob("pending-*.json"), sessions=sessions)
+    paths = _order_flush_files(_get_flush_dir().glob("pending-*.json"), sessions=sessions,
+                               pending_store=pending_store)
     index: dict[str, deque[Path]] = {}
     for path in paths:
         if sid := sessions.get(path):
@@ -213,15 +214,22 @@ def drain_transcript_spool(session_id: str, replay, *, db_known_failing: bool = 
         except (ValueError, RecursionError):
             paths.popleft()
             continue
-        # A parseable non-object file (scalar/list) cannot be attributed to any session: skip it
-        # like unparseable JSON instead of letting ``.get`` abort the whole drain.
-        if (not isinstance(payload, dict)
-                or payload.get("reason") != TRANSCRIPT_CAP_DROP_REASON
-                or payload.get("session_key") != session_id):
+        if not isinstance(payload, dict):
             paths.popleft()
             continue
         data = payload.get("data")
-        message = data.get("message") if isinstance(data, dict) else None
+        if payload.get("reason") == TRANSCRIPT_CAP_DROP_REASON:
+            if payload.get("session_key") != session_id:
+                paths.popleft()
+                continue
+            message = data.get("message") if isinstance(data, dict) else None
+        elif isinstance(data, dict) and data.get("text") and payload.get("reason") != AGENT_HISTORY_REASON:
+            # Only boot recovery can put a shutdown slot in this queue, after resolving
+            # its routing key to the session that owns this drain.
+            message = {"role": "user", "content": data["text"], "timestamp": payload.get("ts")}
+        else:
+            paths.popleft()
+            continue
         if not isinstance(message, dict):
             logger.warning("Removing structurally invalid transcript spool file %s", path)
             path.unlink(missing_ok=True)
@@ -292,12 +300,14 @@ def _sort_number(value: Any) -> float:
 
 
 def _spool_sort_key(payload: dict[str, Any], name: str) -> tuple:
-    """Drop-order key ``(ts, seq, filename)`` for one spool payload. The live drain and the restart
+    """Drop-order key ``(ts, kind, seq, filename)`` for one spool payload. The live drain and the restart
     pass both sort on it, so they replay a session's files in the same order."""
     # seq is per process (_TRANSCRIPT_SPOOL_SEQ) and ts has one-second resolution, so files two
     # processes spool in the same second can interleave; within one process the order is exact.
     # Slot heads have no seq and overflow tails start at zero, so a missing seq sorts as -1.
-    return _sort_number(payload.get("ts")), _sort_number(payload.get("seq", -1)), name
+    # A shutdown queue follows the transcript already spooled in the same second.
+    return (_sort_number(payload.get("ts")), int(payload.get("reason") != TRANSCRIPT_CAP_DROP_REASON),
+            _sort_number(payload.get("seq", -1)), name)
 
 
 def is_row_rejection(exc: BaseException) -> bool:
@@ -343,6 +353,48 @@ def _quarantine_spool_file(path: Path, session_id: str, exc: BaseException) -> N
                    session_id, exc, target)
 
 
+@contextlib.contextmanager
+def stage_spool_invalidation(paths):
+    """Fence replay before editing history, even if Windows locks the payload itself.
+
+    An unsuccessful edit removes only the markers. After commit a locked payload keeps
+    its marker across restarts. In either case the original JSON remains recoverable
+    if the process stops between staging and the database write.
+    """
+    from utils import atomic_json_write
+
+    staged = []
+    committed = False
+
+    def commit():
+        nonlocal committed
+        committed = True
+
+    try:
+        for path in paths:
+            marker = path.with_suffix(".superseded")
+            atomic_json_write(marker, {"file": path.name}, mode=0o600, fsync_dir=True)
+            staged.append((path, marker))
+        yield commit
+    finally:
+        for path, marker in staged:
+            try:
+                if committed:
+                    path.unlink(missing_ok=True)
+                marker.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Could not clean up transcript spool %s (edit committed=%s): %s",
+                               path, committed, exc)
+
+
+def _superseded(path: Path) -> bool:
+    try:
+        path.with_suffix(".superseded").stat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _transcript_filename(path: Path) -> tuple[int, int, str] | None:
     if path.name.startswith("pending-transcript-"):
         try:
@@ -353,7 +405,7 @@ def _transcript_filename(path: Path) -> tuple[int, int, str] | None:
     return None
 
 
-def _order_flush_files(paths, *, sessions: dict[Path, str] | None = None) -> list[Path]:
+def _order_flush_files(paths, *, sessions: dict[Path, str] | None = None, pending_store=None) -> list[Path]:
     """Order recovery payloads by :func:`_spool_sort_key`, as :func:`drain_transcript_spool` does.
     The store restores a conversation by AUTOINCREMENT id and spool files have random names, so
     any other order permanently scrambles the recovered transcript.
@@ -363,13 +415,13 @@ def _order_flush_files(paths, *, sessions: dict[Path, str] | None = None) -> lis
     """
     entries = []
     for path in paths:
-        if path in _REPLAYED_UNREMOVABLE:
+        if path in _REPLAYED_UNREMOVABLE or _superseded(path):
             continue
         if metadata := _transcript_filename(path):
             ts, seq, sid = metadata
             if sessions is not None:
                 sessions[path] = sid
-            entries.append(((0, ts, seq, path.name), path))
+            entries.append(((0, ts, 0, seq, path.name), path))
             continue
         try:
             payload = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -381,6 +433,11 @@ def _order_flush_files(paths, *, sessions: dict[Path, str] | None = None) -> lis
             if (sessions is not None and payload.get("reason") == TRANSCRIPT_CAP_DROP_REASON
                     and isinstance(payload.get("session_key"), str)):
                 sessions[path] = payload["session_key"]
+            elif sessions is not None and pending_store is not None:
+                # Boot could not index a legacy file, so no resolved queue was handed
+                # to the live writer. Rebuild the shutdown slots alongside the drops.
+                if sid := _pending_slot_session(pending_store, payload):
+                    sessions[path] = sid
             entries.append(((0, *_spool_sort_key(payload, path.name)), path))
         else:
             entries.append(((1, 0.0, 0.0, path.name), path))
@@ -421,6 +478,21 @@ def _resolve_payload_session(session_resolver, source_key, payload: dict[str, An
     return None
 
 
+def _pending_slot_session(store, payload):
+    from gateway.session import SessionSource
+
+    data, key = payload.get("data"), payload.get("session_key")
+    if (payload.get("reason") in (AGENT_HISTORY_REASON, TRANSCRIPT_CAP_DROP_REASON)
+            or not isinstance(data, dict) or not data.get("text") or not key):
+        return None
+    if sid := data.get("session_id"):
+        return sid if isinstance(sid, str) else None
+    resolved = _resolve_payload_session(
+        store.resolve_session_id_for_key, lambda source: store._generate_session_key(SessionSource.from_dict(source)),
+        payload, key)
+    return resolved[0] if resolved else None
+
+
 def recover_pending_to_db(persistence=None, *, session_resolver=None, source_key=None) -> int:
     """Replay flush-dir ``*.json`` files into state.db; return the number of messages recovered.
     See :func:`recover_pending_spool`, which also reports the sessions it held back."""
@@ -429,7 +501,7 @@ def recover_pending_to_db(persistence=None, *, session_resolver=None, source_key
 
 
 def recover_pending_spool(persistence=None, *, session_resolver=None,
-                          source_key=None) -> tuple[int, set[str]]:
+                          source_key=None, held_paths: dict[str, deque[Path]] | None = None) -> tuple[int, set[str]]:
     """Replay flush-dir ``*.json`` files via ``messages.append``, deleting each on success.
 
     ``persistence`` is a storage interface handle; ``None`` opens (and afterwards closes) one on the
@@ -462,14 +534,14 @@ def recover_pending_spool(persistence=None, *, session_resolver=None,
     recovered = 0
     # Sessions whose spool replay already failed this pass -> files held back for them. Ordering is a
     # per-session property, so one unhealthy session must not hold back the others.
-    blocked_sessions: dict[str, int] = {}
+    blocked_sessions: dict[str, deque[Path]] = {}
     try:
         for path in flush_files:
             if path in _REPLAYED_UNREMOVABLE:
                 continue
             sid = sessions.get(path)
             if sid and sid in blocked_sessions:
-                blocked_sessions[sid] += 1
+                blocked_sessions[sid].append(path)
                 continue
             # One unparseable payload or rejected append must only skip THIS file: the file is
             # never unlinked, so aborting the pass would re-poison every later boot.
@@ -488,7 +560,7 @@ def recover_pending_spool(persistence=None, *, session_resolver=None,
             # health: allow BLE001 -- per-file boundary moved unchanged from recover_pending_to_db; a traceback per locked-DB file would only add noise
             except Exception as exc:
                 if sid and isinstance(exc, OSError):
-                    blocked_sessions.setdefault(sid, 1)
+                    blocked_sessions.setdefault(sid, deque([path]))
                 logger.warning("Failed to recover pending message from %s: %s", path, exc)
     finally:
         if own_store:  # shutdown cancellation/interrupt must not strand an owned store
@@ -499,14 +571,16 @@ def recover_pending_spool(persistence=None, *, session_resolver=None,
     if blocked_sessions:
         # Otherwise a spool dir that never empties gives an operator no reason why.
         logger.info("Held back %d spooled transcript file(s) for the next start after a failed replay: %s",
-                    sum(blocked_sessions.values()),
-                    ", ".join(f"{sid} ({count})" for sid, count in blocked_sessions.items()))
+                    sum(map(len, blocked_sessions.values())),
+                    ", ".join(f"{sid} ({len(paths)})" for sid, paths in blocked_sessions.items()))
+    if held_paths is not None:
+        held_paths.update(blocked_sessions)
     return recovered, set(blocked_sessions)
 
 
 def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
                          session_resolver=None, source_key=None,
-                         blocked_sessions: dict[str, int]) -> bool:
+                         blocked_sessions: dict[str, deque[Path]]) -> bool:
     """Append one flush payload through ``persistence``; False when it was not replayed (the file is
     kept, or quarantined when the database rejected the row itself)."""
     from persistence.conversation.messages import NewMessage
@@ -524,7 +598,7 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
             # An older message for this session could not be replayed. Writing this one now would give
             # it a lower row id than the message it follows, permanently inverting the transcript, so
             # leave it for the next start.
-            blocked_sessions[spooled_sid] += 1
+            blocked_sessions[spooled_sid].append(path)
             return False
         try:
             fields = transcript_append_kwargs(spooled_sid, message, fallback_ts=payload.get("ts"))
@@ -536,7 +610,7 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
                 return False
             # Same contract as drain_transcript_spool: stop this session's replay on the first failure
             # and keep the remaining spool files for the next attempt.
-            blocked_sessions[spooled_sid] = 1
+            blocked_sessions[spooled_sid] = deque([path])
             raise
         return True
     session_key, data = payload.get("session_key", ""), payload.get("data", {})
@@ -560,8 +634,16 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
                        "session_key-to-id resolution failed. "
                        "The message text is preserved in %s", session_key, path)
         return False
-    target.messages.append(session_id, NewMessage(role="user", content=text,
-                                                  timestamp=payload.get("ts", int(time.time()))))
+    if session_id in blocked_sessions:
+        blocked_sessions[session_id].append(path)
+        return False
+    try:
+        target.messages.append(session_id, NewMessage(role="user", content=text,
+                                                      timestamp=payload.get("ts", int(time.time()))))
+    except Exception as exc:
+        if not is_row_rejection(exc):
+            blocked_sessions[session_id] = deque([path])
+        raise
     return True
 
 
@@ -589,8 +671,14 @@ def recover_gateway_pending(runner) -> int:
         # The store's own key for the queued event's source, whatever the adapter keyed it by.
         return store._generate_session_key(SessionSource.from_dict(source))
 
-    recovered, held_back = recover_pending_spool(session_resolver=resolve, source_key=source_key)
-    store.mark_spooled_drop_sessions(held_back)
+    def recover_home():
+        held_paths = {}
+        count, held_back = recover_pending_spool(session_resolver=resolve, source_key=source_key,
+                                                held_paths=held_paths)
+        store.mark_spooled_drop_sessions(held_back, paths=held_paths)
+        return count
+
+    recovered = recover_home()
     if not getattr(runner.config, "multiplex_profiles", False):
         return recovered
     launch_home = Path(get_hermes_home()).resolve()
@@ -599,8 +687,7 @@ def recover_gateway_pending(runner) -> int:
             continue
         token = set_hermes_home_override(str(home))
         try:
-            count, held_back = recover_pending_spool(session_resolver=resolve, source_key=source_key)
-            store.mark_spooled_drop_sessions(held_back)
+            count = recover_home()
         except Exception:  # one profile's unreadable spool must not strand the others'
             logger.warning("Pending-message recovery failed for profile %s", name, exc_info=True)
             continue

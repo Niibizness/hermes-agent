@@ -40,6 +40,17 @@ def test_planner_reserves_task_paths_before_terminal_start(tmp_path, monkeypatch
     assert plan_tool_execution(None, calls, "fresh-task") == [("sequential", calls)]
 
 
+def test_planner_treats_symlink_loop_as_a_barrier(monkeypatch):
+    from agent.tool_executor import plan_tool_execution
+
+    def loop(path, task_id):
+        raise RuntimeError("Symlink loop")
+
+    monkeypatch.setattr("terminal_backends.workspace_paths._resolve_path_for_task", loop)
+    calls = [_tc("write_file", '{"path":"loop","content":"new"}'), _tc("web_search")]
+    assert plan_tool_execution(None, calls, "fresh-task") == [("sequential", calls)]
+
+
 def _assert_budget_replaced(content: str) -> None:
     """The oversized result must have been replaced by budget enforcement.
 

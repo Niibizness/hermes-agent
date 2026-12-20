@@ -70,6 +70,47 @@ def _spool_files(home):
 
 
 class TestSpoolOnDrop:
+    def test_outage_indexes_the_home_once_across_sessions(self, spool_home, monkeypatch):
+        from pathlib import Path
+
+        db = BrokenThenHealedDb()
+        store = _make_store(db)
+        store._TRANSCRIPT_APPEND_FAILURE_ESCALATION_THRESHOLD = 3
+        scans, glob = [], Path.glob
+
+        def count(path, *args, **kwargs):
+            if path == spool_home / "pending_messages":
+                scans.append(path)
+            return glob(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "glob", count)
+        for sid in ("one", "two", "three", "four"):
+            for i in range(4):
+                store.append_to_transcript(sid, {"role": "user", "content": str(i)})
+        assert len(scans) <= 1
+        db.broken = False
+        now = time.monotonic()
+        monkeypatch.setattr(time, "monotonic", lambda: now + 60)
+        store.append_to_transcript("four", {"role": "user", "content": "4"})
+        assert [row["content"] for row in db.rows] == list("01234")
+
+    def test_replaced_store_diversion_drains_before_live_writes(self, spool_home, monkeypatch):
+        from persistence.core.errors import StoreReplaced
+
+        db = BrokenThenHealedDb()
+        store = _make_store(db)
+
+        def replaced(**kwargs):
+            raise StoreReplaced("replaced")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "append_message", replaced)
+            store.append_to_transcript("one", {"role": "user", "content": "diverted"})
+        db.broken = False
+        store.append_to_transcript("one", {"role": "user", "content": "live"})
+        assert [row["content"] for row in db.rows] == ["diverted", "live"]
+        assert not _spool_files(spool_home)
+
     def test_sustained_outage_bounds_replay_io_and_preserves_order(self, spool_home, monkeypatch):
         from pathlib import Path
 

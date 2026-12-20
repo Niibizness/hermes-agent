@@ -731,7 +731,6 @@ class GatewaySessionCommandsMixin:
             planned = ActiveReplace(session_id, tuple(dict(m) for m in truncated), tuple(pinned))
 
         def committed():
-            self.session_store._clear_dirty_transcript(session_id)
             session_entry.last_prompt_tokens = 0  # transcript was truncated
             self._record_model_friction("retry", event.source, session_id)
         rewrite = retry_admission.RetryRewrite(store=store, rewrite=planned, source=event.source, on_commit=committed)

@@ -340,6 +340,50 @@ def _buzz_event(i, text):
 
 
 @pytest.mark.asyncio
+async def test_buzz_direct_failure_behind_capture_retries_before_advancing_cursor(monkeypatch, tmp_path):
+    adapter, state, source = _buzz(monkeypatch)
+    owner = await _busy_owner(monkeypatch, adapter, source)
+    entered, release = _hold_capture(monkeypatch)
+    await adapter._handle_events('chan', state, [dict(_buzz_event(1, 'seed'), kind=0)])
+    # A failed disk write cannot become the rollback point for the next failed admission.
+    def locked(*args, **kwargs):
+        raise PermissionError("locked cursor")
+
+    with monkeypatch.context() as patch:
+        patch.setattr('utils.atomic_json_write', locked)
+        await adapter._handle_events('chan', state, [dict(_buzz_event(4, 'unsaved'), kind=0)])
+    clip = tmp_path / 'clip.mp4'
+    clip.write_bytes(b'video bytes' * 100)
+    video = MessageEvent(text='', source=source, message_id='V', message_type=MessageType.VIDEO,
+                         media_urls=[str(clip)], media_types=['video/mp4'])
+    admit = owner.authority._admit_native
+
+    async def fail_text(event, *args):
+        if event.message_id == 'e2':
+            raise OSError('admission unavailable')
+        return await admit(event, *args)
+
+    batch = [_buzz_event(2, 'direct')]
+    with monkeypatch.context() as patch:
+        patch.setattr(owner.authority, '_admit_native', fail_text)
+        capture = asyncio.create_task(adapter.handle_message(video))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            await asyncio.wait_for(adapter._handle_events('chan', state, batch), 5)
+            assert adapter._uncommitted_inputs
+        finally:
+            release.set()
+        await asyncio.wait_for(capture, 10)
+        await async_wait_until(lambda: not hasattr(adapter, '_durable_persist'), timeout=10)
+    await adapter._handle_events('chan', state, [dict(_buzz_event(3, 'later'), kind=0)])
+    adapter._load_cursors()
+    assert adapter._restored_cursors['chan']['seen'] == ['e1']
+    assert state['last_ts'] == _BUZZ_START + 1
+    await adapter._handle_events('chan', state, batch)
+    assert await owner.settle(3) == [('', 1), ('direct', 0)]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("position_reserved", [False, True])
 async def test_buzz_failed_burst_keeps_last_cursor_until_redelivery(monkeypatch, position_reserved):
     from gateway.session_authority import messaging_admission
@@ -347,7 +391,7 @@ async def test_buzz_failed_burst_keeps_last_cursor_until_redelivery(monkeypatch,
     adapter, state, source = _buzz(monkeypatch)
     owner = await _busy_owner(monkeypatch, adapter, source, busy_text_mode='queue')
     saved = []
-    monkeypatch.setattr(adapter, '_write_cursors', lambda path, payload: saved.append(payload['channels']['chan']))
+    monkeypatch.setattr(adapter, '_write_cursors', lambda path, payload: saved.append(payload['channels']['chan']) or True)
     await adapter._handle_events('chan', state, [dict(_buzz_event(1, 'seed'), kind=0)])
     batch = [_buzz_event(2, 'one'), _buzz_event(3, 'two')]
 

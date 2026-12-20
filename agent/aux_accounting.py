@@ -26,6 +26,13 @@ _accounting: ContextVar[Optional[tuple]] = ContextVar("aux_accounting_context", 
 _EXCLUDED_TASKS = frozenset({"moa_reference", "moa_aggregator"})
 
 
+class _ChatUsage(SimpleNamespace):
+    """Expose the native usage snapshot to the pricing normalizer, as the SDK does."""
+
+    def model_dump(self) -> dict[str, Any]:
+        return dict(self.raw_usage)
+
+
 def chat_usage(raw: Any, *, api_mode: str) -> SimpleNamespace | None:
     """Keep the native pricing fields alongside the Chat Completions totals used by aux callers."""
     if not raw:
@@ -36,7 +43,9 @@ def chat_usage(raw: Any, *, api_mode: str) -> SimpleNamespace | None:
 
     from agent.usage_pricing import normalize_usage
     usage = normalize_usage(raw, api_mode=api_mode)
-    return SimpleNamespace(
+    return _ChatUsage(
+        raw_usage=usage.raw_usage if usage.raw_usage is not None else {"speed": field_value("speed")},
+        speed=field_value("speed"),
         prompt_tokens=usage.prompt_tokens, completion_tokens=usage.output_tokens, total_tokens=usage.total_tokens,
         input_tokens=field_value("input_tokens") or 0, output_tokens=usage.output_tokens,
         input_tokens_details=field_value("input_tokens_details"), prompt_tokens_details=field_value("input_tokens_details"),

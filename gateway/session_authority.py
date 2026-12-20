@@ -920,11 +920,10 @@ class SessionAuthority:
             payload = reconcile_native_retry(store, principal_id=principal_id, session_id=session_id,
                                              request_id=request_id, payload=payload, raw=raw)
             # A /retry re-send's rewrite runs inside the admission's own write; an exact replay runs no rewrite.
-            row, created = store.admissions.admit(epoch=self.epoch, principal_id=principal_id, session_id=session_id,
-                                                  request_id=request_id, payload=payload, gate=self.gate_refusal(fence),
-                                                  rewrite=rewrite.rewrite if rewrite is not None else None)
-            if rewrite is not None:
-                rewrite.applied = created
+            admit = (partial(rewrite.admit, self.runner.session_store)
+                     if rewrite is not None else store.admissions.admit)
+            row, created = admit(epoch=self.epoch, principal_id=principal_id, session_id=session_id,
+                                 request_id=request_id, payload=payload, gate=self.gate_refusal(fence))
             if created and publishing:
                 # In this write, not the loop-side callback: a running drain claims the row once committed,
                 # and may already have run or cancelled it (then the entry is dropped, never orphaned).

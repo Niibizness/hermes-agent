@@ -175,6 +175,8 @@ async def test_an_admitted_retry_rewrites_in_its_own_admission(served):
     source, sid, authority = await _admitting_exchange(runner, root, rows=(
         {'role': 'user', 'content': 'first'}, {'role': 'assistant', 'content': 'kept'},
         {'role': 'user', 'content': 'retry me'}, {'role': 'assistant', 'content': 'old answer'}))
+    stale = runner.session_store._spool_pending_row(sid, {'role': 'assistant', 'content': 'stale'})
+    assert stale
     import asyncio
     task = asyncio.ensure_future(_retry(runner, root, source))
     for _ in range(200):
@@ -183,6 +185,7 @@ async def test_an_admitted_retry_rewrites_in_its_own_admission(served):
         await asyncio.sleep(0.01)
     assert _queued_texts(authority, sid) == ['retry me']
     assert _contents(runner, sid) == ['first', 'kept']
+    assert not stale.exists()
     task.cancel()
 
 

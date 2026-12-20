@@ -9,6 +9,7 @@ import json
 import logging
 import threading
 import time
+from collections import deque
 from agent.turn_context import extract_api_content_sidecar
 from gateway.session_routing_state import SessionStoreHost
 from hermes_constants import hermes_home_key
@@ -196,7 +197,6 @@ class SessionTranscriptMixin(SessionStoreHost):
         if len(pending) > self._MAX_PENDING_PER_SESSION:
             spool_path = self._spool_pending_row(session_id, pending.pop(0))
             if spool_path is not None:
-                self._lazy("_spooled_drop_sessions", set).add(session_id)
                 logger.warning(
                     "Session DB transcript pending queue full for %s (cap=%d); spooled oldest "
                     "message to %s for replay after DB recovery", session_id,
@@ -222,7 +222,7 @@ class SessionTranscriptMixin(SessionStoreHost):
             self._dirty_transcripts.pop(queue_session_id, None)
             self._transcript_append_failures.pop(session_id, None)
         for dropped in remaining:
-            if _spool_dropped(session_id, dropped) is None:
+            if self._spool_pending_row(session_id, dropped) is None:
                 logger.warning("pending fallback failed for replaced state.db transcript on %s", session_id)
         try:
             from hermes_constants import get_hermes_home
@@ -401,7 +401,6 @@ class SessionTranscriptMixin(SessionStoreHost):
             spooled += 1
         if spooled:
             with self._transcript_retry_lock:
-                self._lazy("_spooled_drop_sessions", set).add(session_id)
                 del pending[:spooled]
                 if not pending:
                     self._dirty_transcripts.pop(queue_session_id, None)
@@ -409,9 +408,11 @@ class SessionTranscriptMixin(SessionStoreHost):
 
     def _spool_pending_row(self, session_id, message):
         path = _spool_dropped(session_id, message)
-        queue = self._lazy("_transcript_spool_paths", dict).get(session_id)
-        if path is not None and queue is not None:
-            queue.append(path)
+        if path is not None:
+            self._lazy("_spooled_drop_sessions", set).add(session_id)
+            if hermes_home_key() in self._lazy("_indexed_spool_homes", set):
+                queues = self._lazy("_transcript_spool_paths", dict)
+                queues.setdefault(session_id, deque()).append(path)
         return path
 
     def _pending_spool_paths(self, session_id):
@@ -419,9 +420,11 @@ class SessionTranscriptMixin(SessionStoreHost):
         sessions = self._lazy("_spooled_drop_sessions", set)
         queues = self._lazy("_transcript_spool_paths", dict)
         unknown = self._lazy("_unindexed_spool_homes", set)
-        if (unknown and hermes_home_key() in unknown) or (session_id in sessions and session_id not in queues):
-            queues.update(transcript_spool_index())
-            unknown.discard(hermes_home_key())
+        home = hermes_home_key()
+        if home in unknown or (session_id in sessions and session_id not in queues):
+            queues.update(transcript_spool_index(pending_store=self if home in unknown else None))
+            unknown.discard(home)
+            self._lazy("_indexed_spool_homes", set).add(home)
             sessions.update(queues)
         return queues.get(session_id)
 
@@ -473,17 +476,23 @@ class SessionTranscriptMixin(SessionStoreHost):
             logger.warning("Failed to drain transcript spool for %s: %s", session_id, exc)
             return exc
 
-    def mark_spooled_drop_sessions(self, session_ids) -> None:
+    def mark_spooled_drop_sessions(self, session_ids, *, paths=None) -> None:
         """Have each session's next transcript write drain the on-disk spool first. Boot recovery marks
         the sessions it held back, so their next live row cannot land ahead of those files."""
-        if not session_ids:
-            return
-        with self._transcript_retry_lock:
+        with self._get_transcript_drain_lock():
             sessions = self._lazy("_spooled_drop_sessions", set)
             sessions.update(sid for sid in session_ids if sid)
+            home = hermes_home_key()
+            indexed = self._lazy("_indexed_spool_homes", set)
+            unknown = self._lazy("_unindexed_spool_homes", set)
             if "" in session_ids:
                 # Another profile's first live append cannot clear this home's legacy read failure.
-                self._lazy("_unindexed_spool_homes", set).add(hermes_home_key())
+                unknown.add(home)
+                indexed.discard(home)
+            elif paths is not None:
+                self._lazy("_transcript_spool_paths", dict).update(paths)
+                unknown.discard(home)
+                indexed.add(home)
 
     def _append_transcript_message(self, session_id: str, message: dict[str, Any]) -> None:
         """Write one transcript row. Caller handles retry queuing."""
@@ -542,21 +551,23 @@ class SessionTranscriptMixin(SessionStoreHost):
             logger.warning("Rebuilt %d Session DB FTS index(es) after append corruption", rebuilt)
         return rebuilt > 0
 
-    def _clear_dirty_transcript(self, session_id: str) -> None:
-        """Drop queued pending messages so a rewrite/rewind doesn't re-insert them."""
+    @contextlib.contextmanager
+    def transcript_edit(self, session_id: str):
+        """Keep both retry queues intact until the caller confirms its database edit."""
+        from gateway.shutdown_flush import stage_spool_invalidation
+
         with self._get_transcript_drain_lock():
             paths = self._pending_spool_paths(session_id)
-            for path in paths or ():
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    path.replace(path.with_suffix(".superseded"))
-            self._lazy("_transcript_spool_paths", dict).pop(session_id, None)
-            self._lazy("_transcript_spool_retries", dict).pop(session_id, None)
-            with self._transcript_retry_lock:
-                self._lazy("_spooled_drop_sessions", set).discard(session_id)
-                self._dirty_transcripts.pop(session_id, None)
-                self._transcript_append_failures.pop(session_id, None)
+            with stage_spool_invalidation(paths or ()) as invalidate:
+                def commit():
+                    invalidate()
+                    self._lazy("_transcript_spool_paths", dict).pop(session_id, None)
+                    self._lazy("_transcript_spool_retries", dict).pop(session_id, None)
+                    with self._transcript_retry_lock:
+                        self._lazy("_spooled_drop_sessions", set).discard(session_id)
+                        self._dirty_transcripts.pop(session_id, None)
+                        self._transcript_append_failures.pop(session_id, None)
+                yield commit
 
     def has_platform_message_id(self, session_id: str, platform_message_id: str) -> bool:
         """Whether a message with this platform_message_id is persisted (False without a DB).
@@ -610,38 +621,38 @@ class SessionTranscriptMixin(SessionStoreHost):
         if not store:
             return True
         from persistence.conversation.messages import NewMessage, ReplaceMode
-        with self._get_transcript_drain_lock():
-            try:
-                # Even when the current agent doesn't "own" persistence, the session on disk may already
-                # carry compaction-archived rows — e.g. after a model switch or a /restore, both of which
-                # mint a fresh agent with _session_db_created=False (so the check above is False) yet leave
-                # the durable archived transcript in place. A full-history replace would DELETE those
-                # archived rows just like the owned-agent case. Guard against it by replacing ONLY the live
-                # (active=1) set unconditionally: on a fresh create/fork every row is active=1, so
-                # active-only replace is behaviorally identical to the full replace — and when archived rows
-                # DO exist they survive. An existence probe here (has_archived_messages) would fail OPEN
-                # into the destructive replace on any DB error and can race a concurrent archive_and_compact
-                # — the same probe failure mode #80216's /retry fix (gateway/slash_commands.py) deliberately
-                # avoids.
+        try:
+            # Even when the current agent doesn't "own" persistence, the session on disk may already
+            # carry compaction-archived rows — e.g. after a model switch or a /restore, both of which
+            # mint a fresh agent with _session_db_created=False (so the check above is False) yet leave
+            # the durable archived transcript in place. A full-history replace would DELETE those
+            # archived rows just like the owned-agent case. Guard against it by replacing ONLY the live
+            # (active=1) set unconditionally: on a fresh create/fork every row is active=1, so
+            # active-only replace is behaviorally identical to the full replace — and when archived rows
+            # DO exist they survive. An existence probe here (has_archived_messages) would fail OPEN
+            # into the destructive replace on any DB error and can race a concurrent archive_and_compact
+            # — the same probe failure mode #80216's /retry fix (gateway/slash_commands.py) deliberately
+            # avoids.
+            with self.transcript_edit(session_id) as commit:
                 replaced = store.messages.replace_transcript(
                     session_id, [NewMessage.from_live(message) for message in messages],
                     ReplaceMode.PRESERVE_EXISTING_ARCHIVE if active_only else ReplaceMode.DESTRUCTIVE,
                     reject_active_turn_lease=reject_active_turn_lease)
-            except Exception as e:
-                logger.debug("Failed to rewrite transcript in DB: %s", e)
-                return False
-            # Each written row's identity goes back onto its message dict, as a stored insert stamps it.
-            for message, row in zip(messages, replaced.rows):
-                message["message_uid"] = row.message_uid
-                if row.tool_call_uids:
-                    message["_tool_call_uids"] = dict(row.tool_call_uids)
-                if row.tool_call_uid:
-                    message["_tool_call_uid"] = row.tool_call_uid
-                message["timestamp"], message["_row_id"] = row.timestamp, int(row.id)
-                if row.db_row_snapshot is not None:
-                    message["_db_row_snapshot"] = row.db_row_snapshot
-            self._clear_dirty_transcript(session_id)
-            return True
+                commit()
+        except Exception as e:
+            logger.debug("Failed to rewrite transcript in DB: %s", e)
+            return False
+        # Each written row's identity goes back onto its message dict, as a stored insert stamps it.
+        for message, row in zip(messages, replaced.rows):
+            message["message_uid"] = row.message_uid
+            if row.tool_call_uids:
+                message["_tool_call_uids"] = dict(row.tool_call_uids)
+            if row.tool_call_uid:
+                message["_tool_call_uid"] = row.tool_call_uid
+            message["timestamp"], message["_row_id"] = row.timestamp, int(row.id)
+            if row.db_row_snapshot is not None:
+                message["_db_row_snapshot"] = row.db_row_snapshot
+        return True
 
     def is_published_compression_child(self, parent_session_id: str, child_session_id: str) -> bool:
         """True when *child_session_id* is an atomically-published compression continuation of
@@ -755,17 +766,17 @@ class SessionTranscriptMixin(SessionStoreHost):
         store = self._persistence_for_session_id(session_id)
         if not store:
             return None
-        with self._get_transcript_drain_lock():
-            try:
+        try:
+            with self.transcript_edit(session_id) as commit:
                 retained = store.messages.retain_refused_turn_for_display(
                     session_id, notice=notice, boundary_row_id=boundary_row_id)
-            except Exception as e:  # health: allow BLE001 -- best-effort; a refusal must never crash teardown
-                logger.debug("retain_refused_turn_for_display: failed: %s", e)
-                return None
-            if not retained:
-                return None
-            self._clear_dirty_transcript(session_id)
-            return {"retained": True}
+                if not retained:
+                    return None
+                commit()
+        except Exception as e:  # health: allow BLE001 -- best-effort; a refusal must never crash teardown
+            logger.debug("retain_refused_turn_for_display: failed: %s", e)
+            return None
+        return {"retained": True}
 
     def rewind_session(
         self, session_id: str, n: int = 1, *, require_retryable_composite: bool = False,
@@ -780,21 +791,21 @@ class SessionTranscriptMixin(SessionStoreHost):
         if not store:
             return None
         from persistence.conversation.messages import RewindTargetUnavailable
-        with self._get_transcript_drain_lock():
-            try:
+        try:
+            with self.transcript_edit(session_id) as commit:
                 outcome = store.messages.rewind_user_turn(
                     session_id, -max(n, 1), require_retryable=require_retryable_composite,
                     require_composite=require_retryable_composite)
-            except RewindTargetUnavailable as e:
-                logger.debug("rewind_session: %s", e)
-                return None
-            except ValueError:
-                raise
-            except Exception as e:
-                logger.debug("rewind_session: rewind failed: %s", e)
-                return None
-            self._clear_dirty_transcript(session_id)
-            from agent.checkpoints.undo_hint import undo_span_start
-            return {"rewound_count": outcome.rewound_count, "turns_undone": outcome.turns_undone,
-                    "target_text": outcome.live_text,
-                    "undo_since": undo_span_start(outcome.live_view.get("timestamp"), outcome.prefix)}
+                commit()
+        except RewindTargetUnavailable as e:
+            logger.debug("rewind_session: %s", e)
+            return None
+        except ValueError:
+            raise
+        except Exception as e:
+            logger.debug("rewind_session: rewind failed: %s", e)
+            return None
+        from agent.checkpoints.undo_hint import undo_span_start
+        return {"rewound_count": outcome.rewound_count, "turns_undone": outcome.turns_undone,
+                "target_text": outcome.live_text,
+                "undo_since": undo_span_start(outcome.live_view.get("timestamp"), outcome.prefix)}
