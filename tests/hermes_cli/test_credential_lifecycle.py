@@ -11,6 +11,7 @@ lands in the repo.
 """
 
 import json
+from contextlib import contextmanager
 
 import pytest
 from fastapi.testclient import TestClient
@@ -36,6 +37,26 @@ def hermes_home(monkeypatch, tmp_path):
 
     invalidate_env_cache()
     return home
+
+
+def test_rotation_preserves_setting_written_before_config_lock(hermes_home, monkeypatch):
+    from hermes_cli import config, credential_lifecycle
+
+    path = hermes_home / "config.yaml"
+    config.atomic_config_write(path, {"model": {"api_key": FAKE_ZAI_KEY}})
+    edit = config.user_config_edit
+
+    @contextmanager
+    def desktop_writes_first(target):
+        config.atomic_config_write(target, {"model": {"api_key": FAKE_ZAI_KEY}, "display": {"skin": "ares"}})
+        with edit(target) as current:
+            yield current
+
+    monkeypatch.setattr(config, "user_config_edit", desktop_writes_first)
+    credential_lifecycle._scrub_config_yaml_mirrors(FAKE_ZAI_KEY, NEW_KEY)
+    saved = config.read_user_config_raw(path)
+    assert saved["model"]["api_key"] == NEW_KEY
+    assert saved["display"]["skin"] == "ares"
 
 
 def _write_env(home, **pairs):

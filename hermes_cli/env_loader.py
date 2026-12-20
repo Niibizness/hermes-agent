@@ -29,7 +29,6 @@ from hermes_cli.dotenv_parser import (
 from hermes_constants import hermes_home_key, is_launch_only_env_key
 from hermes_cli.left_core_migration import profile_env_names
 from pm.environments import remember_inherited_path
-from utils import atomic_replace, mkstemp_beside
 from hermes_cli.config_env_refs import refs_read_from
 from hermes_cli.profile_env import global_env_snapshot, is_global_env, is_process_home, load_env_file
 
@@ -985,19 +984,13 @@ def _sanitize_env_file_if_needed(path: Path) -> None:
         return
     try:
         if sanitized is not None:
-            fd, tmp = mkstemp_beside(path, suffix=".tmp", prefix=".env_")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(sanitized)
-                    f.flush()
-                    os.fsync(f.fileno())
-                atomic_replace(tmp, path)
-            except BaseException:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
+            from hermes_cli.config import _env_write_lock, _write_env_lines
+
+            # Avoid locking clean files at startup. A writer may have won since the first read.
+            with _env_write_lock(path):
+                sanitized = _dotenv_rewrite(path.read_bytes())
+                if sanitized is not None:
+                    _write_env_lines(path, [sanitized], preserve_mode=False)
     except Exception:
         pass  # best-effort — don't block gateway startup
 

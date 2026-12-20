@@ -15,11 +15,29 @@ out, breaks, and both writers proceed one-after-the-other (green).
 from __future__ import annotations
 
 import threading
+from contextlib import contextmanager
 from unittest import mock
 
 import pytest
 
 from hermes_cli import config as config_mod
+
+
+def test_startup_sanitize_rechecks_after_waiting_for_writer(race_env_home, monkeypatch):
+    from hermes_cli.env_loader import _sanitize_env_file_if_needed
+
+    race_env_home.write_bytes(b" REMOVED=old \n")
+    lock = config_mod._env_write_lock
+
+    @contextmanager
+    def writer_finishes_first(path):
+        with lock(path):
+            path.write_bytes(b" SAVED=new \n")
+            yield
+
+    monkeypatch.setattr(config_mod, "_env_write_lock", writer_finishes_first)
+    _sanitize_env_file_if_needed(race_env_home)
+    assert race_env_home.read_text(encoding="utf-8-sig") == "SAVED=new\n"
 
 # Barrier timeout: on the serialized (fixed) path the lock holder waits out this
 # window for a second reader that cannot arrive (blocked on the lock). Short

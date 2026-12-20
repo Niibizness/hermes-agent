@@ -144,6 +144,29 @@ def parse_dotenv_bindings_text(text: str) -> list[Any]:
     return list(parse_stream(io.StringIO(text)))
 
 
+def replace_dotenv_assignment(text: str, key: str, value: str, normalize: Callable[[str], str]) -> list[str]:
+    """Replace the first binding in place for interpolation, dropping any later overrides."""
+    assignment = f"{key}={value}\n"
+    lines = []
+    replaced = False
+    for binding in parse_dotenv_bindings_text(text):
+        original = binding.original.string
+        if binding.error or binding.key is None or normalize(binding.key) != normalize(key):
+            lines.append(original)
+            continue
+        # python-dotenv includes preceding blank lines in the binding's source span.
+        lead = original[:len(original) - len(original.lstrip())]
+        lines.append(lead[:lead.rfind("\n") + 1])
+        if not replaced:
+            lines.append(assignment)
+            replaced = True
+    if not replaced:
+        if lines and not lines[-1].endswith("\n"):
+            lines.append("\n")
+        lines.append(assignment)
+    return lines
+
+
 def dotenv_bindings(raw: bytes) -> list[Any]:
     """*raw*'s assignments, comments and errors in file order (latin-1 decoded, UTF-8 BOM stripped)."""
     return parse_dotenv_bindings_text(raw.decode("latin-1").removeprefix("\u00ef\u00bb\u00bf"))

@@ -8,6 +8,19 @@ from hermes_cli import secrets_cli
 from hermes_cli.config import load_env, save_env_value
 
 
+def test_rotation_replaces_whole_duplicate_bindings(tmp_path, monkeypatch):
+    from hermes_cli.dotenv_parser import parse_dotenv_file
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("RACE_TOKEN", raising=False)
+    path = tmp_path / ".env"
+    path.write_text("export RACE_TOKEN=old\nOTHER='first\nRACE_TOKEN=inside\n  last'\n"
+                    "'RACE_TOKEN'=\"stale\nsecond line\"\n", encoding="utf-8", newline="")
+    save_env_value("RACE_TOKEN", "rotated")
+    assert parse_dotenv_file(path) == [
+        ("RACE_TOKEN", "rotated"), ("OTHER", "first\nRACE_TOKEN=inside\n  last")]
+
+
 def test_save_env_value_drops_only_what_each_value_cannot_hold(tmp_path):
     """#55335: NUL/CR/LF never reach .env or the process, nor an ESC (#40840), and a credential also loses
     TAB and non-ASCII. #159132: any other value (a bare ``_KEY`` path, a name) keeps Unicode and TAB."""

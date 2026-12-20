@@ -9,6 +9,7 @@ provider credential should route through :func:`save_provider_env_credential` /
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from typing import Any, Dict, List
 
 __all__ = [
@@ -90,18 +91,23 @@ def _scrub_config_yaml_mirrors(old_value: str, new_value: str | None) -> list[st
     from hermes_cli.config_backend import config_exists
     if not old_value:
         return []
-    from hermes_cli.config import atomic_config_replace, get_config_path, read_user_config_raw
+    from hermes_cli.config import atomic_config_replace, get_config_path, user_config_edit
 
     config_path = get_config_path()
     if not config_exists(config_path):
         return []
-    try:
-        user_config = read_user_config_raw(config_path)
-    except Exception:
-        return []
-    if not user_config:
-        return []
+    with ExitStack() as stack:
+        try:
+            user_config = stack.enter_context(user_config_edit(config_path))
+        except (OSError, RuntimeError):
+            return []  # unreadable config: leave it alone, as before
+        touched = _update_mirrors(user_config, old_value, new_value)
+        if touched:
+            atomic_config_replace(config_path, user_config)
+        return touched
 
+
+def _update_mirrors(user_config: dict, old_value: str, new_value: str | None) -> list[str]:
     touched: list[str] = []
 
     def _fix(section: Any, key_path: str, fields: tuple[str, ...] = ("api_key", "api")) -> None:
@@ -137,8 +143,6 @@ def _scrub_config_yaml_mirrors(old_value: str, new_value: str | None) -> list[st
     for provider_id, entry in _items(user_config.get("providers"), False):
         _fix(entry, f"providers.{provider_id}", fields=("api_key",))
 
-    if touched:
-        atomic_config_replace(config_path, user_config)
     return touched
 
 

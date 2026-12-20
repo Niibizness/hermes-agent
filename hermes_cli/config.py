@@ -33,6 +33,7 @@ from hermes_cli.cli_output import line_input
 from hermes_cli.colors import Colors, color
 from hermes_cli import managed_scope
 from hermes_cli.default_soul import DEFAULT_SOUL_MD, is_legacy_template_soul
+from hermes_cli.dotenv_parser import replace_dotenv_assignment
 from hermes_cli.left_core_migration import profile_env_names as _left_core_profile_env
 from hermes_cli.secret_prompt import masked_secret_prompt
 # Managed-mode, container and HERMES_UID/GID policy live in hermes_constants (import-safe);
@@ -2204,9 +2205,9 @@ def sanitize_env_file() -> int:
 
 
 def _read_env_lines(env_path: Path) -> list:
-    """Read ``.env`` lines, normalized: explicit UTF-8 (not Windows' cp1252), a BOM (Notepad's) tolerated."""
-    with open(env_path, encoding="utf-8-sig", errors="replace") as f:
-        return _sanitize_env_lines(f.readlines())
+    """Keep whitespace inside multiline values intact until dotenv has parsed the bindings."""
+    with open(env_path, encoding="utf-8-sig", errors="replace", newline="") as f:
+        return f.readlines()
 
 
 @contextmanager
@@ -2374,17 +2375,8 @@ def save_env_value(key: str, value: str, env_path: Optional[Path] = None):
     env_path = Path(env_path) if env_path is not None else get_env_path()
     with _env_write_lock(env_path):
         lines = _read_env_lines(env_path) if env_path.exists() else []
-        serialized_value = _quote_env_value(value)
-
-        idx = next((i for i, line in enumerate(lines) if _env_line_defines_key(line, key)), None)
-        if idx is not None:
-            lines[idx] = f"{key}={serialized_value}\n"
-        else:
-            if lines and not lines[-1].endswith("\n"):
-                lines[-1] += "\n"
-            lines.append(f"{key}={serialized_value}\n")
-
-        _write_env_lines(env_path, lines, preserve_mode=env_path.exists())
+        lines = replace_dotenv_assignment("".join(lines), key, _quote_env_value(value), _env_var_policy_name)
+        _write_env_lines(env_path, lines, preserve_mode=env_path.exists(), newline="")
     _publish_env_value(key, value)
     invalidate_env_cache()
 
@@ -2417,7 +2409,7 @@ def remove_env_value(key: str) -> bool:
             new_lines = [line for line in lines if not _env_line_defines_key(line, key)]
             found = len(new_lines) < len(lines)
             if found:
-                _write_env_lines(env_path, new_lines, preserve_mode=True)
+                _write_env_lines(env_path, new_lines, preserve_mode=True, newline="")
     _publish_env_value(key, None)
     invalidate_env_cache()
     return found
