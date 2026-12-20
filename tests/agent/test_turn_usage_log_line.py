@@ -44,6 +44,21 @@ def test_write_id_and_upstream_are_on_the_line(tmp_path, monkeypatch, caplog):
     assert line.startswith("API call #1: model=anthropic/claude-fable-5.1 provider=nous in=62889 out=7 total=62896 latency=0.2s")
 
 
+def test_zero_prompt_usage_enables_rough_preflight_and_keeps_completion_billing(tmp_path, monkeypatch, caplog):
+    a = _agent(tmp_path, monkeypatch)
+    try:
+        compressor = a.context_compressor
+        threshold = compressor.threshold_tokens
+        assert compressor.should_defer_preflight_to_real_usage(threshold)
+        _line(a, caplog, SimpleNamespace(usage=_usage(0, 0, 0)))
+        assert not compressor.should_defer_preflight_to_real_usage(threshold)
+        assert a.session_completion_tokens == 7
+        _line(a, caplog, SimpleNamespace(usage=_usage(0, 0, 100)))
+        assert compressor.should_defer_preflight_to_real_usage(threshold)
+    finally:
+        a.close()
+
+
 def test_fields_are_omitted_when_absent(tmp_path, monkeypatch, caplog):
     a = _agent(tmp_path, monkeypatch)
     try:

@@ -208,11 +208,9 @@ def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]
         except Exception:
             logger.debug("codex app-server usage update failed", exc_info=True)
     if isinstance(messages, list):
-        from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
+        from agent.usage_anchor import record_usage_anchor
 
-        anchor = capture_usage_anchor(prompt_tokens, canonical_usage.output_tokens, messages)
-        if anchor is not None:
-            set_usage_anchor(agent, anchor)
+        record_usage_anchor(agent, prompt_tokens, canonical_usage.output_tokens, messages)
     for key, value in usage_dict.items():
         setattr(agent, f"session_{key}", getattr(agent, f"session_{key}") + value)
     cost_result = usage_cost_or_unknown(

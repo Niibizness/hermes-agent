@@ -21,6 +21,8 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
+from agent.model_metadata_token_memo import message_fingerprint as immutable_key
+from hermes_cli.route_identity import normalize_route_base_url
 from persistence.workers.vocabulary import CONTEXT_ROUTE_MODEL_CONFIG_KEY, USAGE_ANCHOR_MODEL_CONFIG_KEY
 
 logger = logging.getLogger(__name__)
@@ -29,6 +31,28 @@ logger = logging.getLogger(__name__)
 # byte-for-byte. Display/persistence metadata (timestamps, row ids, display kinds) is rewritten
 # on reload and would only ever fail the match closed.
 _FINGERPRINT_KEYS = ("role", "content", "api_content", "tool_call_id", "tool_calls")
+
+
+class _LiveAnchor(dict):
+    """Keep immutable row snapshots only for this priced prefix, outside the persisted mapping."""
+
+    def __init__(self, values: dict):
+        super().__init__(values)
+        self.digests: dict[Any, str] = {}
+
+
+def _row_digest(msg: Any, previous: Any, target: _LiveAnchor | None) -> Optional[str]:
+    if not isinstance(msg, dict) or (target is None and not isinstance(previous, _LiveAnchor)):
+        return message_fingerprint(msg)
+    try:
+        key = immutable_key(tuple(msg.get(k) for k in _FINGERPRINT_KEYS), [])
+    except (ValueError, RecursionError):
+        return message_fingerprint(msg)
+    digest = previous.digests.get(key) if isinstance(previous, _LiveAnchor) else None
+    digest = digest or message_fingerprint(msg)
+    if target is not None and digest:
+        target.digests[key] = digest
+    return digest
 
 
 def message_fingerprint(msg: Any) -> Optional[str]:
@@ -43,7 +67,9 @@ def message_fingerprint(msg: Any) -> Optional[str]:
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
 
-def _priced_prefix_fingerprint(messages: list[dict[str, Any]], base_count: int) -> Optional[str]:
+def _priced_prefix_fingerprint(
+    messages: list[dict[str, Any]], base_count: int, previous: Any, target: _LiveAnchor | None = None,
+) -> tuple[Optional[str], Optional[str]]:
     """Stable digest of the whole provider-priced prefix.
 
     The last priced message fingerprint proves only that one row survived at
@@ -52,19 +78,20 @@ def _priced_prefix_fingerprint(messages: list[dict[str, Any]], base_count: int) 
     represents.
     """
     if base_count <= 0 or len(messages) < base_count:
-        return None
+        return None, None
     fps = []
     for msg in messages[:base_count]:
-        fp = message_fingerprint(msg)
+        fp = _row_digest(msg, previous, target)
         if not fp:
-            return None
+            return None, None
         role = msg.get("role") if isinstance(msg, dict) else None
         fps.append((role, fp))
     raw = json.dumps(fps, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
+    return fps[-1][1], hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
 
-def capture_usage_anchor(prompt_tokens: Any, completion_tokens: Any, messages: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+def capture_usage_anchor(prompt_tokens: Any, completion_tokens: Any, messages: list[dict[str, Any]],
+                         *, previous: Any = None) -> Optional[dict[str, Any]]:
     """Build a usage anchor from provider-reported usage, or None when usage is unusable."""
     try:
         pt = int(prompt_tokens or 0)
@@ -74,14 +101,14 @@ def capture_usage_anchor(prompt_tokens: Any, completion_tokens: Any, messages: l
     if pt <= 0 or not isinstance(messages, list) or not messages:
         return None  # some endpoints omit usage — caller keeps its anchor
     last = messages[-1]
-    return {
+    anchor = _LiveAnchor({
         "prompt_tokens": pt,
         "completion_tokens": max(0, ct),
         "base_count": len(messages),
         "base_last_role": last.get("role") if isinstance(last, dict) else None,
-        "base_last_fp": message_fingerprint(last),
-        "base_prefix_fp": _priced_prefix_fingerprint(messages, len(messages)),
-    }
+    })
+    anchor["base_last_fp"], anchor["base_prefix_fp"] = _priced_prefix_fingerprint(messages, len(messages), previous, anchor)
+    return anchor
 
 
 def _anchor_matches(messages: list[dict[str, Any]], anchor: dict[str, Any]) -> bool:
@@ -95,13 +122,13 @@ def _anchor_matches(messages: list[dict[str, Any]], anchor: dict[str, Any]) -> b
     if not isinstance(base_msg, dict) or base_msg.get("role") != anchor.get("base_last_role"):
         return False
     fp = anchor.get("base_last_fp")
-    if not isinstance(fp, str) or not fp or message_fingerprint(base_msg) != fp:
+    if not isinstance(fp, str) or not fp:
         return False
     prefix_fp = anchor.get("base_prefix_fp")
     return (
         isinstance(prefix_fp, str)
         and bool(prefix_fp)
-        and _priced_prefix_fingerprint(messages, base_count) == prefix_fp
+        and _priced_prefix_fingerprint(messages, base_count, anchor) == (fp, prefix_fp)
     )
 
 
@@ -125,10 +152,12 @@ def anchored_context_tokens(messages: list[dict[str, Any]], anchor: Optional[dic
 def anchored_reading(messages: list[dict[str, Any]], anchor: Any, *, charge_stale_thinking: bool = True) -> Optional[tuple[int, str]]:
     """``(tokens, context_source)`` from *anchor* while it still prices *messages*, else None: exact
     (``provider_usage``) at its own position, ``provider_usage_plus_estimate`` once messages followed."""
+    live = anchor
     anchor = _serialize(anchor)
     if not anchor:
         return None
-    used = anchored_context_tokens(messages, anchor, charge_stale_thinking=charge_stale_thinking)
+    used = anchored_context_tokens(messages, live if isinstance(live, _LiveAnchor) else anchor,
+                                   charge_stale_thinking=charge_stale_thinking)
     if used is None:
         return None
     delta = messages[anchor["base_count"]:]
@@ -174,6 +203,10 @@ def _known_window(agent: Any) -> Optional[int]:
     return None if agent_context_marker(agent) else window
 
 
+def _pricing_route(agent: Any) -> dict[str, Any]:
+    return {key: getattr(agent, key, None) for key in ("model", "provider", "base_url")}
+
+
 def persist_usage_anchor(agent: Any, anchor: Optional[dict[str, Any]]) -> None:
     """Write (or clear, ``None``) the session row's anchor blob. Best-effort: the row may not exist yet."""
     if getattr(agent, "_persist_disabled", False):
@@ -186,7 +219,7 @@ def persist_usage_anchor(agent: Any, anchor: Optional[dict[str, Any]]) -> None:
     if not session_id or not callable(patcher):
         return
     patch = {USAGE_ANCHOR_MODEL_CONFIG_KEY: _serialize(anchor)}
-    route = {key: getattr(agent, key, None) for key in ("model", "provider", "base_url")}
+    route = _pricing_route(agent)
     # Only beside a provider reading: a clear (compaction, rewind) leaves the row as it was.
     if anchor is not None and all(isinstance(value, str) for value in route.values()) and route["model"]:
         if window := _known_window(agent):
@@ -206,6 +239,22 @@ def set_usage_anchor(agent: Any, anchor: Optional[dict[str, Any]], *, turn_base:
     persist_usage_anchor(agent, anchor)
 
 
+def record_usage_anchor(agent: Any, prompt_tokens: int, completion_tokens: int, messages: list[dict[str, Any]],
+                        *, turn_base: bool = False) -> None:
+    """Re-use unchanged row digests on the next reading. Missing usage keeps the prior anchor."""
+    anchor = capture_usage_anchor(prompt_tokens, completion_tokens, messages, previous=getattr(agent, "_usage_anchor", None))
+    if anchor is not None:
+        set_usage_anchor(agent, anchor, turn_base=turn_base)
+
+
+def _same_route(agent: Any, route: Any) -> bool:
+    current = _pricing_route(agent)
+    if not isinstance(route, dict):
+        return not any(current.values())
+    return (route.get("model") == current["model"] and route.get("provider") == current["provider"]
+            and normalize_route_base_url(route.get("base_url")) == normalize_route_base_url(current["base_url"]))
+
+
 def restore_usage_anchor(agent: Any, conversation_history: Optional[list[dict[str, Any]]]) -> None:
     """On a resumed session, adopt the persisted anchor when ``conversation_history`` still carries
     the priced prefix; otherwise clear the stale blob so it can never suppress compression."""
@@ -220,15 +269,19 @@ def restore_usage_anchor(agent: Any, conversation_history: Optional[list[dict[st
         return
     try:
         anchor = _serialize(getter(session_id, USAGE_ANCHOR_MODEL_CONFIG_KEY, None))
+        route = getter(session_id, CONTEXT_ROUTE_MODEL_CONFIG_KEY, None) if anchor else None
     except Exception:
         logger.debug("usage anchor load failed", exc_info=True)
         return
     if anchor is None:
         return
-    if _anchor_matches(conversation_history, anchor):
-        agent._usage_anchor = anchor
-    else:
-        persist_usage_anchor(agent, None)
+    if _same_route(agent, route) and len(conversation_history) >= anchor["base_count"]:
+        live = capture_usage_anchor(anchor["prompt_tokens"], anchor["completion_tokens"],
+                                    conversation_history[:anchor["base_count"]])
+        if live == anchor:
+            agent._usage_anchor = live
+            return
+    set_usage_anchor(agent, None)
 
 
 def persisted_anchor_tokens(session_db: Any, session_id: Any, messages: Any, *, persistence: Any = None) -> Optional[int]:

@@ -127,6 +127,51 @@ class TestAnchorArithmetic:
 
 
 class TestAnchorInvalidation:
+    def test_cached_image_prefix_detects_nested_edits(self, monkeypatch):
+        from agent import usage_anchor
+
+        messages = _history_with_images(3)
+        anchor = capture_usage_anchor(1000, 50, messages)
+        original = usage_anchor.message_fingerprint
+        hashed = []
+
+        def count_hash(msg):
+            hashed.append(msg)
+            return original(msg)
+
+        monkeypatch.setattr(usage_anchor, "message_fingerprint", count_hash)
+        assert anchored_context_tokens(messages, anchor) == 1050
+        assert not hashed
+        appended = _msg("user", "continue")
+        capture_usage_anchor(1100, 40, [*messages, appended], previous=anchor)
+        assert hashed == [appended]
+        messages[2]["content"][1]["image_url"]["url"] = "changed"
+        assert anchored_context_tokens(messages, anchor) is None
+
+    @pytest.mark.parametrize("field", ["model", "provider", "base_url"])
+    def test_route_change_rejects_live_and_persisted_anchor(self, tmp_path, field):
+        from agent.route_verdicts import reset_route_verdicts
+        from persistence_assembly import open_persistence, profile_scope
+        from tests.fixtures.storage_seed import seed_session
+
+        with open_persistence(profile_scope(home=tmp_path)) as db:
+            seed_session(db, "route", "cli")
+            route = dict(model="model", provider="custom", base_url="https://example.test/v1")
+            messages = _plain_history()
+            for resumed in (False, True):
+                agent = SimpleNamespace(session_id="route", persistence=db, _session_db=db, **route)
+                set_usage_anchor(agent, capture_usage_anchor(1000, 50, messages), turn_base=True)
+                if resumed:
+                    agent = SimpleNamespace(session_id="route", persistence=db, _session_db=db, **route)
+                setattr(agent, field, "other")
+                if resumed:
+                    restore_usage_anchor(agent, messages)
+                else:
+                    reset_route_verdicts(agent)
+                assert getattr(agent, "_usage_anchor", None) is None
+                assert getattr(agent, "_turn_base_usage_anchor", None) is None
+                assert persisted_anchor_tokens(db, "route", messages, persistence=db) is None
+
     def test_compaction_rewrite_fails_closed(self):
         messages = _history_with_images(4)
         anchor = capture_usage_anchor(30_000, 50, messages)

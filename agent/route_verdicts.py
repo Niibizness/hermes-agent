@@ -16,6 +16,7 @@ import copy
 from typing import Any
 
 from agent.turn_retry_state import RouteAttemptTally
+from agent.usage_anchor import set_usage_anchor
 
 ROUTE_REJECTION_FIELDS = (
     "_reasoning_disable_rejected", "_reasoning_floor_required", "_reasoning_effort_rejected",
@@ -33,6 +34,8 @@ ROUTE_VERDICT_FIELDS = (
 def reset_route_verdicts(agent: Any) -> None:
     """Clear every per-route rejection verdict on ``agent`` (called whenever the route changes)."""
     agent._route_visit = route_visit(agent) + 1  # re-arms the one-shot repairs (TurnRetryState)
+    if isinstance(getattr(agent, "_usage_anchor", None), dict):
+        set_usage_anchor(agent, None)
     for name in ROUTE_REJECTION_FIELDS:
         setattr(agent, name, False)
     for name in ROUTE_LEARNED_LEVEL_FIELDS:
