@@ -24,6 +24,24 @@ import pytest
 from cron import jobs
 
 
+@pytest.mark.platforms("windows")
+def test_contended_byte_lock_respects_deadline(tmp_path):
+    path = tmp_path / "lock"
+    with path.open("w+b") as owner, path.open("r+b") as waiter:
+        jobs.msvcrt.locking(owner.fileno(), jobs.msvcrt.LK_NBLCK, 1)
+        start = time.monotonic()
+        assert jobs._acquire_flock(waiter, 0.1) is False
+        assert time.monotonic() - start < 3
+
+
+def test_lock_timeout_cannot_overwrite_existing_job(monkeypatch):
+    job = jobs.create_job("before", "every 1h")
+    monkeypatch.setattr(jobs, "_acquire_flock", lambda fd, timeout: False)
+    with pytest.raises(OSError):
+        jobs.update_job(job["id"], {"prompt": "after"})
+    assert jobs.get_job(job["id"])["prompt"] == "before"
+
+
 # Repo root (parent of the ``cron`` package) so the child process can import it.
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(jobs.__file__)))
 

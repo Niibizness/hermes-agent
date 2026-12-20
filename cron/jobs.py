@@ -263,19 +263,20 @@ def _acquire_flock(lock_fd, timeout: float) -> Optional[bool]:
     blocking flock(LOCK_EX) taken under the in-process lock would let a wedged sibling freeze
     EVERY cron function forever, so poll LOCK_NB against a deadline; the caller picks the
     degraded mode."""
-    if fcntl is not None:
-        def _try_flock() -> bool:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return True
-            except OSError:
-                return False
+    if fcntl is None and msvcrt is None:
+        return None
 
-        return poll_until(_try_flock, timeout, 0.1)
-    if msvcrt is not None:
-        msvcrt.locking(lock_fd.fileno(), msvcrt.LK_LOCK, 1)
-        return True
-    return None
+    def _try_flock() -> bool:
+        try:
+            if fcntl is not None:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                msvcrt.locking(lock_fd.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+
+    return poll_until(_try_flock, timeout, 0.1)
 
 
 def _release_flock(lock_fd) -> None:
@@ -296,9 +297,8 @@ def _jobs_lock():
     """Serialize a load_jobs→modify→save_jobs critical section: in-process RLock (parallel tick
     threads) plus a cross-process flock on ``<cron dir>/.jobs.lock`` (gateway vs. CLI writes —
     otherwise a `cron pause` could be clobbered and keep firing). Nested calls in one thread
-    reuse the held lock. Without a flock backend, or on flock timeout (logged loudly), it
-    degrades to in-process-only locking: a briefly torn cross-process write beats a dead
-    scheduler."""
+    reuse the held lock. A timeout leaves reads available, but a stale writer must not
+    overwrite a concurrent edit to the same job."""
     depth = getattr(_jobs_lock_state, "depth", 0)
     if depth:
         _jobs_lock_state.depth = depth + 1
@@ -315,6 +315,7 @@ def _jobs_lock():
         # stamps from unlocked loads or prior sections can never suppress a needed merge.
         # See #80703.
         _jobs_lock_state.load_stamp = None
+        _jobs_lock_state.read_only = False
         lock_fd = None
         try:
             try:
@@ -322,19 +323,17 @@ def _jobs_lock():
                 lock_fd = open(_jobs_lock_file(), "a+", encoding="utf-8-sig")
                 lock_fd.seek(0)
                 if _acquire_flock(lock_fd, _JOBS_LOCK_TIMEOUT_SECONDS) is False:
+                    _jobs_lock_state.read_only = True
                     logger.error(
                         "Timed out after %.0fs waiting for the cron "
-                        "jobs lock (%s) — another process is holding "
-                        "it. Proceeding with in-process locking only "
-                        "so the scheduler stays alive (#60703).",
+                        "jobs lock (%s). Continuing read-only.",
                         _JOBS_LOCK_TIMEOUT_SECONDS, _jobs_lock_file())
                     with contextlib.suppress(OSError):
                         lock_fd.close()
                     lock_fd = None
             except OSError as e:
-                # A locking failure must never take down cron writes — in-process lock still held.
-                logger.warning("jobs.json cross-process lock unavailable (%s); "
-                               "proceeding with in-process lock only", e)
+                _jobs_lock_state.read_only = True
+                logger.warning("jobs.json lock unavailable (%s); continuing read-only", e)
             try:
                 yield
             finally:
@@ -342,6 +341,7 @@ def _jobs_lock():
                     _release_flock(lock_fd)
         finally:
             _jobs_lock_state.depth = 0
+            _jobs_lock_state.read_only = False
             _jobs_lock_state.load_stamp = None
 
 
@@ -782,6 +782,8 @@ def _cron_schedule(
 
 
 def _interval_schedule(minutes: int) -> dict[str, Any]:
+    if minutes < 1:
+        raise ValueError("Recurring intervals must be at least one minute")
     return {"kind": "interval", "minutes": minutes, "display": f"every {minutes}m"}
 
 
@@ -1215,7 +1217,7 @@ def compute_next_run(
     base_time = (_parse_aware(last_run_at) if last_run_at else None) or now
     if kind == "interval":
         minutes = schedule.get("minutes")
-        if minutes is None:
+        if not isinstance(minutes, (int, float)) or minutes < 1:
             return None
         # Add in UTC so an interval keeps its duration when the profile's UTC offset changes.
         next_run = base_time.astimezone(UTC) + timedelta(minutes=minutes)
@@ -1635,6 +1637,8 @@ def save_jobs(
 ):
     """Save all jobs under the lock; see ``_save_jobs_unlocked`` for ``removed_ids``/``replace``."""
     with _jobs_lock():
+        if _jobs_lock_state.read_only:
+            raise BlockingIOError("Cannot save cron jobs without the jobs lock")
         if removed_ids:
             from cron.job_definition import retire_paused_drafts
             retire_paused_drafts(_peek_jobs_unlocked(), removed_ids)
@@ -2040,7 +2044,7 @@ def _rederive_repeat_for_schedule_change(
     budget and retires after one fire, while a recurring job turned one-shot never completes. An
     explicit ``repeat`` in the same update wins; a same-kind schedule edit leaves ``repeat`` alone.
     """
-    if "schedule" not in updates or "repeat" in updates:
+    if "schedule" not in updates:
         return
     new_schedule = updates["schedule"]
     if isinstance(new_schedule, str):
@@ -2051,16 +2055,16 @@ def _rederive_repeat_for_schedule_change(
     new_kind = new_schedule.get("kind")
     if old_kind == new_kind:
         return
-    repeat = dict(job.get("repeat") or {})
-    times = repeat.get("times")
-    if new_kind == "once" and times is None:
-        repeat["times"] = 1
-    elif new_kind != "once" and old_kind == "once" and times == 1:
-        repeat["times"] = None
-    else:
+    if new_kind == "once":
+        explicit = updates.get("repeat", 1)
+        repeat = dict(explicit) if isinstance(explicit, dict) else {"times": explicit}
+        repeat.setdefault("completed", 0)
+        updates["repeat"] = repeat
         return
-    repeat.setdefault("completed", 0)
-    updates["repeat"] = repeat
+    repeat = dict(job.get("repeat") or {})
+    if old_kind == "once" and "repeat" not in updates and repeat.get("times") == 1:
+        repeat["times"] = None
+        updates["repeat"] = repeat
 
 
 def _apply_schedule_update(updated: dict[str, Any], updates: dict[str, Any], job_id: str) -> None:
@@ -2069,9 +2073,13 @@ def _apply_schedule_update(updated: dict[str, Any], updates: dict[str, Any], job
     if isinstance(updated_schedule, str):
         updated_schedule = parse_schedule(updated_schedule, timezone=updated)
         updated["schedule"] = updated_schedule
+    if updated_schedule.get("kind") == "interval" and updated_schedule.get("minutes", 0) < 1:
+        raise ValueError("Recurring intervals must be at least one minute")
     updated["schedule_display"] = updates.get(
         "schedule_display", updated_schedule.get("display", updated.get("schedule_display")))
-    if updated.get("state") != "paused":
+    if updated.get("state") == "paused":
+        updated["next_run_at"] = None
+    else:
         updated["next_run_at"] = _next_run_or_reject_past_oneshot(
             updated_schedule, updated.get("name", job_id), updated_schedule, "update ",
             updated.get("timezone"))
@@ -2131,7 +2139,10 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
             # parked. The next fire re-parks (with a fresh notice) if the window is still closed.
             from cron.quota_hold import clear_state as _clear_quota_hold
             _clear_quota_hold(updated)
-        elif "timezone" in updates and updated.get("state") != "paused":
+        elif "timezone" in updates and updated.get("state") == "paused":
+            if updated.get("timezone") != job.get("timezone"):
+                updated["next_run_at"] = None
+        elif "timezone" in updates:
             # The instant on file was computed in the OLD zone; leaving it would make the new
             # zone fire it at the wrong wall clock (or skip it). Only overwrite when the new
             # zone can compute one (a past one-shot keeps its recorded instant).
@@ -2889,7 +2900,7 @@ def get_due_jobs() -> list[dict[str, Any]]:
 class _DueScan:
     """Mutable state threaded through one due scan: the raw store records plus what to persist."""
 
-    raw_jobs: list[dict[str, Any]]
+    by_id: dict[str, dict[str, Any]]
     now: datetime
     needs_save: bool = False
     removed: set[str] = field(default_factory=set)
@@ -2898,7 +2909,7 @@ class _DueScan:
     on_saved: list[Callable[[], None]] = field(default_factory=list)
 
     def find(self, job_id: Any) -> Optional[dict[str, Any]]:
-        return next((rj for rj in self.raw_jobs if rj["id"] == job_id), None)
+        return self.by_id.get(str(job_id))
 
     def persist(self, job_id: Any, **fields: Any) -> None:
         """Write *fields* onto the raw record for *job_id* and flag a save (no-op if missing)."""
@@ -2909,9 +2920,7 @@ class _DueScan:
 
     def retire(self, job_id: Any) -> None:
         """Drop the raw record for *job_id* as an intentional removal."""
-        rj = self.find(job_id)
-        if rj is not None:
-            self.raw_jobs.remove(rj)
+        if self.by_id.pop(str(job_id), None) is not None:
             self.removed.add(str(job_id))
             self.needs_save = True
 
@@ -2927,6 +2936,13 @@ def _normalize_due_scan_records(raw_jobs: list[dict[str, Any]]) -> bool:
             changed = True
         if not isinstance(rj.get("schedule"), dict):
             rj["schedule"] = {}
+            changed = True
+        schedule = rj["schedule"]
+        minutes = schedule.get("minutes")
+        if (schedule.get("kind") == "interval" and rj.get("enabled", True)
+                and isinstance(minutes, (int, float)) and minutes < 1):
+            rj.update(enabled=False, state="paused", next_run_at=None,
+                      paused_reason="Invalid interval: must be at least one minute")
             changed = True
         for key in ("next_run_at", "last_run_at"):
             value = rj.get(key)
@@ -3213,6 +3229,10 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     manual_run = job.get("manual_run_at") == next_run
     from cron.occurrences import completed_occurrence, scheduled_instant, spread_holds
 
+    d.next_run_dt = _rearm_stale_error_recurring(d)
+    if _instant_after(d.next_run_dt, now):
+        return False
+    next_run = job.get("next_run_at") or next_run
     if not manual_run and completed_occurrence(job, next_run):
         new_next = d.recompute_next() if recurring else None
         if new_next:
@@ -3223,8 +3243,7 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     # misfire on it — skip it entirely.
     if kind == "cron" and not manual_run and zone is None and _repair_timezone_shifted_cron(d):
         return False
-    d.next_run_dt = _rearm_stale_error_recurring(d)
-    if _instant_after(d.next_run_dt, now) or spread_holds(job, d.next_run_dt, now):
+    if spread_holds(job, d.next_run_dt, now):
         return False
 
     # Only the dispatch snapshot carries this field; never infer it from a later stamp.
@@ -3278,16 +3297,16 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
 def _get_due_jobs_locked() -> list[dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
     raw_jobs = load_jobs()
-    scan = _DueScan(raw_jobs, _hermes_now())
-    scan.needs_save = _normalize_due_scan_records(raw_jobs)
-    jobs = [_apply_skill_fields(j) for j in copy.deepcopy(raw_jobs)]
+    changed = _normalize_due_scan_records(raw_jobs)
+    scan = _DueScan({}, _hermes_now(), needs_save=changed)
     # One-shot run-claim TTL, resolved once per scan (see _oneshot_run_claim_ttl_seconds).
     run_claim_ttl = _oneshot_run_claim_ttl_seconds()
 
     # Retention sweep: completed one-shots are kept for inspection but must not accumulate forever.
     if _sweep_completed_oneshots(raw_jobs, scan.now, removed_ids=scan.removed):
         scan.needs_save = True
-        jobs = [j for j in jobs if scan.find(j.get("id")) is not None]
+    scan.by_id = {str(j["id"]): j for j in reversed(raw_jobs)}
+    jobs = [_apply_skill_fields(j) for j in copy.deepcopy(raw_jobs)]
 
     due = []
     for job in jobs:
@@ -3310,6 +3329,8 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
                 job.get("name") or job.get("id") or "?")
 
     if scan.needs_save:
+        if scan.removed:
+            raw_jobs = [j for j in raw_jobs if str(j["id"]) not in scan.removed]
         try:
             save_jobs(raw_jobs, removed_ids=scan.removed or None)
         except OSError as exc:  # repairs live in memory; the next tick retries the persist

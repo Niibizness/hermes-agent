@@ -103,6 +103,12 @@ def merge_job_definition(local: dict[str, Any], authored: dict[str, Any]) -> dic
     if isinstance(merged.get("schedule"), str):
         merged["schedule"] = parse_schedule(merged["schedule"], timezone=merged)
 
+    if ((local.get("schedule") or {}).get("kind") in {"interval", "cron"}
+            and (merged.get("schedule") or {}).get("kind") == "once"):
+        merged["repeat"]["completed"] = 0
+        if "times" not in (authored.get("repeat") or {}):
+            merged["repeat"]["times"] = 1
+
     # A zone change moves every wall-clock occurrence exactly like an expr change: the instant on
     # file belongs to the old zone and the next scan would re-anchor past it without firing.
     if (local.get("schedule") != merged.get("schedule")
