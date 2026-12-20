@@ -424,11 +424,11 @@ function writeSessionState(runtimeId: string, updater: (state: ClientSessionStat
 /** The backend reported the turn over and its end events never arrived. Settle
  *  it like the running=false edge: nothing is interrupted, the kept stream
  *  bubble is remembered so a late message.complete settles onto it. */
-function settleEndedLiveTurn(runtimeId: string) {
+export function settleEndedLiveTurn(runtimeId: string, source: 'watchdog' | 'poll') {
   const occurredAt = Date.now() / 1000
 
   writeSessionState(runtimeId, state => {
-    if (!isLiveTurnAwaitingEvents(state)) {
+    if (!isLiveTurnAwaitingEvents(state) && !(source === 'poll' && state.needsInput)) {
       return state
     }
 
@@ -441,6 +441,7 @@ function settleEndedLiveTurn(runtimeId: string) {
       heartbeatSettledStreamId:
         state.streamId && messages.some(message => message.id === state.streamId) ? state.streamId : null,
       messages,
+      needsInput: false,
       pendingBranchGroup: null,
       streamId: null,
       turnLive: false,
@@ -518,7 +519,7 @@ async function onEventSilence(runtimeId: string) {
     return
   }
 
-  settleEndedLiveTurn(runtimeId)
+  settleEndedLiveTurn(runtimeId, 'watchdog')
   await recoverEndedLiveTurn(runtimeId)
 }
 

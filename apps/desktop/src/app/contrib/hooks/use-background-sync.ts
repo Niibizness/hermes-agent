@@ -17,7 +17,6 @@ import {
   type ChatMessage,
   preserveLocalAssistantErrors,
   preserveLocalSystemNotices,
-  sealOpenToolParts,
   toChatMessages
 } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
@@ -68,7 +67,8 @@ import {
   publishSessionState,
   SESSION_WATCHDOG_TIMEOUT_MS,
   setLiveTurnBackend,
-  setSessionStalled
+  setSessionStalled,
+  settleEndedLiveTurn
 } from '@/store/session-states'
 import { noteLiveSessionSource } from '@/store/session-unread'
 import {
@@ -955,6 +955,16 @@ export function rehydrateLiveSessionStatuses(
     // here a poll lands between submit and first token and darkens the row.
     const busy = working || Boolean(existing?.awaitingResponse && !existing.sawAssistantPayload)
 
+    if (
+      session.status === 'idle' && !busy && existing?.storedSessionId === storedSessionId &&
+      (existing.busy || existing.turnLive || existing.needsInput || existing.awaitingResponse)
+    ) {
+      settleEndedLiveTurn(runtimeSessionId, 'poll')
+      setSessionStalled(storedSessionId, false)
+
+      continue
+    }
+
     // Avoid re-arming the watchdog on every poll. Publish only when the
     // authoritative live snapshot differs from the renderer mirror; normal
     // gateway events continue to own subsequent transitions.
@@ -1020,21 +1030,8 @@ export function rehydrateLiveSessionStatuses(
         continue
       }
 
-      if (existing?.busy || existing?.needsInput || existing?.awaitingResponse) {
-        publishSessionState(runtimeSessionId, {
-          ...existing,
-          awaitingResponse: false,
-          busy: false,
-          needsInput: false,
-          streamId: null,
-          turnStartedAt: null,
-          turnLive: false,
-          // The turn ended without its completion events reaching us — a lost
-          // `tool.complete` would otherwise leave a spinning tool row in an
-          // idle session. Seal open tool parts the same way the settle path
-          // does, so the transcript matches the state.
-          messages: sealOpenToolParts(existing.messages)
-        })
+      if (existing?.busy || existing?.needsInput || existing?.awaitingResponse || existing?.turnLive) {
+        settleEndedLiveTurn(runtimeSessionId, 'poll')
       }
     }
   }

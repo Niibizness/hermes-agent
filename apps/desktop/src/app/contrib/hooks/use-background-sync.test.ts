@@ -19,6 +19,7 @@ import {
 } from '@/store/session'
 import {
   $attentionSessionIds,
+  $sessionStates,
   $sessionTiles,
   $stalledSessionIds,
   $workingSessionIds,
@@ -1224,6 +1225,36 @@ describe('reconcileActiveTranscript', () => {
 })
 
 describe('rehydrateLiveSessionStatuses', () => {
+  it.each(['missing', 'idle'])('settles the pending tool when a working runtime becomes %s', status => {
+    const id = 'runtime-tool'
+    const session = { id, session_key: 'stored-tool' }
+    $activeSessionId.set(id)
+    publishSessionState(id, {
+      ...createClientSessionState(session.session_key),
+      busy: true,
+      turnLive: true,
+      sawAssistantPayload: true,
+      streamId: 'reply',
+      messages: [
+        {
+          id: 'reply',
+          role: 'assistant',
+          pending: true,
+          parts: [{ type: 'tool-call', toolName: 'terminal', toolCallId: 'call', args: {}, argsText: '{}' }]
+        }
+      ]
+    })
+    rehydrateLiveSessionStatuses({ sessions: [{ ...session, status: 'working' }] })
+    rehydrateLiveSessionStatuses({ sessions: status === 'missing' ? [] : [{ ...session, status: 'idle' }] })
+
+    expect($sessionStates.get()[id]).toMatchObject({
+      busy: false,
+      streamId: null,
+      heartbeatSettledStreamId: 'reply',
+      messages: [{ pending: false, parts: [{ completedAt: expect.any(Number) }] }]
+    })
+  })
+
   it('restores running sessions after reconnect without opening them', () => {
     const now = 1_800_000_000_000
 
