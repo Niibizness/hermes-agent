@@ -199,6 +199,8 @@ def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]
     if compressor is not None:
         try:
             compressor.update_from_response(usage_dict)
+            if prompt_tokens <= 0 and callable(getattr(compressor, "note_usage_less_response", None)):
+                compressor.note_usage_less_response()
             context_window = getattr(turn, "model_context_window", None)
             if isinstance(context_window, int) and context_window > 0:
                 compressor.context_length = context_window

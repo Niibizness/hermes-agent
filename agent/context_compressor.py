@@ -473,6 +473,7 @@ def _salvage_reduce_todo_snapshot(out: list[dict[str, Any]]) -> None:
 
 def salvage_grown_transcript(
     original: list[dict[str, Any]], candidate: list[dict[str, Any]], budget: Optional[int] = None,
+    *, session_id: str = "",
 ) -> Optional[list[dict[str, Any]]]:
     """Mechanically shrink a compression candidate (copies, cheapest loss first); ``None`` unless strictly smaller.
     Never strips reasoning (text or encrypted items): the result becomes canonical history replay reads."""
@@ -483,6 +484,8 @@ def salvage_grown_transcript(
     if budget <= 0:
         return None
 
+    from tools.results import archive_compaction_drops, discard_archives, has_archive_pointer
+
     out = [dict(msg) if isinstance(msg, dict) else msg for msg in candidate]
     tool_indices = [i for i, msg in enumerate(out) if isinstance(msg, dict) and msg.get("role") == "tool"]
     keep_tools = set(tool_indices[-_SALVAGE_KEEP_RECENT_TOOLS:]).union(_pending_tool_round(out))
@@ -491,8 +494,9 @@ def salvage_grown_transcript(
             continue
         if msg.get("role") == "tool" and index not in keep_tools:
             content = msg.get("content")
-            if isinstance(content, str) and len(content) > _PRUNE_MIN_CHARS:
+            if isinstance(content, str) and len(content) > _PRUNE_MIN_CHARS and not has_archive_pointer(content):
                 msg["content"] = _PRUNED_TOOL_PLACEHOLDER
+                msg.pop(_COMPACTION_TAIL_MARKER, None)
         content = msg.get("content")
         if (
             isinstance(content, str)
@@ -500,11 +504,15 @@ def salvage_grown_transcript(
             and _looks_like_compaction_summary(msg, content)
         ):
             msg["content"] = elide_keeping_skill_safety_rule(content, _SALVAGE_SUMMARY_MAX_CHARS) + "\n\n" + _SUMMARY_END_MARKER
+    out, archives, _ = archive_compaction_drops(candidate, out, session_id)
     _prune_stale_reasoning_replay(out)
     if estimate_messages_tokens_rough(out) >= budget:
         _salvage_reduce_todo_snapshot(out)
     has_user = any(isinstance(message, dict) and message.get("role") == "user" for message in out)
-    return out if has_user and estimate_messages_tokens_rough(out) < budget else None
+    if has_user and estimate_messages_tokens_rough(out) < budget:
+        return out
+    discard_archives(archives)
+    return None
 
 
 # Bounded probe: catch the restored head plus a few stacked handoff/ack turns
@@ -3074,6 +3082,12 @@ class ContextCompressor(
             "n/a" if before is None else f"{int(before):,}",
             f"{int(self._proactive_prune_rearm_tokens):,}",
         )
+
+    def _summary_input_window(self) -> int:
+        # A pinned stall retry or a main-model retry did not take the probed route.
+        if _SUMMARY_ROUTE_PIN.get() or getattr(self, "_summary_model_fallen_back", False):
+            return MINIMUM_CONTEXT_LENGTH
+        return self._aux_context_ceiling or MINIMUM_CONTEXT_LENGTH
 
     def _compute_summary_budget(self, turns_to_summarize: list[dict[str, Any]]) -> int:
         """Scale the summary token budget with content size and context window."""

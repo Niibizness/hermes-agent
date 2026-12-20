@@ -2935,6 +2935,31 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
             compressed.append({"role": "user", "content": todo_snapshot, "_todo_snapshot_synthetic": True})
 
 
+def _boundary_snapshot(agent: Any) -> dict:
+    """Keep the original prompt and tool objects if the session transaction rolls back."""
+    fields = (
+        "_cached_system_prompt", "_cached_system_prompt_static", "_plugin_system_prompt_sections_snapshot",
+        "_plugin_system_prompt_sections_previous", "tools", "valid_tool_names", "_tool_snapshot_generation",
+        "_delegation_backend", "_tool_snapshot_selection", "_context_engine_tool_names",
+    )
+    state = vars(agent)
+    snapshot = {key: state[key] for key in fields if key in state}
+    if isinstance(names := snapshot.get("_context_engine_tool_names"), set):
+        snapshot["_context_engine_tool_names"] = names.copy()
+    return snapshot
+
+
+def _restore_boundary(agent: Any, snapshot: dict) -> None:
+    tools_changed = agent.tools is not snapshot.get("tools")
+    if "_plugin_system_prompt_sections_snapshot" not in snapshot:
+        vars(agent).pop("_plugin_system_prompt_sections_snapshot", None)
+    for key, value in snapshot.items():
+        setattr(agent, key, value)
+    if tools_changed:
+        from agent.tool_snapshot import persist_agent_tool_names
+        persist_agent_tool_names(agent)
+
+
 def _rebuild_system_prompt_at_boundary(agent: Any, system_message: str) -> str:
     """Refresh tool schemas and rebuild the system prompt at the commit boundary."""
     if getattr(agent, "_retain_seeded_system_prompt", False) is True:
@@ -2994,23 +3019,20 @@ def _rebuild_system_prompt_at_boundary(agent: Any, system_message: str) -> str:
 
 
 def _salvage_or_refuse_grown_transcript(
-    agent: Any, original_messages: list, compressed: list, *, system_message: str, attempt: _Attempt,
-) -> tuple[Optional[list], Optional[str]]:
+    agent: Any, original_messages: Optional[list], compressed: list, *, attempt: _Attempt,
+) -> Optional[list]:
     """Anti-growth guard at the COMMIT SITE (in-place commits before the gateway can inspect).
     Compares like-for-like rough estimates; on growth tries one mechanical salvage pass, else treats the
-    attempt as a refused no-op. Returns ``(compressed, None)`` to proceed or ``(None, prompt)`` when refused
-    (caller releases the lease)."""
-    # Anti-growth guard at the COMMIT SITE (in-place commits run before the gateway guard).
-    # Exempt newly attached native checkpoints: plaintext stays locally, while eligible replay shrinks the wire.
-    if has_new_native_compaction_checkpoint(original_messages, compressed):
-        return compressed, None
+    attempt as a refused no-op. Returns None on refusal. Native checkpoints reduce wire size only."""
+    if original_messages is None or has_new_native_compaction_checkpoint(original_messages, compressed):
+        return compressed
     _rough_in = estimate_messages_tokens_rough(original_messages)
     _rough_out = estimate_messages_tokens_rough(compressed)
     if _rough_out > _rough_in:
         # Todo refresh and user-turn anchoring run after the compressor's own size check
         # and can tip a break-even candidate; give it one mechanical salvage pass.
         from agent.context_compressor import salvage_grown_transcript
-        _salvaged = salvage_grown_transcript(original_messages, compressed, budget=_rough_in)
+        _salvaged = salvage_grown_transcript(original_messages, compressed, budget=_rough_in, session_id=agent.session_id)
         if _salvaged is not None:
             _salv_est = estimate_messages_tokens_rough(_salvaged)
             if _salv_est < _rough_in:
@@ -3033,7 +3055,6 @@ def _salvage_or_refuse_grown_transcript(
             agent.context_compressor._last_compress_refused_would_grow = True
         with contextlib.suppress(Exception):
             agent._emit_warning(COMPRESSION_REFUSED_WOULD_GROW_WARNING)
-        _existing_sp = _existing_system_prompt(agent, system_message)
         _emit_aborted_attempt_telemetry(agent, attempt.started_at, "would_grow", attempt.seed)
         # Count the refusal as an ineffective-compaction strike so the anti-thrash
         # breaker latches; otherwise auto-compress retries the same summary every turn.
@@ -3043,8 +3064,8 @@ def _salvage_or_refuse_grown_transcript(
             # keeps bypassing the latch (force=True skips the guards).
             agent.context_compressor.record_rejected_compaction()
         _restore_transcript_state(agent.context_compressor, attempt.snapshot)
-        return None, _existing_sp
-    return compressed, None
+        return None
+    return compressed
 
 
 def _carry_session_state_to_child(agent: Any, old_session_id: str, old_title: Any) -> None:
@@ -3557,29 +3578,12 @@ def _commit_compaction(
             # commit). Either way the deepcopy keeps markers/identity and transcript state rolls back (the full
             # snapshot restore is for pre-commit cancels; telemetry keeps the failed values). _db_flush_scan_prefix is
             # intentionally NOT cleared: the scan is identity-based and the deepcopy replaces every row.
-            rotation_rollback = not in_place and old_session_id and agent.session_id == old_session_id
+            rotation_rollback = not in_place and (not old_session_id or agent.session_id == old_session_id)
             if rotation_rollback or (
                 in_place and split_status != "in_place_committed" and messages_before_compression is not None
             ):
                 if rotation_rollback:
                     old_session_id = None
-                # In-place sibling of the rotation rollback above (#99477). archive_and_compact() is atomic,
-                # so a raise before it returned means EVERY pre-compaction row is still ``active = 1`` in
-                # state.db — nothing was archived and the compacted set was never inserted. But
-                # ``compressed`` is the marker-swept output of compress() (_strip_persistence_markers,
-                # #57491) and the post-commit ``stamp_db_persisted_markers`` never ran, so handing it back
-                # makes the next append-only flush treat the whole compacted transcript as new and INSERT it
-                # ON TOP of the rows it was supposed to replace. The active set then holds the summary AND
-                # the turns it summarized; the next resume reloads both, the token count goes UP, preflight
-                # fires again, and each failed attempt appends another copy of the protected head + tail
-                # (#99477: ~15 real turns stored as 3,814 rows, the first user message repeated 893 times).
-                # Gate on ``split_status`` rather than ``compacted_in_place``: it is assigned on the
-                # statement immediately after the atomic commit returns, so a committed compaction can never
-                # be rolled back into a live/durable mismatch of the opposite sign. The deepcopy carries
-                # each row's _DB_PERSISTED_MARKER from the pre-compression snapshot, so the restored
-                # transcript is correctly skipped by the flush, and replacing every dict breaks
-                # _db_flush_scan_prefix identity (same reasoning as the rotation branch — no explicit clear
-                # needed).
                 messages[:] = copy.deepcopy(messages_before_compression) if messages_before_compression is not None else messages
                 compressed = messages
                 made_progress = False
@@ -4045,41 +4049,25 @@ def compress_context(
             )
         _fold_todo_snapshot(agent, compressed)
         compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
+        before_salvage = compressed
         if agent._session_db:
-            compressed, refused_prompt = _salvage_or_refuse_grown_transcript(
-                agent, messages_before_compression, compressed, system_message=system_message, attempt=attempt,
-            )
+            compressed = _salvage_or_refuse_grown_transcript(agent, messages_before_compression, compressed, attempt=attempt)
             if compressed is None:
                 _restore_messages_snapshot(messages, messages_before_compression)
-                return messages, refused_prompt
-        # Salvage copies and may drop rows. Count the surviving tags before publishing any side effects.
-        tail_count = sum(1 for m in compressed if isinstance(m, dict) and m.pop("_compaction_tail", None))
+                return messages, _existing_system_prompt(agent, system_message)
+        from agent.conversation_compression_archive import carried_tail
+        tail_count, carries = carried_tail(compressed, before_salvage, reinserted_reply)
+        boundary = _boundary_snapshot(agent)
         new_system_prompt = _rebuild_system_prompt_at_boundary(agent, system_message)
         commit = _commit_compaction(
             agent, messages, compressed, in_place=in_place, lease=lease, new_system_prompt=new_system_prompt,
             tail_count=tail_count, compressed_user_turn_outcome=compressed_user_turn_outcome,
             messages_before_compression=messages_before_compression, made_progress=_compression_made_progress,
             attempt=attempt, verbatim_tail=verbatim_tail,
-            # The reinserted copy keeps the original's _row_id/timestamp (production flush stamps
-            # both); carry exactly that one row so the commit rewinds the durable original instead
-            # of archiving it compacted=1 next to a fresh twin (display would show it twice). The
-            # todo fold / user-anchor rows above keep their own class and are not carried.
-            carried_messages=reinserted_reply,
+            carried_messages=carries,
         )
         compressed = publish_selected_candidate(messages, commit.compressed, attempt.selected_in_place)  # the one write
         split_status = commit.split_status
-        _compressed_est = _finish_compaction_boundary(
-            agent, compressed, new_system_prompt=new_system_prompt, old_session_id=commit.old_session_id,
-            in_place=in_place, compacted_in_place=commit.compacted_in_place,
-            session_commit_succeeded=commit.session_commit_succeeded,
-            defer_context_engine_notification=defer_context_engine_notification,
-            compression_made_progress=commit.made_progress, compression_used_fallback=_compression_used_fallback,
-            compression_feasibility_skip=_compression_feasibility_skip,
-        )
-        logger.info(
-            "context compression done: session=%s messages=%d->%d rough_tokens=~%s awaiting_real_usage=true",
-            agent.session_id or "none", _pre_msg_count, len(compressed), f"{_compressed_est:,}",
-        )
         lifecycle.commit_status = (
             "committed" if split_status in {"not_applicable", "in_place_committed", "rotated_committed"} else "aborted"
         )
@@ -4087,8 +4075,23 @@ def compress_context(
         rewritten = commit.compacted_in_place or compressed is not messages
         lifecycle.history_kept = bool(rewritten or lifecycle.commit_status == "committed")
         if lifecycle.history_kept:
+            _compressed_est = _finish_compaction_boundary(
+                agent, compressed, new_system_prompt=new_system_prompt, old_session_id=commit.old_session_id,
+                in_place=in_place, compacted_in_place=commit.compacted_in_place,
+                session_commit_succeeded=commit.session_commit_succeeded,
+                defer_context_engine_notification=defer_context_engine_notification,
+                compression_made_progress=commit.made_progress, compression_used_fallback=_compression_used_fallback,
+                compression_feasibility_skip=_compression_feasibility_skip,
+            )
+            logger.info(
+                "context compression done: session=%s messages=%d->%d rough_tokens=~%s awaiting_real_usage=true",
+                agent.session_id or "none", _pre_msg_count, len(compressed), f"{_compressed_est:,}",
+            )
             _reset_read_dedup_caches(task_id, session_id=agent.session_id or "")
             _record_committed_attempt_effect(agent, effect_messages_before, compressed, verbatim_tail, split_status)
+        else:
+            _restore_boundary(agent, boundary)
+            new_system_prompt = _existing_system_prompt(agent, system_message)
         _emit_compression_attempt_telemetry(
             agent, started_at=attempt.started_at, commit_status=lifecycle.commit_status, split_status=split_status,
             failure_class=("session_split_failed" if split_status in {"failed_not_indexed", "aborted"} else None),

@@ -266,6 +266,33 @@ def test_structural_no_op_is_counted_skipped_with_the_compressors_class(caplog, 
     retry.assert_called_once()
 
 
+@pytest.mark.parametrize("gate", ["pre_api", "post_tool"])
+def test_midturn_growth_lifts_structural_backoff_before_pressure_check(gate):
+    from agent.turn_preflight import compress_after_tool_results, run_preflight_compression
+
+    compressor = ContextCompressor(model="test/model", quiet_mode=True, config_context_length=100_000)
+    agent = _Agent(compressor)
+    agent.compression_enabled = True
+    messages = _messages()
+    compressor._record_structural_no_op("protected tail", len(messages))
+    assert not compressor.should_compress(120_000)
+    messages.append({"role": "user", "content": "more"})
+    # Keep this pass below threshold so the next pressure check isolates the backoff.
+    if gate == "pre_api":
+        state = SimpleNamespace(messages=messages, compression_attempts=0, _preflight_compression_blocked=False)
+        run_preflight_compression(
+            agent, state, compressor=compressor, request_pressure_tokens=100, provider_overflow_preflight=False,
+            defer_preflight=lambda _: False, moa_prepared_request=None, system_message="", user_message="more",
+            max_compression_attempts=3, effective_task_id="task")
+    else:
+        compressor.last_prompt_tokens = 100
+        compress_after_tool_results(
+            agent, messages=messages, system_message="", user_message="more", active_system_prompt="",
+            conversation_history=None, compression_attempts=0, max_compression_attempts=3,
+            effective_task_id="task", final_response=None, turn_exit_reason=None, current_turn_user_idx=len(messages) - 1)
+    assert compressor.should_compress(120_000)
+
+
 @pytest.mark.parametrize(
     ("recorded", "caller", "expected"),
     [

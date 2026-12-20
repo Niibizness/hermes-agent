@@ -423,6 +423,17 @@ class TestCodexAppServerAnchor:
         assert sid == store_sid == "s1"
         assert delta == _delta_from_queue_kwargs(kwargs)
 
+    def test_zero_input_releases_preflight_without_losing_codex_output(self):
+        from agent.codex_runtime import _record_codex_app_server_usage
+        from agent.context_compressor import ContextCompressor
+
+        agent = self._agent()
+        cc = agent.context_compressor = ContextCompressor(model=agent.model, config_context_length=100_000)
+        cc.awaiting_real_usage_after_compression = True
+        _record_codex_app_server_usage(agent, self._turn(self._usage(0, 7)), messages=_plain_history())
+        assert not cc.should_defer_preflight_to_real_usage(cc.threshold_tokens)
+        assert agent.session_completion_tokens == 7 and agent._usage_anchor is None
+
     def test_usage_less_turn_keeps_previous_anchor(self):
         from agent.codex_runtime import _record_codex_app_server_usage
 

@@ -298,12 +298,7 @@ def test_failed_session_split_does_not_announce_compaction_complete(tmp_path: Pa
     agent.status_callback = lambda event, message: status_events.append((event, message))
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
 
-    agent._compress_context(
-        messages,
-        "sys",
-        approx_tokens=120_000,
-        force=True,
-    )
+    agent._compress_context(messages, "sys", approx_tokens=120_000, force=True)
 
     db.lineage.publish_compression_child.assert_called_once()
     assert ("compacted", COMPACTION_DONE_STATUS) not in status_events
@@ -319,18 +314,21 @@ def test_failed_in_place_split_does_not_announce_compaction_complete(tmp_path: P
     agent = _build_agent_with_db(db, session_id)
     agent.compression_in_place = True
     db.messages.compact = MagicMock(side_effect=RuntimeError("archive boom"))
+    agent.event_callback = MagicMock()
+    agent._cached_system_prompt = "cached before failure"
+    agent.context_compressor.awaiting_real_usage_after_compression = False
+    agent._usage_anchor = anchor = {"prompt_tokens": 120_000}
     status_events: list[tuple[str, str]] = []
     agent.status_callback = lambda event, message: status_events.append((event, message))
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
 
-    agent._compress_context(
-        messages,
-        "sys",
-        approx_tokens=120_000,
-        force=True,
-    )
+    agent._compress_context(messages, "sys", approx_tokens=120_000, force=True)
 
     db.messages.compact.assert_called_once()
+    assert agent._usage_anchor is anchor
+    assert agent._cached_system_prompt == "cached before failure"
+    assert not agent.context_compressor.awaiting_real_usage_after_compression
+    assert all(call.args[0] != "session:compress" for call in agent.event_callback.call_args_list)
     assert ("compacted", COMPACTION_DONE_STATUS) not in status_events
     assert getattr(agent, "session_id", None) == session_id
     assert db.coordination.get_compression_lock_holder(session_id=session_id) is None

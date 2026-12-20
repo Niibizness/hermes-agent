@@ -889,8 +889,6 @@ class ClientLifecycleMixin:
         route_changed = normalize_route_base_url(self.base_url) != normalize_route_base_url(base_url)
         prior_api_key, prior_base_url = self.api_key, self.base_url
         prior_client_kwargs = dict(self._client_kwargs)
-        from agent.route_verdicts import apply_route_verdicts, snapshot_route_verdicts
-        prior_verdicts = snapshot_route_verdicts(self)
         self.api_key, self.base_url = api_key, base_url
         self._sync_client_kwargs_credentials()
         # A base-url change moves the route: recompute TLS material and default headers.
@@ -900,8 +898,10 @@ class ClientLifecycleMixin:
             self.api_key, self.base_url = prior_api_key, prior_base_url
             self._client_kwargs.clear()
             self._client_kwargs.update(prior_client_kwargs)
-            apply_route_verdicts(self, prior_verdicts)
             return False
+        if route_changed:
+            from agent.route_verdicts import reset_route_verdicts
+            reset_route_verdicts(self)
         # Rebind the pool entry id to the adopted key, or the next 429 quarantines the wrong credential.
         try:
             from agent.agent_runtime_helpers import sync_credential_pool_entry_id
@@ -1238,6 +1238,9 @@ class ClientLifecycleMixin:
         # Inlined (not _sync_client_kwargs_credentials): tests call this unbound on a SimpleNamespace agent.
         self._client_kwargs["api_key"] = self.api_key
         self._client_kwargs["base_url"] = self.base_url
+        if route_changed:
+            from agent.route_verdicts import reset_route_verdicts
+            reset_route_verdicts(self)
         self._reapply_route_client_config(route_changed=route_changed)
         self._replace_primary_openai_client(reason="credential_rotation")
         return True
@@ -1245,13 +1248,8 @@ class ClientLifecycleMixin:
     def _reapply_route_client_config(self, *, route_changed: bool) -> None:
         """Recompute route-derived client kwargs (TLS material, default headers) for ``self.base_url``.
 
-        Any rebuild that may have moved ``base_url`` must call this, or (for code that assigns a
-        refreshed ``base_url`` directly) ``route_verdicts.reset_route_verdicts_if_moved``; otherwise the
-        new endpoint inherits the old config (including the old endpoint's rejection verdicts).
+        Callers reset route verdicts separately once the endpoint change will stick.
         """
-        if route_changed:
-            from agent.route_verdicts import reset_route_verdicts
-            reset_route_verdicts(self)
         self._client_kwargs.pop("ssl_verify", None)
         self._client_kwargs.pop("ssl_ca_cert", None)
         try:

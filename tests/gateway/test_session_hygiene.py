@@ -42,6 +42,34 @@ def _make_history(n_messages: int, content_size: int = 100) -> list:
     return history
 
 
+@pytest.mark.asyncio
+async def test_hygiene_prices_persisted_usage_only_on_the_resolved_route(tmp_path, monkeypatch):
+    from agent.model_metadata import estimate_messages_tokens_rough
+    from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
+    from gateway.run import GatewayRunner
+
+    monkeypatch.setattr("agent.model_metadata.get_model_context_length_async", AsyncMock(return_value=100_000))
+    history = _make_history(4)
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        seed_session(store, "resume", "telegram")
+        previous = SimpleNamespace(session_id="resume", persistence=store, _session_db=store, model="first", provider="custom",
+                                   base_url="https://one.test/v1")
+        set_usage_anchor(previous, capture_usage_anchor(90_000, 20, history))
+        runner = object.__new__(GatewayRunner)
+        runner.session_store = SimpleNamespace(persistence=store)
+        runner._session_has_compression_in_flight = AsyncMock(return_value=False)
+        settings = runner._hygiene_default_settings()
+        entry = SimpleNamespace(session_id="resume", last_prompt_tokens=0)
+        settings.model, settings.provider, settings.base_url = "first", "custom", "https://one.test/v1/"
+        plan = await runner._hmwa_hygiene_plan(settings, history, entry, "key")
+        assert plan.needs_compress and plan.approx_tokens == 90_020
+        for field, value in (("model", "second"), ("provider", "other"), ("base_url", "https://two.test/v1")):
+            setattr(settings, field, value)
+            plan = await runner._hmwa_hygiene_plan(settings, history, entry, "key")
+            assert not plan.needs_compress and plan.approx_tokens == estimate_messages_tokens_rough(history)
+            setattr(settings, field, getattr(previous, field))
+
+
 class HygieneCaptureAdapter(BasePlatformAdapter):
     def __init__(self):
         super().__init__(PlatformConfig(enabled=True, token="fake-token"), Platform.TELEGRAM)

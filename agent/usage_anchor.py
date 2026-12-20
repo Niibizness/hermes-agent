@@ -284,9 +284,11 @@ def restore_usage_anchor(agent: Any, conversation_history: Optional[list[dict[st
     set_usage_anchor(agent, None)
 
 
-def persisted_anchor_tokens(session_db: Any, session_id: Any, messages: Any, *, persistence: Any = None) -> Optional[int]:
+def persisted_anchor_tokens(session_db: Any, session_id: Any, messages: Any, *, persistence: Any = None,
+                            pricing_route: Any = None) -> Optional[int]:
     """Anchored token figure from the session row's persisted anchor, for callers without a live
-    agent (gateway hygiene); None when absent, unreadable, or stale against ``messages``."""
+    agent. Hygiene supplies its resolved route. Model-switch warnings only need the
+    size of the existing transcript, irrespective of which route priced it."""
     from agent.agent_init_session import writer_interface
     store = writer_interface(persistence, session_db)
     getter = (store.sessions.get_model_config_value if store is not None
@@ -295,6 +297,9 @@ def persisted_anchor_tokens(session_db: Any, session_id: Any, messages: Any, *, 
         return None
     try:
         anchor = _serialize(getter(session_id, USAGE_ANCHOR_MODEL_CONFIG_KEY, None))
+        if anchor and pricing_route is not None and not _same_route(
+                pricing_route, getter(session_id, CONTEXT_ROUTE_MODEL_CONFIG_KEY, None)):
+            return None
     except Exception:
         logger.debug("usage anchor load failed", exc_info=True)
         return None

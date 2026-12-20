@@ -7,50 +7,55 @@ compressor class so subclasses and tests can override them.
 from __future__ import annotations
 
 import json
-from typing import Any, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Optional, Sequence, cast
 
 from agent.compression_marker import _elision_marker, elide_middle
 from agent.context_compressor_typed_input import TYPED_TURNS_POINTER, typed_summary_messages
 from agent.conversation_compression_scaffolding import is_user_role_scaffolding
-from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, estimate_tokens_rough
+
+if TYPE_CHECKING:
+    from agent.context_compressor import ContextCompressor
 
 
 class SummaryInputSamplingMixin:
     def _bounded_summary_messages(
         self, turns: list[dict[str, Any]], summary_budget: int, focus: str | None, memory: str, has_user: bool,
     ) -> list[dict[str, Any]]:
-        """Fit one request to the smallest supported auxiliary route, including fallback routes.
+        """Bound the assembled request against the auxiliary window or the supported minimum.
 
         Measure the assembled messages: a typed record may expand into many calls, ids and paired
         results. Resample from the original records so cuts never split the resulting wire envelopes.
         """
-        records = self._serialize_records_for_summary(turns)
-        lean = self.tail_mode == "lean"
-        language = self._summary_language_anchor(turns) if has_user else ""
-        limit = self._SUMMARY_INPUT_MAX_CHARS
-        available = MINIMUM_CONTEXT_LENGTH - summary_budget
+        compressor = cast("ContextCompressor", self)
+        records = compressor._serialize_records_for_summary(turns)
+        lean = compressor.tail_mode == "lean"
+        language = compressor._summary_language_anchor(turns) if has_user else ""
+        limit = compressor._SUMMARY_INPUT_MAX_CHARS
+        # Leave room for the session log and reasoning beyond the requested summary.
+        available = compressor._summary_input_window() - max(16_384, summary_budget)
         while limit > 0:
             if lean:
                 slices: list = []
                 _, coverage = self._sample_summary_records(records, slices, limit=limit)
                 typed = typed_summary_messages(
-                    turns, records, slices, lambda m: self._is_real_user_turn(m) and not is_user_role_scaffolding(m),
-                    self._render_tool_args_for_summary,
+                    turns, records, slices, lambda m: compressor._is_real_user_turn(m) and not is_user_role_scaffolding(m),
+                    compressor._render_tool_args_for_summary,
                 )
                 content = TYPED_TURNS_POINTER
             else:
                 typed = []
                 content = self._bound_summary_input("\n\n".join(records), limit)
-            messages = self._build_summary_prompt(
+            messages = compressor._build_summary_prompt(
                 content, summary_budget, self._bound_summary_input(focus, limit) if focus else None,
                 memory, has_user, previous_limit=limit,
             )
             messages[1:1] = typed
             messages[-1]["content"] += language
-            cost = estimate_tokens_rough(json.dumps(messages, ensure_ascii=False)) + 8 * len(messages)
+            # Dense identifiers and punctuation can cost one token per byte.
+            cost = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + 8 * len(messages)
             if cost <= available:
                 if lean:
-                    self._record_summary_input_coverage(coverage)
+                    compressor._record_summary_input_coverage(coverage)
                 return messages
             # Leave room for fixed instructions and sampling markers, which do not shrink proportionally.
             limit = int(limit * 0.9 * available / cost)

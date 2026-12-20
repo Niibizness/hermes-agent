@@ -599,7 +599,7 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
                     self.aggregate_metrics.add_trajectory_metrics(metrics)
                     if metrics.was_compressed:
                         run.compressed += 1
-                        run.api_calls += metrics.summarization_api_calls
+                    run.api_calls += metrics.summarization_api_calls
                     run.skipped += bool(metrics.skipped_under_target)
                     run.finish()
                 return processed_entry, metrics

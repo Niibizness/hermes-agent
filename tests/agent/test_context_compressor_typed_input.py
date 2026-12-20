@@ -29,6 +29,25 @@ def test_summary_request_shares_aux_window_across_dense_history_and_handoff(mode
         assert any(m["role"] == "tool" and m["tool_call_id"] == "call" for m in messages)
 
 
+def test_dense_ascii_tool_history_uses_the_probed_auxiliary_window():
+    compressor = ContextCompressor(model="test/model", quiet_mode=True, config_context_length=256_000)
+    turns = [{"role": "user", "content": "inspect the results"}]
+    for i in range(32):
+        turns.extend([
+            {"role": "assistant", "tool_calls": [
+                {"id": str(i), "function": {"name": "terminal", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": str(i), "content": "8:3$0#7<4?5>" * 400},
+        ])
+    sizes = []
+    for window in (64_000, 128_000):
+        compressor._aux_context_ceiling = window
+        messages = compressor._bounded_summary_messages(turns, 4000, None, "", True)
+        size = len(json.dumps(messages, ensure_ascii=False).encode("utf-8"))
+        assert size + 16_384 <= window
+        sizes.append(size)
+    assert sizes[1] > sizes[0]
+
+
 def _summarizer_messages(turns):
     compressor = ContextCompressor(model="test/model", quiet_mode=True, tail_mode="lean")
     resp = MagicMock()

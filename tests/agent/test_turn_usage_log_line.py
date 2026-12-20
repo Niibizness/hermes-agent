@@ -59,6 +59,22 @@ def test_zero_prompt_usage_enables_rough_preflight_and_keeps_completion_billing(
         a.close()
 
 
+def test_advisor_billing_does_not_mask_missing_aggregator_input(tmp_path, monkeypatch, caplog):
+    from agent.usage_pricing import CanonicalUsage
+
+    agent = _agent(tmp_path, monkeypatch)
+    try:
+        advisor = CanonicalUsage(input_tokens=200, output_tokens=10)
+        monkeypatch.setattr(agent.client, "consume_reference_usage", lambda: (advisor, None), raising=False)
+        _line(agent, caplog, SimpleNamespace(usage=_usage(0, 0, 0)))
+        cc = agent.context_compressor
+        assert not cc.should_defer_preflight_to_real_usage(cc.threshold_tokens)
+        assert (agent.session_prompt_tokens, agent.session_completion_tokens) == (200, 17)
+        assert agent._last_turn_usage["prompt_tokens"] == 0
+    finally:
+        agent.close()
+
+
 def test_fields_are_omitted_when_absent(tmp_path, monkeypatch, caplog):
     a = _agent(tmp_path, monkeypatch)
     try:

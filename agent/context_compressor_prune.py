@@ -13,11 +13,14 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 from agent.message_metadata import is_unread_excerpt, mark_unread_excerpt
 from persistence.workers.vocabulary import PROACTIVE_PRUNE_COLD_CREDIT_MODEL_CONFIG_KEY, PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY
 from tools.results import ARCHIVE_POINTER_SEP, has_archive_pointer
+
+if TYPE_CHECKING:
+    from agent.context_compressor import ContextCompressor
 
 logger = logging.getLogger("agent.context_compressor")
 # Reclaim gate on an already-expired provider cache: there is no cache break to amortize.
@@ -511,7 +514,7 @@ class ProactivePruneMixin:
         # spare, each of its results still gets an excerpt rather than a one-line stub (kvnloo on #156097).
         pending_round = cc._pending_tool_round(result)
 
-        price = self._tail_row_pricer(result)
+        price = cast("ContextCompressor", self)._tail_row_pricer(result)
         costs = [price(i) for i in range(start, len(result))]
         total = sum(costs)
         demoted = 0

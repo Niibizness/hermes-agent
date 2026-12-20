@@ -191,7 +191,8 @@ class GatewayTurnHygieneMixin:
             if session_entry.last_prompt_tokens <= 0:
                 from agent.usage_anchor import persisted_anchor_tokens
                 _store = getattr(self, "persistence", None)
-                _anchored = persisted_anchor_tokens(_store, session_entry.session_id, history, persistence=_store)
+                _anchored = persisted_anchor_tokens(
+                    _store, session_entry.session_id, history, persistence=_store, pricing_route=hs)
             if session_entry.last_prompt_tokens > 0:
                 _approx_tokens, _token_source = session_entry.last_prompt_tokens, "actual"
             elif _anchored is not None:

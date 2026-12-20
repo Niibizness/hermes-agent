@@ -79,6 +79,8 @@ def _make_agent_anthropic():
 def test_openai_client_rebuild_failure_rolls_back_to_original_state():
     """When OpenAI client construction fails, every mutated field must restore."""
     agent = _make_agent_openrouter()
+    agent._usage_anchor = anchor = {"prompt_tokens": 1234}
+    agent._turn_base_usage_anchor = base = {"prompt_tokens": 1200}
 
     original_client = agent.client
     original_kwargs = dict(agent._client_kwargs)
@@ -106,6 +108,7 @@ def test_openai_client_rebuild_failure_rolls_back_to_original_state():
     assert agent.api_mode == "chat_completions"
     assert agent.api_key == "or-key-original"
     assert agent.client is original_client
+    assert agent._usage_anchor is anchor and agent._turn_base_usage_anchor is base
     assert agent._client_kwargs == original_kwargs
     assert agent.runtime_capabilities == {"native_compaction": False}
 

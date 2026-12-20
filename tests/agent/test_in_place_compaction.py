@@ -268,7 +268,7 @@ class TestInPlaceAntiGrowthGuard:
 
         with tempfile.TemporaryDirectory() as tmp, open_persistence(profile_scope(home=tmp)) as db:
             sid = "20260819_salvage"
-            _seed(db, sid, "salvage")
+            seed_session(db, sid, "cli", model="test/model")
             agent = _make_agent(db, sid, in_place=True)
             agent._last_flushed_db_idx = 5
 
@@ -277,27 +277,24 @@ class TestInPlaceAntiGrowthGuard:
                 for call_id in ("c1", "c2", "c3")
             ]
             original = [
+                {"role": "user", "content": "earlier"},
+                {"role": "assistant", "content": "ready"},
                 {"role": "user", "content": "do the work"},
                 {"role": "assistant", "content": "calling tools", "tool_calls": tool_calls},
                 {"role": "tool", "tool_call_id": "c1", "content": "OLD1 " + ("x" * 8000)},
                 {"role": "tool", "tool_call_id": "c2", "content": "OLD2 " + ("y" * 8000)},
                 {"role": "tool", "tool_call_id": "c3", "content": "keep-me " + ("z" * 100)},
                 {"role": "assistant", "content": "msg 7"},
-                {"role": "user", "content": "thanks"},
             ]
-            grown = [
-                {"role": "user", "content": "[CONTEXT COMPACTION] " + ("S" * 200)},
-                {"role": "assistant", "content": "calling tools", "tool_calls": tool_calls},
-                {"role": "tool", "tool_call_id": "c1", "content": "OLD1 " + ("x" * 8000)},
-                {"role": "tool", "tool_call_id": "c2", "content": "OLD2 " + ("y" * 8000)},
-                {"role": "tool", "tool_call_id": "c3", "content": "keep-me " + ("z" * 100)},
-                {"role": "assistant", "content": "msg 7", "_compaction_tail": True},
-                {
-                    "role": "user",
-                    "content": "Current todos:\n- [ ] leftover",
-                    "_todo_snapshot_synthetic": True,
-                },
-            ]
+            from agent.context_compressor import _HandoffScan
+            from tools.results import has_archive_pointer
+
+            seed_messages(db, sid, *original)
+            original = conversation(db, sid)
+            scan = _HandoffScan(original[:2], set(), 2, None, None)
+            grown = agent.context_compressor._assemble_compressed(original, 0, 2, scan, "S" * 200)
+            grown.append({"role": "user", "content": "Current todos:\n- [ ] leftover",
+                          "_todo_snapshot_synthetic": True})
             assert estimate_messages_tokens_rough(grown) > estimate_messages_tokens_rough(original)
             compressor = agent.context_compressor
             compressor.compress = (
@@ -317,6 +314,9 @@ class TestInPlaceAntiGrowthGuard:
             # only in-transcript todo re-injection) survives the salvage.
             assert any(m.get("_todo_snapshot_synthetic") for m in compressed)
             assert all("_compaction_tail" not in m for m in compressed)
+            for term in ("OLD1", "OLD2", "calling", "msg"):
+                assert len(db.search.search_messages(term)) == 1, term
+            assert has_archive_pointer(tool_bodies[0])
             rows = transcript_rows(db, sid, TranscriptRead(view=TranscriptView.ALL))
             [old] = [m for m in rows if not m.get("active") and m["content"] == "msg 7"]
             assert not old["compacted"]

@@ -193,15 +193,20 @@ class TestFailedRebuildRetries:
         assert agent._try_refresh_env_client_credentials() is False
 
         env["OPENAI_BASE_URL"] = LOCAL_BASE
+        del agent._reapply_route_client_config  # Exercise the actual endpoint-change path.
+        agent._usage_anchor = anchor = {"prompt_tokens": 100}
+        agent._turn_base_usage_anchor = base = {"prompt_tokens": 90}
         agent._replace_primary_openai_client.return_value = False
         assert agent._try_refresh_env_client_credentials() is False
         # Rolled back: agent state still matches the old client.
         assert agent.base_url == DEFAULT_BASE
         assert agent.api_key == "sk-old"
         assert agent._client_kwargs == {"base_url": DEFAULT_BASE, "api_key": "sk-old"}
+        assert agent._usage_anchor is anchor and agent._turn_base_usage_anchor is base
 
         agent._replace_primary_openai_client.return_value = True
         assert agent._try_refresh_env_client_credentials() is True
+        assert agent._usage_anchor is None and agent._turn_base_usage_anchor is None
         assert agent.base_url == LOCAL_BASE
         assert agent._client_kwargs["base_url"] == LOCAL_BASE
 
