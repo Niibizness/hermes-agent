@@ -87,6 +87,38 @@ def _mock_resolve(base_url="https://openrouter.ai/api/v1", api_key="fallback-key
 # =============================================================================
 
 class TestRestorePrimaryRuntime:
+    def test_startup_reasoning_and_capabilities_survive_fallback(self):
+        agent = _make_agent()
+        assert agent.reasoning_config is None
+        primary_capabilities = dict(agent.runtime_capabilities)
+        agent._fallback_activated = True
+        agent.reasoning_config = {"effort": "high"}
+        agent.runtime_capabilities = {"fallback_only": True}
+
+        with patch("agent.process_bootstrap.OpenAI"):
+            assert agent._restore_primary_runtime()
+        assert agent.reasoning_config is None
+        assert agent.runtime_capabilities == primary_capabilities
+
+    def test_settings_credentials_survive_transport_recovery(self, monkeypatch):
+        initial = "http://127.0.0.1:39079/v1"
+        agent = _make_agent(provider="openai-api", base_url=initial)
+        agent._launch_api_key = None  # The worker started with an env-sourced key.
+        agent._credential_pool = None
+        monkeypatch.setenv("OPENAI_BASE_URL", initial)
+        monkeypatch.setenv("OPENAI_API_KEY", agent.api_key)
+        assert not agent._try_refresh_env_client_credentials()
+        endpoint = "http://127.0.0.1:39080/v1"
+        monkeypatch.setenv("OPENAI_BASE_URL", endpoint)
+        monkeypatch.setenv("OPENAI_API_KEY", "edited-key")
+        with patch("agent.process_bootstrap.OpenAI"), patch("agent.agent_runtime_helpers.time.sleep"):
+            assert agent._try_refresh_env_client_credentials()
+            adopted_kwargs = dict(agent._client_kwargs)
+            assert agent._try_recover_primary_transport(_make_transport_error(), retry_count=3, max_retries=3)
+        assert (agent.api_key, agent.base_url) == ("edited-key", endpoint)
+        assert agent._client_kwargs == adopted_kwargs
+        assert not agent._try_refresh_env_client_credentials()
+
     def test_noop_when_not_fallback(self):
         agent = _make_agent()
         assert agent._fallback_activated is False

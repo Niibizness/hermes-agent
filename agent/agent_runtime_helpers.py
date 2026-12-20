@@ -875,9 +875,8 @@ def _rebind_primary_credential_pool(agent, primary_provider, primary_model, matc
     re-select the best entry serving the snapshot's base_url, else keep the snapshot key (as rotation does)."""
     pool = getattr(agent, "_credential_pool", None)
     pool_provider = str(getattr(pool, "provider", "") or "").strip().lower()
-    if pool is not None and pool_provider and not matches_primary(pool):
+    if pool is None or (pool_provider and not matches_primary(pool)):
         agent._credential_pool = None
-        agent._credential_pool_entry_id = None
         try:
             # Reuse the pool the reset-aware gate already loaded (avoids a second auth.json read).
             agent._credential_pool = prefetched_pool if prefetched else load_primary_pool()

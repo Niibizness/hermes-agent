@@ -1,6 +1,6 @@
 """The ``_primary_runtime`` snapshot: the route a fallback turn restores on the next turn.
 
-Both builders (agent construction, and a deliberate model switch) record the custom entry that owns
+Agent construction and deliberate model switches both record the custom entry that owns
 the route's credential, resolved against the config the route runs on. Restoring scopes the
 credential pool by that record, never by a live ``config.yaml`` lookup, so an entry edited or
 removed mid-session can't hand the session another account's key.
@@ -11,39 +11,29 @@ from __future__ import annotations
 from typing import Any
 
 from agent.custom_entry_pool import SNAPSHOT_OWNER_KEY, runtime_entry_owner
+from hermes_cli.route_identity import normalize_route_base_url
 
 
 def _snapshot_primary_runtime(agent):
-    # Per-turn restoration snapshot: after a fallback, the next turn restores these so the
-    # preferred model gets a fresh attempt.
-    _cc = agent.context_compressor
-    agent._primary_runtime = {
-        "model": agent.model,
-        "provider": agent.provider,
-        "requested_provider": agent.requested_provider,
-        SNAPSHOT_OWNER_KEY: runtime_entry_owner(agent.provider, agent.requested_provider, agent.base_url),
-        "base_url": agent.base_url,
-        "api_mode": agent.api_mode,
-        "api_key": getattr(agent, "api_key", ""),
-        "request_overrides": dict(getattr(agent, "request_overrides", {}) or {}),
-        "client_kwargs": dict(agent._client_kwargs),
-        "use_prompt_caching": agent._use_prompt_caching,
-        "use_native_cache_layout": agent._use_native_cache_layout,
-        "reasoning_echo_flag": getattr(agent, "_reasoning_echo_flag", False),
-        # Engine state _try_activate_fallback() overwrites (getattr: plugin engines may lack them).
-        "compressor_model": getattr(_cc, "model", agent.model),
-        "compressor_base_url": getattr(_cc, "base_url", agent.base_url),
-        "compressor_api_key": getattr(_cc, "api_key", ""),
-        "compressor_provider": getattr(_cc, "provider", agent.provider),
-        "compressor_context_length": _cc.context_length,
-        "compressor_threshold_tokens": _cc.threshold_tokens,
-    }
-    if agent.api_mode == "anthropic_messages":
-        agent._primary_runtime.update({
-            "anthropic_api_key": agent._anthropic_api_key,
-            "anthropic_base_url": agent._anthropic_base_url,
-            "is_anthropic_oauth": agent._is_anthropic_oauth,
-        })
+    agent._primary_runtime = _build_primary_runtime_snapshot(agent, agent.api_mode)
+
+
+def save_primary_env_credentials(agent: Any, prior_base_url: str) -> None:
+    """Keep an accepted Settings edit across rebuilds without rebinding a different route."""
+    rt = getattr(agent, "_primary_runtime", None)
+    if not rt or any(rt.get(key) != getattr(agent, key, None)
+                     for key in ("provider", "requested_provider", "model", "api_mode")):
+        return
+    old_url = normalize_route_base_url(rt["base_url"])
+    if old_url != normalize_route_base_url(prior_base_url):
+        return
+    updated = dict(rt, base_url=agent.base_url, api_key=agent.api_key, client_kwargs=dict(agent._client_kwargs))
+    if old_url != normalize_route_base_url(agent.base_url):
+        updated[SNAPSHOT_OWNER_KEY] = runtime_entry_owner(agent.provider, agent.requested_provider, agent.base_url)
+    if (rt.get("compressor_provider") == agent.provider and rt.get("compressor_api_key") == rt["api_key"]
+            and normalize_route_base_url(rt.get("compressor_base_url")) == old_url):
+        updated.update(compressor_base_url=agent.base_url, compressor_api_key=agent.api_key)
+    agent._primary_runtime = updated
 
 
 def live_pool_entry(agent, rt: dict[str, Any]) -> Any:
@@ -64,8 +54,9 @@ def live_pool_entry(agent, rt: dict[str, Any]) -> Any:
 
 
 def _build_primary_runtime_snapshot(agent, api_mode) -> dict[str, Any]:
-    """The ``_primary_runtime`` record that persists a switch across turns."""
+    """The preferred runtime to reinstall after a fallback turn."""
     cc = getattr(agent, "context_compressor", None) or None
+    reasoning = getattr(agent, "reasoning_config", None)
     rt = {
         "model": agent.model,
         "provider": agent.provider,
@@ -77,7 +68,7 @@ def _build_primary_runtime_snapshot(agent, api_mode) -> dict[str, Any]:
         "client_kwargs": dict(agent._client_kwargs),
         "use_prompt_caching": agent._use_prompt_caching,
         "use_native_cache_layout": agent._use_native_cache_layout,
-        "reasoning_config": dict(agent.reasoning_config) if getattr(agent, "reasoning_config", None) else None,
+        "reasoning_config": dict(reasoning) if reasoning is not None else None,
         "reasoning_echo_flag": getattr(agent, "_reasoning_echo_flag", False),
         # Overrides must travel with the switched-to identity or a later recovery/restore resurrects
         # PRE-switch overrides from the stale init snapshot.

@@ -11,6 +11,7 @@ from contextlib import suppress
 from typing import Any, Optional
 
 from agent.lazy_forward import forward as _forward, forward_static as _forward_static, lazy_attr as _lazy_attr
+from agent.primary_runtime_snapshot import save_primary_env_credentials
 from hermes_cli.auth_constants import _decode_jwt_claims
 from hermes_cli.route_identity import normalize_route_base_url
 from hermes_cli.timeouts import get_provider_request_timeout
@@ -902,6 +903,7 @@ class ClientLifecycleMixin:
             self._client_kwargs.update(prior_client_kwargs)
             apply_route_verdicts(self, prior_verdicts)
             return False
+        save_primary_env_credentials(self, prior_base_url)
         # Rebind the pool entry id to the adopted key, or the next 429 quarantines the wrong credential.
         try:
             from agent.agent_runtime_helpers import sync_credential_pool_entry_id

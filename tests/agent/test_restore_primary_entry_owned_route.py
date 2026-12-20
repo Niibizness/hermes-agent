@@ -104,12 +104,13 @@ def test_restore_keeps_entry_key_on_environment_openrouter_mirror(home, monkeypa
     assert agent._credential_pool is None
 
 
-def test_restore_still_reselects_from_the_pool_when_no_entry_declares_a_key(home):
+@pytest.mark.parametrize("with_fallback_pool", [True, False])
+def test_restore_still_reselects_from_the_pool_when_no_entry_declares_a_key(home, with_fallback_pool):
     """Control: with no owning credential, resolution uses the pool on the gateway, and so does the restore."""
     _write_home(home, {})
     runtime = rp.resolve_runtime_provider(requested="anthropic")
     assert (runtime["api_key"], runtime["base_url"]) == (OAUTH_TOKEN, GW_URL)
-    agent = _agent_after_fallback(runtime, CredentialPool("openrouter", []))
+    agent = _agent_after_fallback(runtime, CredentialPool("openrouter", []) if with_fallback_pool else None)
 
     with patch("agent.anthropic_adapter.build_anthropic_client", return_value=MagicMock()):
         assert agent._restore_primary_runtime() is True
