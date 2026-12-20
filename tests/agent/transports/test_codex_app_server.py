@@ -23,9 +23,31 @@ def _bare_client() -> CodexAppServerClient:
     client._closed = False
     client._pending = {}
     client._pending_lock = threading.Lock()
+    client._write_lock = threading.Lock()
     client._next_id = 1
     client._proc = Mock(stdin=None, terminate=Mock(), kill=Mock(), wait=Mock(return_value=0))
     return client
+
+
+def test_stalled_stdin_expires_and_retires_child(monkeypatch):
+    client = _bare_client()
+    blocked, released = threading.Event(), threading.Event()
+
+    def write(data):
+        blocked.set()
+        assert released.wait(5), "write survived its RPC deadline"
+        return len(data)
+
+    client._proc.stdin = Mock(write=write, closed=False)
+    client._proc.terminate.side_effect = released.set
+    monkeypatch.setattr("agent.transports.codex_app_server._snapshot_descendants", lambda pid: [])
+    try:
+        with pytest.raises(TimeoutError):
+            client.request("turn/start", {"input": "hello"}, timeout=0.5)
+        assert blocked.is_set() and released.is_set()
+        assert not client._pending
+    finally:
+        released.set()
 
 
 def test_close_fails_in_flight_request_immediately():

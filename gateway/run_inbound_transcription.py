@@ -8,6 +8,7 @@ import logging
 import os
 import threading
 from collections import OrderedDict
+from contextlib import suppress
 from typing import Optional
 
 from gateway.run_common import _UNSET
@@ -16,6 +17,23 @@ from terminal_backends.credential_files import to_agent_visible_cache_path
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
+
+
+async def probe_ffprobe_duration(path: str) -> float:
+    proc = await asyncio.create_subprocess_exec(
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", path,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+    finally:
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=5.0))
+    if proc.returncode:
+        raise ValueError("ffprobe could not determine duration")
+    return float(stdout.decode().strip())
 
 
 def _dedupe_audio_paths(audio_paths: list[str]) -> list[str]:

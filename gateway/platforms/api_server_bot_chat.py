@@ -133,7 +133,7 @@ def bot_chat_tip(authority, session_id):
     return None if record is None else record.as_session_row()
 
 
-async def admit_peer_turn(runner, session_id, message, author):
+async def admit_peer_turn(runner, session_id, message, author, *, delivery_id=None):
     """``(profile home, receipt)`` when *session_id* is the Bot Chat and the turn was admitted to its
     FIFO; None when the target is any other session (the caller runs it as an API turn)."""
     from gateway.session_authorities import served_profile_name
@@ -157,7 +157,7 @@ async def admit_peer_turn(runner, session_id, message, author):
         # input, the way owner recovery re-admits queued deliveries (``recover_bot_deliveries``).
         actor = SessionActor(tip['user_id'], authority.profile_id,
                           frozenset({'session:submit', 'session:read'}), 'api-peer-dm')
-    key = uuid.uuid4().hex
+    key = delivery_id or uuid.uuid4().hex
     params = dict(id=key, profile=served_profile_name(home), message=message, session_id=tip['id'])
     if author is not None:
         params['author'] = dict(author)
@@ -167,6 +167,21 @@ async def admit_peer_turn(runner, session_id, message, author):
         reason, error = _refusal(authority, tip, exc)
         record = {'status': 'failed', 'delivery_id': key, 'reason': reason, 'error': error}
     return home, record
+
+
+def committed_peer_turn(runner, delivery_id, message):
+    """Rebuild the waiter from the FIFO even when the mailbox itself is unreadable."""
+    authority = _authority(runner)
+    if authority is None:
+        raise AuthorityRefusal("unknown_execution")
+    store = authority_store(authority)
+    rows = store.admissions.match(request_id="bot:" + delivery_id, include_retired=True)
+    if not rows:
+        return None
+    row = rows[0]
+    home = store.scope.profile_dir
+    return home, dict(status="queued", delivery_id=delivery_id, admission_id=row.admission_id,
+                      session_id=row.target_session_id, profile_home=str(home), message=message)
 
 
 async def await_live_delivery(adapter, home, record, timeout, *, should_stop=None):

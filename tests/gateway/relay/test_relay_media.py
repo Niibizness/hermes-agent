@@ -308,6 +308,30 @@ def _make_event(media_urls):
 
 
 @pytest.mark.asyncio
+async def test_download_budget_is_shared_across_attachments(monkeypatch):
+    from gateway.relay import adapter_inbound_media
+
+    adapter, _, client = _adapter()
+    urls = [f"https://conn.example/relay/media/{i}" for i in range(3)]
+    event = _make_event(urls)
+    calls = []
+
+    async def stalled(url, **kwargs):
+        calls.append(url)
+        if url == urls[0]:
+            return "saved.png", "photo.png"
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(client, "download_with_name", stalled)
+    monkeypatch.setattr(adapter_inbound_media, "_DOWNLOAD_BUDGET_S", 0.1)
+    await asyncio.wait_for(adapter._localize_inbound_media(event), 5)
+    assert calls == urls[:2]
+    assert event.media_urls == ["saved.png"]
+    assert event.media_filenames == ["photo.png"]
+    assert event.text.count("could not be retrieved") == 2
+
+
+@pytest.mark.asyncio
 async def test_inbound_without_client_keeps_public_drops_rehost():
     adapter, _stub, _fake = _adapter()
     adapter._media_client = None
@@ -323,6 +347,25 @@ async def test_inbound_without_client_keeps_public_drops_rehost():
 
 
 # ── RelayMediaClient unit surface ────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_upload_reads_only_one_byte_past_limit(monkeypatch):
+    import io
+    from gateway.relay import media
+
+    sizes = []
+
+    class Attachment(io.BytesIO):
+        def read(self, size=-1):
+            sizes.append(size)
+            return super().read(size)
+
+    monkeypatch.setattr(media, "MEDIA_MAX_BYTES", 8)
+    monkeypatch.setattr(Path, "open", lambda *args, **kwargs: Attachment(b"x" * 100))
+    client = RelayMediaClient("https://c.example", "gw1", "sec")
+    assert await client.upload("huge.bin") is None
+    assert sizes == [9]
 
 
 @pytest.mark.asyncio

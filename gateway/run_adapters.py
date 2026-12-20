@@ -891,7 +891,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 # APIServerAdapter, etc.) leak 2 fds each. The gateway hits the 2560-fd limit after ~12h of
                 # failed reconnects at the 300s backoff cap (#37011).
                 await _dispose_unused_adapter(adapter)
-                del self._failed_platforms[platform]
+                if self._failed_platforms.get(platform) is info:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                    del self._failed_platforms[platform]
             else:
                 # Retryable failures retry at the cap forever (never auto-pause). Same fd-leak dispose.
                 backoff = self._bump_reconnect_backoff(

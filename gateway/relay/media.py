@@ -158,8 +158,13 @@ class RelayMediaClient:
         if not self.enabled:
             return None, "relay media client has no credentials"
         path = Path(file_path)
+
+        def _read_limited() -> bytes:
+            with path.open("rb") as attachment:
+                return attachment.read(MEDIA_MAX_BYTES + 1)
+
         try:
-            data = await asyncio.get_running_loop().run_in_executor(None, path.read_bytes)
+            data = await asyncio.to_thread(_read_limited)
         except OSError:
             logger.warning("relay media upload: cannot read %s", file_path)
             return None, "attachment file is unreadable"

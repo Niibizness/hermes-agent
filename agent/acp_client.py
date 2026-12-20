@@ -28,6 +28,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, Any, cast
@@ -37,6 +38,7 @@ from agent.acp_openai_bridge import (
     extract_tool_calls_from_text as _extract_tool_calls_from_text,
     render_tool_bridge_sections as _render_tool_bridge_sections,
 )
+from agent.deadline import run_bounded_sync
 from agent.file_safety import (
     get_nt_namespace_error, get_read_block_error, get_write_denied_error, is_write_approval_required)
 from agent.redact import redact_sensitive_text
@@ -44,6 +46,9 @@ from agent.runtime_cwd import resolve_agent_cwd
 
 logger = logging.getLogger(__name__)
 _DEFAULT_TIMEOUT_SECONDS = 900.0
+# A session's request loop is its sole writer, including replies issued by
+# _handle_server_message overrides. Concurrent sessions have separate pipes.
+_WRITE_DEADLINE: ContextVar[float | None] = ContextVar("acp_write_deadline", default=None)
 # ACP JSON-RPC error code meaning "authentication required" (the agent CLI is not signed in).
 _ACP_AUTH_REQUIRED = -32000
 _ROLE_LABELS = {"system": "System", "user": "User", "assistant": "Assistant", "tool": "Tool", "context": "Context"}
@@ -129,14 +134,24 @@ def _jsonrpc_error(message_id: Any, code: int, message: str) -> dict[str, Any]:
 def _send_line(process: subprocess.Popen, stdin: IO[str], message: dict[str, Any]) -> None:
     """Write one JSON-RPC line to the CLI. A CLI that stopped reading because it is exiting (EPIPE, or
     EINVAL on a Windows pipe) is left to the caller's exit report; one alive but deaf raises now."""
-    try:
+    def write():
         stdin.write(json.dumps(message) + "\n")
         stdin.flush()
+
+    deadline = _WRITE_DEADLINE.get()
+    try:
+        if deadline is None:
+            write()
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or run_bounded_sync(write, remaining, label="acp-stdin").timed_out:
+                raise TimeoutError("Timed out writing to ACP stdin.")
     except OSError as exc:
         if not isinstance(exc, BrokenPipeError) and exc.errno != errno.EINVAL:
             raise
         with contextlib.suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=5)  # dying: report its exit text, not a bare EPIPE
+            patience = 5 if deadline is None else min(5, max(0, deadline - time.monotonic()))
+            process.wait(timeout=patience)  # dying: report its exit text, not a bare EPIPE
         if process.poll() is None:  # alive but deaf: fail now, not after the whole request timeout
             raise
 
@@ -368,6 +383,7 @@ class ACPClient:
         except Exception:
             with contextlib.suppress(Exception):
                 proc.kill()
+                proc.wait(timeout=2)
 
     def _release_process(self, proc: subprocess.Popen[str]) -> None:
         """Reap one session's own child. ``is_closed`` flips only when the last live
@@ -478,7 +494,7 @@ class ACPClient:
                     # last lines; keep reading what it wrote before calling it an early exit.
                     exit_deadline = time.monotonic() + 1.0
                 try:
-                    msg = inbox.get(timeout=0.1)
+                    msg = inbox.get(timeout=min(0.1, max(0, deadline - time.monotonic())))
                 except queue.Empty:
                     # Check the queue only after seeing the pump finish: its last put can land
                     # between this get's timeout and is_alive(), so a dead pump alone is not EOF.
@@ -503,6 +519,7 @@ class ACPClient:
                 raise RuntimeError(f"{self.label} process exited early: {stderr_text or f'exit code {proc.returncode}'}")
             raise TimeoutError(f"Timed out waiting for {self.label} response to {method}.")
 
+        token = _WRITE_DEADLINE.set(session_deadline)
         try:
             _request("initialize", _INITIALIZE_PARAMS)
             session = _request("session/new", {"cwd": self._acp_cwd, "mcpServers": []}) or {}
@@ -510,6 +527,7 @@ class ACPClient:
                 raise RuntimeError(f"{self.label} did not return a sessionId.")
             yield session, _request
         finally:
+            _WRITE_DEADLINE.reset(token)
             self._release_process(proc)
 
     def list_models(self, *, timeout_seconds: float = 15.0) -> list[str]:

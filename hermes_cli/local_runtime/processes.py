@@ -63,25 +63,30 @@ class _WindowsJob:
         if not self._handle:
             raise ctypes.WinError(ctypes.get_last_error())
         try:
-            limits = _ExtendedLimits()
             # Neither BREAKAWAY_OK nor SILENT_BREAKAWAY_OK: descendants stay contained.
-            limits.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
-            if not self._api.SetInformationJobObject(
-                    self._handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
-                raise ctypes.WinError(ctypes.get_last_error())
+            self._set_limits(0x2000)  # KILL_ON_JOB_CLOSE
         except BaseException:
             self.close()
             raise
+
+    def _set_limits(self, flags: int) -> None:
+        limits = _ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = flags
+        if not self._api.SetInformationJobObject(
+                self._handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError(ctypes.get_last_error())
 
     def assign(self, proc: subprocess.Popen) -> None:
         # Popen retains the original process handle, avoiding a PID-reuse race.
         if not self._api.AssignProcessToJobObject(self._handle, int(proc._handle)):
             raise ctypes.WinError(ctypes.get_last_error())
 
-    def close(self) -> None:
-        """Terminate the contained tree; repeated closes are harmless."""
+    def close(self, *, terminate: bool = True) -> None:
+        """Close the job, normally terminating its tree. Repeated closes are harmless."""
         with self._lock:
             if self._handle is not None:
+                if not terminate:
+                    self._set_limits(0)
                 if not self._api.CloseHandle(self._handle):
                     raise ctypes.WinError(ctypes.get_last_error())
                 self._handle = None

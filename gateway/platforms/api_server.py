@@ -2822,7 +2822,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         return "confirmed" if runtime else "accepted"
 
     async def _admit_to_live_bot_chat(
-        self, session_id: str, message: Any, author: Optional[dict[str, Any]],
+        self, session_id: str, message: Any, author: Optional[dict[str, Any]], *, delivery_id: str | None = None,
     ) -> Optional[tuple[Path, dict[str, Any]]]:
         """Admit a turn aimed at the canonical Bot Chat to the Desktop session that holds it live.
 
@@ -2838,7 +2838,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # through the same door as ``bot_relay.deliver`` and the receipt is its admission's.
         if getattr(self.gateway_runner, "session_authority", None) is not None:
             from gateway.platforms.api_server_bot_chat import admit_peer_turn
-            return await admit_peer_turn(self.gateway_runner, session_id, message, author)
+            return await admit_peer_turn(self.gateway_runner, session_id, message, author, delivery_id=delivery_id)
         store = self._store_beside(await self._ensure_store_async())
         if store is None:
             return None
@@ -2854,7 +2854,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             # Only the canonical Bot Chat's own lineage: a peer turn into any other session runs here.
             if owner is None or not bot_chat_target(store, owner["session_id"], member=session_id):
                 return None
-            return deliver_to_live_owner(home, owner, message, author=author)
+            return deliver_to_live_owner(home, owner, message, author=author, delivery_id=delivery_id)
 
         record = await _api_drain.drain_gate(self).to_thread(_admit)
         return None if record is None else (home, record)
@@ -3752,15 +3752,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     _handle_room_member_grant_refresh = _room_grant_delegate("_handle_room_member_grant_refresh")
     _handle_room_member_grant_revoke = _room_grant_delegate("_handle_room_member_grant_revoke")
 
-    def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, Any] | None:
-        return _api_runs._durable_run_status(self, request, run_id)
+    async def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, Any] | None:
+        return await _api_runs._durable_run_status(self, request, run_id)
 
     @_admit_api_agent_request
     async def _handle_runs(self, request: web.Request) -> web.Response:
         return await _api_runs._handle_runs(self, request, _api_server=sys.modules[__name__])
 
-    def _request_owns_run(self, request: web.Request, run_id: str) -> bool:
-        return _api_runs._request_owns_run(self, request, run_id)
+    async def _request_owns_run(self, request: web.Request, run_id: str) -> bool:
+        return await _api_runs._request_owns_run(self, request, run_id)
 
     def _release_run_owner_if_forgotten(self, run_id: str) -> None:
         _api_runs._release_run_owner_if_forgotten(self, run_id)

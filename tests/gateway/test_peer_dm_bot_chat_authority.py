@@ -76,6 +76,37 @@ async def peer(tmp_path, monkeypatch, api_store):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [False, True])
+async def test_peer_run_reconciles_mailbox_failure(peer, monkeypatch, committed):
+    from gateway import session_bot
+
+    async def unavailable(*args, **kwargs):
+        raise PermissionError("mailbox unavailable")
+
+    headers = {"Idempotency-Key": "peer-retry"}
+    body = {"input": "once", "session_id": peer.chat}
+    with monkeypatch.context() as patch:
+        patch.setattr(session_bot, "_publish_result" if committed else "read_receipt", unavailable)
+        first = await peer.cli.post("/v1/runs", json=body, headers=headers)
+        if committed:
+            assert first.status == 202, await first.text()
+        else:
+            assert first.status == 503, await first.text()
+            assert first.headers.get("Retry-After")
+            assert (await first.json())["error"]["code"] == "storage_unavailable"
+            assert not peer.adapter._run_statuses and not peer.adapter._run_owners
+            assert not peer.adapter._run_streams and not peer.adapter._run_idempotency_ids
+    retry = await peer.cli.post("/v1/runs", json=body, headers=headers)
+    assert retry.status == 202, await retry.text()
+    result = await retry.json()
+    assert result["replayed"] is committed
+    await asyncio.wait_for(asyncio.gather(*peer.adapter._active_run_tasks.values()), 10)
+    status = await (await peer.cli.get("/v1/runs/" + result["run_id"])).json()
+    assert status["status"] == "completed" and status["output"] == "pong"
+    assert [turn[2] for turn in peer.executed] == ["once"]
+
+
+@pytest.mark.asyncio
 async def test_peer_dm_into_the_bot_chat_is_the_chats_own_admission(peer):
     resp = await peer.cli.post(f"/api/sessions/{peer.chat}/chat", json={"message": "ping", "author": AUTHOR})
     body = await resp.json()

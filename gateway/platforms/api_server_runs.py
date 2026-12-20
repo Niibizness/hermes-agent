@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
 import uuid
@@ -33,7 +34,7 @@ from gateway.platforms import api_server_drain
 from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response, room_run_claims
 from gateway.turn_executor import _UnboundedThreadExecutor
 from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
-from persistence import AuthorityRefusal
+from persistence import STORE_FAILURES, AuthorityRefusal
 
 
 logger = logging.getLogger("gateway.platforms.api_server")
@@ -346,6 +347,11 @@ def _close_run_idempotency_store(self) -> None:
         logger.debug("Failed to close run idempotency store for %s", self.name, exc_info=True)
 
 
+async def _store_call(self, operation, /, *args, **kwargs):
+    return await api_server_drain.drain_gate(self).run_in_executor(
+        self._run_idempotency_store.executor, operation, *args, **kwargs)
+
+
 def _set_run_status(self, run_id: str, status: str, **fields: Any) -> dict[str, Any]:
     """Update pollable run status without exposing private agent objects."""
     now = time.time()
@@ -368,7 +374,7 @@ def _set_run_status(self, run_id: str, status: str, **fields: Any) -> dict[str, 
             "output", "error", "usage", "pending_steer", "session_id", "shutdown_requested_at"}))
     if run_id in self._run_idempotency_ids and should_persist:
         try:
-            self._run_idempotency_store.update_status(run_id, current)
+            self._run_idempotency_store.queue_status(run_id, current)
         except Exception:
             logger.exception("[api_server] failed to persist idempotent run status %s", run_id)
     return current
@@ -494,7 +500,7 @@ def _owner_alive(owner_pid: int, owner_started: int) -> bool:
         return False
 
 
-def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, Any] | None:
+async def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, Any] | None:
     """Hydrate a scoped run status and fail stale owners closed."""
     from gateway.platforms.api_server_authority_runs import run_projection
     canonical = run_projection(self, run_id)
@@ -506,12 +512,12 @@ def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, An
                                            if key in retained}, **canonical}
     status = self._run_statuses.get(run_id)
     if status is not None:
-        if run_id in self._run_idempotency_ids:
+        if run_id in self._run_idempotency_ids and (until := _room_retention_until(request)):
             scope = self._run_idempotency_scope(request)
-            self._run_idempotency_store.extend_retention(scope, run_id, _room_retention_until(request))
+            await _store_call(self, self._run_idempotency_store.extend_retention, scope, run_id, until)
         return status
     scope = self._run_idempotency_scope(request)
-    record = self._run_idempotency_store.status_for_run(
+    record = await _store_call(self, self._run_idempotency_store.status_for_run,
         scope, run_id, retention_until=_room_retention_until(request))
     if record is None:
         return None
@@ -521,7 +527,7 @@ def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, An
         status.update(
             status="interrupted", error="The gateway restarted before this run settled.",
             last_event="run.interrupted", updated_at=time.time())
-        self._run_idempotency_store.update_status(run_id, status)
+        await _store_call(self, self._run_idempotency_store.update_status, run_id, status)
     self._run_statuses[run_id] = status
     self._run_idempotency_ids.add(run_id)
     self._run_owners[run_id] = scope
@@ -593,14 +599,14 @@ def _accepted_response(run_id: str, status: str, gateway_session_key, *, replaye
         {"run_id": run_id, "status": status, "replayed": replayed}, status=202, headers=headers)
 
 
-def _replay_or_conflict(self, request, outcome, record, gateway_session_key, _openai_error) -> web.Response:
+async def _replay_or_conflict(self, request, outcome, record, gateway_session_key, _openai_error) -> web.Response:
     """409 for a fingerprint conflict, else a 202 replay of the already-admitted run."""
     if outcome == "conflict":
         return _json_error(
             _openai_error, "Idempotency-Key was already used with a different request payload",
             code="idempotency_key_conflict", status=409)
     original_id = str(record["run_id"])
-    status = self._durable_run_status(request, original_id) or record["status"]
+    status = await self._durable_run_status(request, original_id) or record["status"]
     return _accepted_response(original_id, status.get("status", "queued"), gateway_session_key, replayed=True)
 
 
@@ -765,6 +771,46 @@ def _run_user_message(raw_input, _openai_error) -> tuple:
     return user_message, None
 
 
+async def _release_unadmitted_run(self, run_id, scope, key):
+    _forget_run(self, run_id, self._run_streams, self._run_streams_created, self._run_approval_sessions,
+                self._run_statuses, self._run_owners, self._run_idempotency_ids)
+    if key:
+        await _store_call(self, self._run_idempotency_store.forget, scope, key, run_id=run_id)
+
+
+async def _check_run_key(self, request, scope, key, fingerprint, session_key, openai_error, *, initial=None):
+    """Look up before the capacity check, then reserve atomically before admission."""
+    from gateway.platforms.api_server_authority_runs import store_error_response
+    store = self._run_idempotency_store
+    until = _room_retention_until(request)
+    if initial is None:
+        try:
+            outcome, record = await _store_call(self, store.lookup, scope, key, fingerprint, retention_until=until)
+        except sqlite3.Error as exc:
+            return store_error_response(openai_error, exc)
+        if outcome == "missing":
+            return None
+    else:
+        run_id = initial["run_id"]
+        try:
+            outcome, record = await _store_call(
+                self, store.reserve, scope, key, fingerprint, run_id, dict(initial),
+                owner_pid=self._run_owner_pid, owner_started=self._run_owner_started, retention_until=until)
+        except asyncio.CancelledError:
+            # A cancelled waiter cannot stop an in-flight INSERT. The same executor
+            # runs this conditional release after it, without deleting a competing run.
+            await _release_unadmitted_run(self, run_id, scope, key)
+            raise
+        except sqlite3.Error as exc:
+            await _release_unadmitted_run(self, run_id, scope, None)
+            return store_error_response(openai_error, exc)
+        if outcome == "created":
+            self._run_idempotency_ids.add(run_id)
+            return None
+        await _release_unadmitted_run(self, run_id, scope, None)
+    return await _replay_or_conflict(self, request, outcome, record, session_key, openai_error)
+
+
 async def _admit_run_to_authority(
     self, launch, run_id, session_history_delivery, _declared_selected,
     idempotency_scope, idempotency_key, _openai_error,
@@ -793,13 +839,38 @@ async def _admit_run_to_authority(
             return None
         # A refused admission owns no run: drop every reservation so an exact
         # retry is refused again instead of replaying a run nobody executes.
-        _forget_run(
-            self, run_id, self._run_streams, self._run_streams_created, self._run_approval_sessions,
-            self._run_statuses, self._run_owners, self._run_idempotency_ids)
-        if idempotency_key:
-            self._run_idempotency_store.forget(idempotency_scope, idempotency_key)
+        await _release_unadmitted_run(self, run_id, idempotency_scope, idempotency_key)
         return store_error_response(_openai_error, exc)
     return None
+
+
+async def _admit_bot_run(self, launch, selected_session_id, scope, key, openai_error):
+    from bots.live_delivery import PreDialError
+    from gateway.platforms.api_server_authority_runs import store_error_response
+    from gateway.platforms.api_server_bot_chat import committed_peer_turn
+
+    if not selected_session_id:
+        return None, None
+    delivery_id = launch.run_id.removeprefix("run_")
+    try:
+        admitted = await self._admit_to_live_bot_chat(
+            launch.session_id, launch.user_message, launch.turn_author, delivery_id=delivery_id)
+        return admitted, None
+    except Exception as exc:  # health: allow BLE001 -- reconcile a possible commit before releasing a key
+        try:
+            owned = None if isinstance(exc, PreDialError) else await api_server_drain.drain_gate(self).to_thread(
+                committed_peer_turn, self.gateway_runner, delivery_id, launch.user_message)
+        except (AuthorityRefusal, OSError, sqlite3.Error, *STORE_FAILURES):
+            # Never grant a second execution when the owning FIFO cannot answer.
+            self._set_run_status(launch.run_id, "interrupted", delivery_id=delivery_id,
+                                 error="Bot Chat admission could not be verified.")
+            _retire_live_run(self, launch.run_id)
+            _drop_run_transport(self, launch.run_id)
+        else:
+            if owned is not None:
+                return owned, None
+            await _release_unadmitted_run(self, launch.run_id, scope, key)
+        return None, store_error_response(openai_error, exc)
 
 
 async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Response:
@@ -852,11 +923,10 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
     # A lost-acceptance replay must resolve even while the original run holds the last
     # concurrency slot; this read reserves nothing (the atomic reserve below closes the race).
     if idempotency_key:
-        outcome, record = self._run_idempotency_store.lookup(
-            idempotency_scope, idempotency_key, idempotency_fingerprint,
-            retention_until=_room_retention_until(request))
-        if outcome == "conflict" or (outcome == "reused" and record is not None):
-            return _replay_or_conflict(self, request, outcome, record, gateway_session_key, _openai_error)
+        replay = await _check_run_key(self, request, idempotency_scope, idempotency_key,
+                                      idempotency_fingerprint, gateway_session_key, _openai_error)
+        if replay is not None:
+            return replay
     # Enforce concurrency only for a genuinely new run.
     limited = self._concurrency_limited_response()
     if limited is not None:
@@ -893,16 +963,10 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
     initial_status = self._set_run_status(
         run_id, "queued", created_at=created_at, session_id=session_id, model=body.get("model", self._model_name))
     if idempotency_key:
-        outcome, record = self._run_idempotency_store.reserve(
-            idempotency_scope, idempotency_key, idempotency_fingerprint, run_id, initial_status,
-            owner_pid=self._run_owner_pid, owner_started=self._run_owner_started,
-            retention_until=_room_retention_until(request))
-        if outcome != "created":
-            _forget_run(
-                self, run_id, self._run_streams, self._run_streams_created, self._run_approval_sessions,
-                self._run_statuses, self._run_owners)
-            return _replay_or_conflict(self, request, outcome, record, gateway_session_key, _openai_error)
-        self._run_idempotency_ids.add(run_id)
+        replay = await _check_run_key(self, request, idempotency_scope, idempotency_key,
+                                      idempotency_fingerprint, gateway_session_key, _openai_error, initial=initial_status)
+        if replay is not None:
+            return replay
     launch = _RunLaunch(
         self, run_id, q, session_id, gateway_session_key, _declared_selected, user_message,
         conversation_history, session_history_delivery,
@@ -917,7 +981,10 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
     # receipt drives this run's status, so `peer run` keeps its run_id and `peer status` still works.
     # Under session authority the same call admits the turn to the Bot Chat's own FIFO, which is
     # why it is decided BEFORE ``admit_api_turn`` would bind the chat as an API conversation.
-    admitted = await self._admit_to_live_bot_chat(session_id, user_message, turn_author) if selected_session_id else None
+    admitted, error = await _admit_bot_run(
+        self, launch, selected_session_id, idempotency_scope, idempotency_key, _openai_error)
+    if error is not None:
+        return error
     _retarget_to_delivered_chat(self, launch, admitted)
     if admitted is None and getattr(self.gateway_runner, 'session_authority', None) is not None:
         refused = await _admit_run_to_authority(
@@ -925,6 +992,12 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
             idempotency_scope, idempotency_key, _openai_error)
         if refused is not None:
             return refused
+    _start_admitted_run(self, launch, admitted, _api_server)
+    return _accepted_response(run_id, "started", gateway_session_key, replayed=False)
+
+
+def _start_admitted_run(self, launch, admitted, _api_server):
+    run_id = launch.run_id
     self._activate_admitted_request()
     if admitted is not None:
         task = self._active_run_tasks[run_id] = asyncio.create_task(
@@ -935,7 +1008,6 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
         self._background_tasks.add(task)  # tracked for shutdown drain
     if hasattr(task, "add_done_callback"):
         task.add_done_callback(self._background_tasks.discard)
-    return _accepted_response(run_id, "started", gateway_session_key, replayed=False)
 
 
 def _retarget_to_delivered_chat(self, launch: _RunLaunch, admitted) -> None:
@@ -1247,7 +1319,7 @@ def _release_run_owner_if_forgotten(self, run_id: str) -> None:
         self._run_owners.pop(run_id, None)
 
 
-def _request_owns_run(self, request: web.Request, run_id: str) -> bool:
+async def _request_owns_run(self, request: web.Request, run_id: str) -> bool:
     scope = self._run_idempotency_scope(request)
     owner = self._run_owners.get(run_id)
     if owner is not None:
@@ -1257,13 +1329,13 @@ def _request_owns_run(self, request: web.Request, run_id: str) -> bool:
     # Run state that exists without an owner stamp is an unanswered authorization question, not a run anyone
     # may control — under gateway.multiplex_profiles every served profile holds a valid key, so admitting it
     # would make the boundary allow-all (#93689).
-    if self._run_idempotency_store.owns_run(scope, run_id):
+    if await _store_call(self, self._run_idempotency_store.owns_run, scope, run_id):
         return True
     from gateway.session_api_turn import owns_api_run
     return owns_api_run(self, run_id, scope)
 
 
-def _load_owned_run(self, request, *, _api_server, permission: Optional[str], active_fallback: bool):
+async def _load_owned_run(self, request, *, _api_server, permission: Optional[str], active_fallback: bool):
     """Authenticate (*permission* -> room-grant aware; ``None`` -> API key only) and resolve
     ``(run_id, status, agent, task, error)``; *active_fallback* reports a live in-process run
     without pollable status as ``running`` instead of 404."""
@@ -1272,11 +1344,11 @@ def _load_owned_run(self, request, *, _api_server, permission: Optional[str], ac
         return None, None, None, None, auth_err
     _openai_error = _api_server._openai_error
     run_id = request.match_info["run_id"]
-    if not self._request_owns_run(request, run_id):
+    if not await self._request_owns_run(request, run_id):
         return run_id, None, None, None, _run_not_found(_openai_error, run_id)
     agent = self._active_run_agents.get(run_id)
     task = self._active_run_tasks.get(run_id)
-    status = self._durable_run_status(request, run_id)
+    status = await self._durable_run_status(request, run_id)
     if status is None and active_fallback and (agent is not None or task is not None):
         status = self._set_run_status(run_id, "running")
     if status is None:
@@ -1286,7 +1358,7 @@ def _load_owned_run(self, request, *, _api_server, permission: Optional[str], ac
 
 async def _handle_get_run(self, request: web.Request, *, _api_server) -> web.Response:
     """GET /v1/runs/{run_id} — return pollable run status for external UIs."""
-    _, status, _, _, err = _load_owned_run(
+    _, status, _, _, err = await _load_owned_run(
         self, request, _api_server=_api_server, permission="status", active_fallback=True)
     return err or web.json_response(status)
 
@@ -1298,7 +1370,7 @@ async def _handle_run_events(self, request: web.Request, *, _api_server) -> web.
     if auth_err:
         return auth_err
     run_id = request.match_info["run_id"]
-    if not self._request_owns_run(request, run_id):
+    if not await self._request_owns_run(request, run_id):
         return _run_not_found(_api_server._openai_error, run_id)
     # Allow subscribing slightly before the run is registered (race window).
     # Confirm the force-kill actually reaped the process before we clear its PID file / scoped locks.
@@ -1396,7 +1468,7 @@ def _mark_run_event(self, run_id: str, name: str, **fields: Any) -> None:
 async def _handle_run_approval(self, request: web.Request, *, _api_server) -> web.Response:
     """POST /v1/runs/{run_id}/approval — resolve a pending run approval."""
     _openai_error = _api_server._openai_error
-    run_id, _, _, _, err = _load_owned_run(
+    run_id, _, _, _, err = await _load_owned_run(
         self, request, _api_server=_api_server, permission="approve", active_fallback=False)
     if err is not None:
         return err
@@ -1460,7 +1532,7 @@ async def _respond_authority_run(self, run_id, body, *, kind, _api_server):
 
 
 async def _handle_run_clarify(self, request, *, _api_server):
-    run_id, _, _, _, err = _load_owned_run(
+    run_id, _, _, _, err = await _load_owned_run(
         self, request, _api_server=_api_server, permission="approve", active_fallback=False)
     if err is not None:
         return err
@@ -1478,7 +1550,7 @@ def _steer_refused(_openai_error, run_id):
 async def _handle_steer_run(self, request: web.Request, *, _api_server) -> web.Response:
     """POST /v1/runs/{run_id}/steer — inject guidance into a running agent."""
     _openai_error = _api_server._openai_error
-    run_id, status, agent, _, err = _load_owned_run(
+    run_id, status, agent, _, err = await _load_owned_run(
         self, request, _api_server=_api_server, permission=None, active_fallback=False)
     if err is not None:
         return err
@@ -1546,7 +1618,7 @@ def _person_steer_joined(owned):
 async def _handle_stop_run(self, request: web.Request, *, _api_server) -> web.Response:
     """POST /v1/runs/{run_id}/stop — interrupt a running agent."""
     _openai_error = _api_server._openai_error
-    run_id, status, agent, task, err = _load_owned_run(
+    run_id, status, agent, task, err = await _load_owned_run(
         self, request, _api_server=_api_server, permission="stop", active_fallback=True)
     if err is not None:
         return err
@@ -1580,7 +1652,7 @@ async def _handle_resolve_unknown_run(
     self, request: web.Request, *, _api_server
 ) -> web.Response:
     """POST /v1/runs/{run_id}/resolve-unknown — acknowledge one lost owner epoch."""
-    run_id, _, _, _, err = _load_owned_run(
+    run_id, _, _, _, err = await _load_owned_run(
         self, request, _api_server=_api_server, permission="stop", active_fallback=False)
     if err is not None:
         return err
@@ -1619,6 +1691,6 @@ def _sweep_orphaned_runs_once(self, now: Optional[float] = None) -> None:
             _unregister_approval_notify(self._run_approval_sessions.get(run_id))
             _retire_live_run(self, run_id)
     for run_id, status in list(self._run_statuses.items()):
-        if (status.get("status") in {"completed", "failed", "cancelled"}
+        if (status.get("status") in TERMINAL_STATUSES
                 and now - float(status.get("updated_at", 0) or 0) > self._RUN_STATUS_TTL):
             _forget_run(self, run_id, self._run_statuses, self._run_idempotency_ids)

@@ -40,7 +40,6 @@ from gateway.relay.egress import (
 )
 from gateway.relay.media import RelayMediaClient
 from gateway.relay.transport import RelayCredentialsMissing, RelayTransport
-from datetime import UTC
 
 logger = logging.getLogger(__name__)
 # Native admission refusals a redelivery cannot change (sender, route or payload).
@@ -162,13 +161,13 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
         # chat_id -> event fired when the entry above lands (wait_for_auto_thread_info).
         self._auto_thread_waiters: dict[str, asyncio.Event] = {}
         # Bounded FIFO seen-set for inbound replay dedupe (insertion-ordered dict).
-        self._seen_inbound: dict[str, None] = {}
+        self._seen_inbound: dict[str, asyncio.Task | None] = {}
         # Discord chat labels the text lane carries and a forwarded interaction does not:
         # (scope, chat) -> (chat_name, chat_topic); the second map is what the store holds.
         self._discord_chat_labels: dict[tuple, tuple] = {}
         self._discord_labels_recorded: dict[tuple, tuple] = {}
-        # (platform, chat_id) -> the chat's latest off-reader admission task (inbound_admission).
-        self._admission_lanes: dict[tuple[str, str], asyncio.Task] = {}
+        # Commands must still reach a chat while its ordinary admission is blocked.
+        self._admission_lanes: dict[tuple[str, str, bool], asyncio.Task] = {}
         # Live cards: draft_key -> draft_id of the OPEN native stream. Armed by
         # send_draft; consumed by send() to convert the turn-final into
         # draft(final=true) instead of a duplicate post. Keyed by _draft_key (chat +
@@ -878,7 +877,7 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
         if dedupe_key is not None:
             if dedupe_key in self._seen_inbound:
                 logger.info("relay inbound dropped as replay (dedupe key=%s)", dedupe_key)
-                return
+                return self._seen_inbound[dedupe_key]  # a replay shares the pending frame's ACK outcome
             self._seen_inbound[dedupe_key] = None
             self._evict_oldest(self._seen_inbound, self._SEEN_INBOUND_MAX)
         try:
@@ -890,22 +889,17 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
             # never also dispatched as chat.
             if await self._consume_prompt_response(event):
                 return
+            if native or hasattr(event, "_relay_arrival"):
+                from gateway.relay.inbound_admission import admit_relay_delivery
+                return await admit_relay_delivery(self, runner, event, native=native, dedupe_key=dedupe_key)
             await self._localize_inbound_media(event)
+            await self.handle_message(event)
         except asyncio.CancelledError:
             # Teardown cancels the reader mid-frame, before admission and before the ACK, so the
             # connector replays this frame; the replay must be admitted, not dropped as seen.
             if dedupe_key is not None:
                 self._seen_inbound.pop(dedupe_key, None)
             raise
-        if native:
-            from datetime import datetime
-            from gateway.relay.inbound_admission import admit_relay_delivery
-            # The connector does not transmit a provider timestamp. Local arrival
-            # time must not change the fingerprint of a retried provider identity.
-            event.timestamp = datetime.fromtimestamp(0, UTC)
-            # Never wait for inference or outbound ACKs (those need this same WS reader).
-            return await admit_relay_delivery(self, runner, event)
-        await self.handle_message(event)
         return None
 
     _SEEN_INBOUND_MAX = 512

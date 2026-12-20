@@ -138,6 +138,31 @@ async def test_buffered_inbound_is_acked_after_handler(server):
 
 
 @pytest.mark.asyncio
+async def test_reconnect_closes_silent_hello_and_retries(server, monkeypatch):
+    original = server._on_frame
+    silent = []
+
+    async def hello(ws, frame):
+        if server.connections == 2:
+            silent.append(ws)
+            return
+        await original(ws, frame)
+        if server.connections == 1:
+            await ws.close()
+
+    monkeypatch.setattr(server, "_on_frame", hello)
+    t = WebSocketRelayTransport(server.url, "discord", "bot", reconnect=True,
+                                reconnect_backoff_s=0.01, connect_timeout_s=0.5)
+    try:
+        await t.connect()
+        await t.handshake()
+        await async_wait_until(lambda: server.connections >= 3 and t.descriptor_for_platform("discord"), timeout=5)
+        await asyncio.wait_for(silent[0].wait_closed(), 5)
+    finally:
+        await t.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_reconnect_redials_after_unexpected_close():
     # A server that drops the FIRST connection right after handshake; the
     # transport with reconnect=True re-dials and handshakes again.

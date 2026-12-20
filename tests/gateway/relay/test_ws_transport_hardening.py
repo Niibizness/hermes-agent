@@ -196,7 +196,9 @@ async def test_send_allowed_once_redial_installs_fresh_socket(monkeypatch):
         t._pending[rid].set_result({"success": True})
         assert (await asyncio.wait_for(send_task, timeout=2.0)) == {"success": True}
     finally:
+        from tests.gateway.relay.test_ws_transport import DESCRIPTOR
         live.release.set()
+        await t._on_descriptor({"descriptor": DESCRIPTOR})
         await asyncio.wait_for(t._supervisor, timeout=2.0)
         if t._reader is not None:
             t._reader.cancel()

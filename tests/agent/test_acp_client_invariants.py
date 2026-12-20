@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -306,6 +307,25 @@ def test_cli_death_is_reported_as_a_crash_not_a_timeout(tmp_path):
             pass
 
 
+def test_acp_session_deadline_includes_blocked_stdin(client, monkeypatch):
+    from unittest.mock import Mock
+
+    released = threading.Event()
+
+    def write(line):
+        assert released.wait(5), "write survived the session deadline"
+        return len(line)
+
+    process = Mock(stdin=Mock(write=write), stdout=(), stderr=(), returncode=None)
+    process.poll.return_value = None
+    process.terminate.side_effect = released.set
+    monkeypatch.setattr(client, "_spawn", lambda: process)
+    with pytest.raises(TimeoutError):
+        client.list_models(timeout_seconds=0.5)
+    assert released.is_set()
+    process.wait.assert_called_once()
+
+
 _STDIN_CLOSING_ACP_CLI = """import os, sys, time
 os.close(0)  # stops reading: the client's first write hits a closed pipe
 open(sys.argv[1], "w").close()
@@ -347,7 +367,8 @@ def test_cli_that_stops_reading_but_keeps_running_fails_fast(tmp_path):
     server = tmp_path / "deaf_acp.py"
     server.write_text(_DEAF_ACP_CLI, encoding="utf-8")
     closed = tmp_path / "stdin-closed"
-    client = _AcmeClient(command=sys.executable, args=[str(server), str(closed)], acp_cwd=str(tmp_path))
+    # The Windows venv launcher retains a second read handle after the fixture closes fd 0.
+    client = _AcmeClient(command=sys._base_executable, args=[str(server), str(closed)], acp_cwd=str(tmp_path))
     real_spawn = client._spawn
 
     def spawn_then_wait_for_the_close():

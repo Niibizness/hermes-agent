@@ -147,6 +147,27 @@ class TestReconnectFDLeakRegression:
     """
 
     @pytest.mark.asyncio
+    async def test_fatal_disposal_keeps_a_replacement_retry(self, monkeypatch):
+        runner = _make_runner()
+        _seed_runner_with_one_failure(runner)
+        adapter = _CountingAdapter(fatal_error="bad token", fatal_retryable=False)
+        replacement = dict(runner._failed_platforms[Platform.TELEGRAM])
+
+        async def replace_during_disconnect():
+            runner._failed_platforms[Platform.TELEGRAM] = replacement
+
+        monkeypatch.setattr(adapter, "disconnect", replace_during_disconnect)
+        monkeypatch.setattr(runner, "_create_adapter_off_loop_probed", AsyncMock(return_value=(adapter, True)))
+        monkeypatch.setattr(runner, "_wire_adapter_handlers", lambda _adapter: None)
+        monkeypatch.setattr(runner, "_connect_adapter_with_timeout", AsyncMock(return_value=False))
+        adapter._set_fatal_error("auth", "bad token", retryable=False)
+        fatal = MagicMock()
+        monkeypatch.setattr(runner, "_mark_platform_fatal", fatal)
+        await runner._reconnect_failed_platform(Platform.TELEGRAM, time.monotonic())
+        fatal.assert_called_once_with("telegram", adapter)
+        assert runner._failed_platforms.get(Platform.TELEGRAM) is replacement
+
+    @pytest.mark.asyncio
     async def test_nonretryable_failure_disposes_unowned_adapter(self):
         """A fatal error (bad auth, etc.) must call disconnect() exactly once.
 

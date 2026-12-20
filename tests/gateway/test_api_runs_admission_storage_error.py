@@ -2,14 +2,18 @@
 keeps no reservation: an exact Idempotency-Key retry then runs the work, never replays a ghost."""
 import asyncio
 import sqlite3
+import threading
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
+from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import GatewayConfig
 from gateway.session import SessionStore
 from gateway.session_authority import initialize_session_authority
 from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.test_api_server_runs import _create_runs_app, _make_adapter, _use_idempotency_db
 from tests.gateway.test_api_unknown_resolution import _AUTH_HEADERS, _adapter, _runs_client
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
@@ -60,3 +64,44 @@ async def test_locked_admission_write_is_503_and_exact_retry_runs(tmp_path, monk
         adapter._response_store.close()
         adapter._run_idempotency_store.close()
         store.close_all_db_handles()
+
+
+def test_failed_status_write_rolls_back_for_next_reservation(tmp_path):
+    adapter = _make_adapter()
+    _use_idempotency_db(adapter, tmp_path / "idem.db")
+    store = adapter._run_idempotency_store
+    store.reserve("s", "key", "fp", "run", {"status": "queued"})
+    store._conn.execute("CREATE TRIGGER reject_status BEFORE UPDATE ON run_idempotency "
+                        "BEGIN SELECT RAISE(ABORT, 'write failed'); END")
+    with pytest.raises(sqlite3.IntegrityError):
+        store.update_status("run", {"status": "running"})
+    assert store.lookup("s", "key", "fp")[1]["status"] == {"status": "queued"}
+    store.close()
+    adapter._response_store.close()
+
+
+@pytest.mark.asyncio
+async def test_keyed_run_storage_leaves_event_loop_free(tmp_path, monkeypatch):
+    adapter = _make_adapter()
+    _use_idempotency_db(adapter, tmp_path / "idem.db")
+    store = adapter._run_idempotency_store
+    loop_thread = threading.get_ident()
+    calls = {}
+
+    def observe(method):
+        def observed(*args, **kwargs):
+            calls[method.__name__] = threading.get_ident()
+            return method(*args, **kwargs)
+        return observed
+
+    for name in ("lookup", "reserve", "update_status"):
+        monkeypatch.setattr(store, name, observe(getattr(store, name)))
+    async with TestClient(TestServer(_create_runs_app(adapter))) as cli:
+        with patch.object(adapter, "_create_agent", side_effect=RuntimeError("test failure")):
+            response = await cli.post("/v1/runs", json={"input": "hello"}, headers={"Idempotency-Key": "key"})
+            assert response.status == 202
+            await asyncio.gather(*adapter._active_run_tasks.values())
+    store.close()
+    adapter._response_store.close()
+    assert set(calls) == {"lookup", "reserve", "update_status"}
+    assert loop_thread not in calls.values()

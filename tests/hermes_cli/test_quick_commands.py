@@ -39,6 +39,58 @@ class TestCLIQuickCommands:
         printed = self._printed_plain(cli.console.print.call_args[0][0])
         assert printed == "daily-note"
 
+    @pytest.mark.platforms("windows")
+    def test_timeout_does_not_wait_for_descendant_pipe_eof(self, tmp_path, monkeypatch):
+        import sys
+        import time
+        import psutil
+        from tests.waiting import wait_until
+
+        pid_file = tmp_path / "hold_pipe.pid"
+        child = tmp_path / "hold_pipe.py"
+        child.write_text("import os, pathlib, threading\n"
+                         "pathlib.Path(__file__).with_suffix('.pid').write_text(str(os.getpid()))\n"
+                         "threading.Event().wait(12)\n", encoding="utf-8")
+        command = subprocess.list2cmdline([sys.executable, str(child)])
+        cli = self._make_cli({})
+        communicate = subprocess.Popen.communicate
+
+        def shorten(proc, *args, **kwargs):
+            if proc.args == command and kwargs.get("timeout") == 30:
+                wait_until(lambda: pid_file.exists() and pid_file.read_text(), timeout=5)
+                kwargs["timeout"] = 0.1
+            return communicate(proc, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess.Popen, "communicate", shorten)
+        started = time.monotonic()
+        cli._run_quick_command("/hold", {"type": "exec", "command": command}, "")
+        assert time.monotonic() - started < 8
+        wait_until(lambda: not psutil.pid_exists(int(pid_file.read_text())), timeout=5)
+        assert "timed out" in self._printed_plain(cli.console.print.call_args[0][0]).lower()
+
+    @pytest.mark.platforms("windows")
+    def test_completed_quick_command_can_launch_a_background_app(self, tmp_path):
+        import sys
+        from tests.waiting import wait_until
+
+        launcher = tmp_path / "launch.py"
+        launcher.write_text(
+            "import pathlib, subprocess, sys, threading\n"
+            "if len(sys.argv) == 1:\n"
+            "    subprocess.Popen([sys.executable, __file__, 'app'], stdin=subprocess.DEVNULL,\n"
+            "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+            "                     creationflags=subprocess.CREATE_NO_WINDOW)\n"
+            "else:\n"
+            "    for _ in range(250):\n"
+            "        if pathlib.Path(__file__).with_suffix('.go').exists():\n"
+            "            pathlib.Path(__file__).with_suffix('.done').touch()\n"
+            "            break\n"
+            "        threading.Event().wait(0.02)\n", encoding="utf-8")
+        command = subprocess.list2cmdline([sys.executable, str(launcher)])
+        self._make_cli({})._run_quick_command("/launch", {"type": "exec", "command": command}, "")
+        launcher.with_suffix(".go").touch()
+        wait_until(launcher.with_suffix(".done").exists, timeout=5)
+
     def test_exec_command_uses_chat_console_when_tui_is_live(self):
         cli = self._make_cli({"dn": {"type": "exec", "command": "echo daily-note"}})
         cli._app = object()

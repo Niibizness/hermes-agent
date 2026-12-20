@@ -107,6 +107,50 @@ def _acked(outgoing):
 
 
 @pytest.mark.asyncio
+async def test_inline_command_send_finishes_before_buffer_ack(tmp_path, monkeypatch):
+    from tests.waiting import async_wait_until
+
+    sent = []
+
+    async def inline(event):
+        sent.append(await adapter.send(event.source.chat_id, "help"))
+
+    async with _relay(tmp_path, monkeypatch) as (adapter, ws, outgoing, _, _tasks):
+        monkeypatch.setattr(adapter, "handle_message", inline)
+        event = _inbound("cmd", text="/help")
+        for key in ("first", "replay"):
+            await ws.send(json.dumps({"type": "inbound", "event": event, "bufferId": key}) + "\n")
+        await async_wait_until(lambda: len(_acked(outgoing)) == 2, timeout=10)
+        assert [result.success for result in sent] == [True]
+        assert _acked(outgoing) == ["first", "replay"]
+
+
+@pytest.mark.asyncio
+async def test_relay_download_waits_off_reader_in_chat_order(tmp_path, monkeypatch):
+    from tests.waiting import async_wait_until
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def localize(event):
+        if event.message_id == "slow":
+            started.set()
+            await release.wait()
+
+    async with _relay(tmp_path, monkeypatch) as (adapter, ws, outgoing, _, _tasks):
+        monkeypatch.setattr(adapter, "_localize_inbound_media", localize)
+        try:
+            for mid, chat in (("slow", "a"), ("next", "a"), ("other", "b")):
+                await ws.send(json.dumps({"type": "inbound", "event": _inbound(mid, chat), "bufferId": mid}) + "\n")
+            await asyncio.wait_for(started.wait(), 5)
+            await async_wait_until(lambda: _acked(outgoing), timeout=5)
+            assert _acked(outgoing) == ["other"]
+        finally:
+            release.set()
+        await async_wait_until(lambda: len(_acked(outgoing)) == 3, timeout=10)
+        assert _acked(outgoing) == ["other", "slow", "next"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("during", ["preparation", "hook"])
 async def test_relay_answers_a_question_opened_during_admission(tmp_path, monkeypatch, during):
     from approval import clarify_gateway as clarify

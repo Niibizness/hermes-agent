@@ -14,10 +14,11 @@ import queue
 import re
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from agent.deadline import kill_process_tree
+from agent.deadline import kill_process_tree, run_bounded_sync
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from terminal_backends.local import served_model_cli_env
 
@@ -145,6 +146,7 @@ class CodexAppServerClient:
         self._next_id = 1
         self._pending: dict[int, queue.Queue] = {}  # request id -> single-slot reply queue
         self._pending_lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._notifications: queue.Queue = queue.Queue()
         self._server_requests: queue.Queue = queue.Queue()
         self._stderr_lines: list[str] = []
@@ -185,9 +187,6 @@ class CodexAppServerClient:
         self._closed = True
         self._fail_pending_requests("codex app-server client is closing")
         descendants = _snapshot_descendants(self._proc.pid)
-        with contextlib.suppress(Exception):
-            if self._proc.stdin and not self._proc.stdin.closed:
-                self._proc.stdin.close()
         try:
             self._proc.terminate()
             self._proc.wait(timeout=timeout)
@@ -197,6 +196,10 @@ class CodexAppServerClient:
                 self._proc.wait(timeout=1.0)
         finally:
             _reap_snapshotted(descendants)
+            # Retire readers before closing a pipe that may have a write in progress.
+            with contextlib.suppress(OSError):
+                if self._proc.stdin and not self._proc.stdin.closed:
+                    self._proc.stdin.close()
 
     def _fail_pending_requests(self, reason: str) -> None:
         """Unblock every thread currently sitting in request() instead of
@@ -222,22 +225,20 @@ class CodexAppServerClient:
 
     def request(self, method: str, params: Optional[dict] = None, timeout: float = 30.0) -> dict:
         """Send a request and block for ``result``; raise CodexAppServerError on ``error``."""
-        rid, self._next_id = self._next_id, self._next_id + 1
+        deadline = time.monotonic() + timeout
         q: queue.Queue = queue.Queue(maxsize=1)
         with self._pending_lock:
+            rid, self._next_id = self._next_id, self._next_id + 1
             self._pending[rid] = q
         try:
-            self._send({"id": rid, "method": method, "params": params or {}})
-        except CodexAppServerTransportError:
+            self._send({"id": rid, "method": method, "params": params or {}}, deadline=deadline)
+            msg = q.get(timeout=max(0.0, deadline - time.monotonic()))
+        except (queue.Empty, TimeoutError) as exc:
+            self.close()
+            raise TimeoutError(f"codex app-server method {method!r} timed out after {timeout}s") from exc
+        finally:
             with self._pending_lock:
                 self._pending.pop(rid, None)
-            raise
-        try:
-            msg = q.get(timeout=timeout)
-        except queue.Empty:
-            with self._pending_lock:
-                self._pending.pop(rid, None)
-            raise TimeoutError(f"codex app-server method {method!r} timed out after {timeout}s")
         if "error" in msg:
             err = msg["error"]
             cls = CodexAppServerTransportError if msg.get("transportLost") else CodexAppServerError
@@ -285,13 +286,32 @@ class CodexAppServerClient:
     def is_alive(self) -> bool:
         return self._proc.poll() is None
 
-    def _send(self, obj: dict) -> None:
+    def _send(self, obj: dict, *, deadline: float | None = None) -> None:
+        if deadline is None:
+            deadline = time.monotonic() + 30.0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or run_bounded_sync(
+            lambda: self._write(obj), remaining, label="codex-stdin"
+        ).timed_out:
+            self.close()
+            raise TimeoutError("codex app-server stdin write timed out")
+
+    def _write(self, obj: dict) -> None:
+        with self._write_lock:
+            self._write_line(obj)
+
+    def _write_line(self, obj: dict) -> None:
         if self._closed:
             raise CodexAppServerTransportError(code=_TRANSPORT_LOST_CODE, message="codex app-server client is closed")
         if self._proc.stdin is None:
             raise CodexAppServerTransportError(code=_TRANSPORT_LOST_CODE, message="codex app-server stdin not available")
         try:
-            self._proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+            data = memoryview((json.dumps(obj) + "\n").encode("utf-8"))
+            while data:
+                written = self._proc.stdin.write(data)
+                if not written:
+                    raise BrokenPipeError("short write to codex app-server")
+                data = data[written:]
             self._proc.stdin.flush()
         except (OSError, ValueError) as exc:  # BrokenPipe, EINVAL on a torn-down pipe, write on closed file
             raise CodexAppServerTransportError(

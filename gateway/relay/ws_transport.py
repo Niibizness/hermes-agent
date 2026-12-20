@@ -599,6 +599,10 @@ class WebSocketRelayTransport:
                 if self._mark_if_credentials_required(exc) or self._refused_without_credentials():
                     raise self._credentials_missing() from exc
                 raise
+        # Initial connect has a handshake() caller. On redial the supervisor owns
+        # that deadline. A peer can answer pings forever without accepting hello.
+        if self._dialer_running():
+            await self._await_redial_descriptor(self._reader, self._descriptor_ready)
         # The reader that this dial installed may have died while the hellos were
         # in flight (the reader does not arm a dialer while one is live — that is
         # THIS dial's job). Report it as a failed dial so the caller re-dials;
@@ -607,6 +611,19 @@ class WebSocketRelayTransport:
             if self._refused_without_credentials():
                 raise self._credentials_missing()
             raise ConnectionError("relay ws closed during hello")
+
+    async def _await_redial_descriptor(self, reader, ready) -> None:
+        done, _ = await asyncio.wait(
+            (reader, ready), timeout=self._connect_timeout_s, return_when=asyncio.FIRST_COMPLETED)
+        if reader in done or (ready in done and not ready.cancelled()):
+            return  # the caller checks reader death, including credential refusal
+        ws = self._ws
+        if ws is not None:
+            await _await_bounded(ws.close())
+        if not reader.done():
+            reader.cancel()
+            await _await_bounded(reader)
+        raise TimeoutError("relay ws descriptor timed out")
 
     def _refused_without_credentials(self) -> bool:
         """This uncredentialed pre-handshake dial targets a URL the connector refused so."""
@@ -1093,7 +1110,7 @@ class WebSocketRelayTransport:
         except Exception as exc:
             if self._closing:
                 return
-            if self._latch_if_fresh_token_refused(exc):
+            if self._auth_revoked or self._latch_if_fresh_token_refused(exc):
                 return
             logger.warning("relay ws fresh-token re-dial failed: %s", exc)
             if self._reconnect and not (self._supervisor and not self._supervisor.done()):
@@ -1151,7 +1168,7 @@ class WebSocketRelayTransport:
                 # watcher rebuilds the transport from the live credentials then.
                 return
             except Exception as exc:
-                if self._latch_if_fresh_token_refused(exc):
+                if self._auth_revoked or self._latch_if_fresh_token_refused(exc):
                     return
                 logger.warning("relay ws reconnect failed: %s", exc)
 

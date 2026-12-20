@@ -1,10 +1,12 @@
 """Localize Relay attachments while preserving their parallel metadata."""
+import asyncio
 import logging
 from typing import Optional
 
 from gateway.platforms.base_media_flags import pad_inline_flags
 
 logger = logging.getLogger(__name__)
+_DOWNLOAD_BUDGET_S = 30.0
 
 
 async def localize_inbound_media(event, get_media_client) -> None:
@@ -22,6 +24,7 @@ async def localize_inbound_media(event, get_media_client) -> None:
         names = list(getattr(event, "media_filenames", None) or []) + [""] * len(urls)
         flags = pad_inline_flags(event)
         client = get_media_client()
+        deadline = asyncio.get_running_loop().time() + _DOWNLOAD_BUDGET_S
         localized: list[tuple[str, str, str, Optional[bool]]] = []
         for url, mime, name, inlined in zip(urls, types, names, flags):
             if not isinstance(url, str) or not url:
@@ -33,7 +36,13 @@ async def localize_inbound_media(event, get_media_client) -> None:
                     localized.append((url, mime, name, inlined))
                 continue
             # The path is a random temp name; the original name rides beside it.
-            got = await client.download_with_name(url, suggested_name=name or None)
+            got = None
+            if asyncio.get_running_loop().time() < deadline:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        got = await client.download_with_name(url, suggested_name=name or None)
+                except TimeoutError:
+                    logger.debug("relay attachment download timed out")
             if got:
                 localized.append((got[0], mime, got[1], inlined))
             elif not client.is_relay_media_url(url):

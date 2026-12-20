@@ -1960,10 +1960,10 @@ class TestRunIdempotency:
         assert body["status"] == "interrupted"
         assert body["last_event"] == "run.interrupted"
 
-
-    def test_status_sweep_prunes_in_memory_ownership_mirrors(self, adapter):
+    @pytest.mark.parametrize("terminal", ["completed", "interrupted"])
+    def test_status_sweep_prunes_in_memory_ownership_mirrors(self, adapter, terminal):
         adapter._run_statuses["run_old"] = {
-            "status": "completed",
+            "status": terminal,
             "updated_at": 1,
         }
         adapter._run_idempotency_ids.add("run_old")

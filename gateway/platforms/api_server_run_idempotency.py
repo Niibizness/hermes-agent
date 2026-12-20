@@ -1,5 +1,6 @@
 """Durable idempotency reservations for API server runs."""
 
+import contextvars
 import hmac
 import json
 import logging
@@ -7,6 +8,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict
@@ -107,6 +109,8 @@ class RunIdempotencyStore:
             "CREATE UNIQUE INDEX IF NOT EXISTS run_idempotency_run_id ON run_idempotency(run_id)")
         self._conn.commit()
         self._lock = threading.Lock()
+        # Synchronous status callbacks and awaited requests share submission order.
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="run-idempotency")
         self._tighten_permissions()
 
     def _tighten_permissions(self) -> None:
@@ -116,14 +120,10 @@ class RunIdempotencyStore:
 
     @contextmanager
     def _immediate_txn(self):
-        """Hold the lock inside ``BEGIN IMMEDIATE``; the body commits, errors roll back."""
-        with self._lock:
+        """SQLite's connection context rolls back failed statements AND failed commits."""
+        with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield
-            except Exception:
-                self._conn.rollback()
-                raise
+            yield
 
     def reserve(self, scope: str, key: str, fingerprint: str, run_id: str, status: dict[str, Any], *,
                 owner_pid: int = 0, owner_started: int = 0, retention_until: float = 0):
@@ -137,7 +137,6 @@ class RunIdempotencyStore:
             if row is not None:
                 if retention_until:
                     self._conn.execute(_EXTEND_RETENTION_BY_KEY, (retention_until, scope, key, fingerprint))
-                self._conn.commit()
                 return _outcome(row, fingerprint)
             self._conn.execute(
                 "INSERT INTO run_idempotency("
@@ -146,7 +145,6 @@ class RunIdempotencyStore:
                 ") VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (scope, key, fingerprint, run_id, encoded, int(owner_pid or 0), int(owner_started or 0),
                  retention_until, now, now))
-            self._conn.commit()
             return "created", _record(run_id, encoded, owner_pid, owner_started, now) | {"status": status}
 
     def lookup(self, scope: str, key: str, fingerprint: str, *, retention_until: float = 0):
@@ -158,7 +156,6 @@ class RunIdempotencyStore:
                 self._conn.execute(_EXTEND_RETENTION_BY_KEY, (retention_until, scope, key, fingerprint))
             self._prune_stale_terminal_locked(now)
             row = self._conn.execute(_SELECT_BY_KEY, (scope, key)).fetchone()
-            self._conn.commit()
         return ("missing", None) if row is None else _outcome(row, fingerprint)
 
     def find_or_close(self, scope: str, key: str):
@@ -181,7 +178,6 @@ class RunIdempotencyStore:
             elif row[0] == _CLOSED_FINGERPRINT:
                 self._conn.execute(_EXTEND_RETENTION_BY_KEY,
                                    (retention_until, scope, key, _CLOSED_FINGERPRINT))
-            self._conn.commit()
         if row is None or row[0] == _CLOSED_FINGERPRINT:
             return "closed", None
         return "found", _record(*row[1:])
@@ -209,10 +205,9 @@ class RunIdempotencyStore:
     def status_for_run(self, scope: str, run_id: str, *, retention_until: float = 0) -> dict[str, Any] | None:
         """Load one durable run status inside its authenticated scope."""
         retention_until = max(0.0, float(retention_until or 0))
-        with self._lock:
+        with self._lock, self._conn:
             if retention_until:
                 self._conn.execute(_EXTEND_RETENTION_BY_RUN, (retention_until, scope, run_id))
-                self._conn.commit()
             row = self._conn.execute(
                 "SELECT status_json, owner_pid, owner_started, updated_at "
                 "FROM run_idempotency WHERE scope=? AND run_id=?",
@@ -226,9 +221,8 @@ class RunIdempotencyStore:
         checked_until = max(0.0, float(until or 0))
         if not checked_until:
             return False
-        with self._lock:
+        with self._lock, self._conn:
             changed = self._conn.execute(_EXTEND_RETENTION_BY_RUN, (checked_until, scope, run_id)).rowcount
-            self._conn.commit()
         return changed == 1
 
     def owns_run(self, scope: str, run_id: str) -> bool:
@@ -237,19 +231,31 @@ class RunIdempotencyStore:
                 "SELECT 1 FROM run_idempotency WHERE scope=? AND run_id=?", (scope, run_id)).fetchone()
         return row is not None
 
+    def queue_status(self, run_id: str, status: dict[str, Any]) -> None:
+        """Snapshot mutable poll state before the next callback changes it."""
+        snapshot = dict(status)
+
+        def persist():
+            try:
+                self.update_status(run_id, snapshot)
+            except Exception:
+                logger.exception("[api_server] failed to persist idempotent run status %s", run_id)
+
+        self.executor.submit(contextvars.copy_context().run, persist)
+
     def update_status(self, run_id: str, status: dict[str, Any]) -> None:
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE run_idempotency SET status_json=?, updated_at=? WHERE run_id=?",
                 (_encode_status(status), time.time(), run_id))
-            self._conn.commit()
 
-    def forget(self, scope: str, key: str) -> None:
+    def forget(self, scope: str, key: str, *, run_id: str | None = None) -> None:
         """Release a reservation whose run was refused before it existed."""
-        with self._lock:
-            self._conn.execute("DELETE FROM run_idempotency WHERE scope=? AND idempotency_key=?", (scope, key))
-            self._conn.commit()
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM run_idempotency WHERE scope=? AND idempotency_key=? "
+                               "AND (? IS NULL OR run_id=?)", (scope, key, run_id, run_id))
 
     def close(self) -> None:
+        self.executor.shutdown(wait=True)
         with self._lock:
             self._conn.close()

@@ -1335,6 +1335,27 @@ def bounded_probe_run(
     return subprocess.CompletedProcess(list(argv), proc.returncode, stdout, stderr)
 
 
+def run_shell_with_timeout(command: str, *, timeout: float, env: Mapping[str, str]) -> tuple[str, str]:
+    """Run a user-configured quick command with bounded pipe cleanup on timeout."""
+    from hermes_cli.local_runtime.processes import spawn_server
+
+    options: dict = {"creationflags": windows_hide_flags()} if IS_WINDOWS else {"process_group": 0}
+    proc, job = spawn_server(
+        command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(env),
+        text=True, encoding="utf-8", errors="replace", **options)
+    try:
+        output = proc.communicate(timeout=timeout)
+        if job is not None:
+            # Successful launchers may intentionally leave a background app running.
+            job.close(terminate=False)
+        return output
+    except BaseException:
+        # A Windows job also owns descendants whose shell has already exited.
+        _close_job(job)
+        kill_and_drain(proc, 1)
+        raise
+
+
 def kill_and_drain(proc: subprocess.Popen, seconds: float) -> tuple | None:
     """Tree-kill *proc* (:func:`kill_process_tree`), then read what its pipes still hold for at
     most *seconds*: ``(stdout, stderr)``, or ``None`` when a descendant the kill missed still
