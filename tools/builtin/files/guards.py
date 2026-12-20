@@ -611,7 +611,10 @@ def _stale_overwrite_blocker(
         return None
     resolved_version: file_state.Version | None
     if current_version is _UNSET:
-        snap = _file_version(resolved)
+        try:
+            snap = _file_version(resolved, for_overwrite=True)
+        except OSError as exc:
+            return f"Could not verify the current file contents ({exc})."
         resolved_version = file_state.version_from_snapshot(snap) if snap is not None else None
     elif current_version is None:
         resolved_version = None

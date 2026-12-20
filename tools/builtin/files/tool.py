@@ -135,6 +135,7 @@ def _current_version_for_ops(
     *,
     expected_sha256: str | None = None,
     snapshot: tuple | None = None,
+    for_overwrite: bool = False,
 ) -> file_state.Version | None:
     """Mint the target backend's current Version for *resolved*.
 
@@ -145,7 +146,7 @@ def _current_version_for_ops(
         return None
     if not _on_host(resolved) or not _file_ops_uses_host_paths(file_ops):
         return file_state.UNKNOWN
-    snap = snapshot or _file_version(resolved)
+    snap = snapshot or _file_version(resolved, for_overwrite=for_overwrite)
     if snap is None:
         return None
     if expected_sha256 is not None and snap[-1].hex() != expected_sha256:
@@ -1033,7 +1034,11 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
             if _resolved:
                 _lock.enter_context(file_state.lock_path(_resolved))
             file_ops = _get_file_ops(task_id)
-            current_ver = _current_version_for_ops(_resolved, file_ops)
+            try:
+                current_ver = _current_version_for_ops(_resolved, file_ops, for_overwrite=not file_state.guard_disabled())
+            except OSError as exc:
+                reason = f"Could not verify the current file contents ({exc})."
+                return json.dumps(_stale_write_refusal(path, reason, _resolved), ensure_ascii=False)
             blocker = _stale_overwrite_blocker(path, _resolved, task_id, current_version=current_ver)
             if blocker:
                 return json.dumps(_stale_write_refusal(path, blocker, _resolved), ensure_ascii=False)
@@ -1143,7 +1148,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         _path_to_resolved: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id) for _p in _paths_to_check}
         _path_to_entry: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id, entry=True) for _p in _entry_paths}
         with ExitStack() as _locks:
-            for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
+            for _r in file_state.lock_targets((*_path_to_resolved.values(), *_path_to_entry.values())):
                 _locks.enter_context(file_state.lock_path(_r))
             file_ops = _get_file_ops(task_id)
             _current_versions = {
@@ -1267,8 +1272,10 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         if cached_search_nf is not None:
             return cached_search_nf
 
-        result = _get_file_ops(task_id).search(
-            pattern=pattern, path=path, target=target, file_glob=file_glob,
+        file_ops = _get_file_ops(task_id)
+        search_root = resolved_search_path if _file_ops_uses_host_paths(file_ops) else path
+        result = file_ops.search(
+            pattern=pattern, path=search_root, target=target, file_glob=file_glob,
             limit=limit, offset=offset, output_mode=output_mode, context=context, order=order)
         omitted = _filter_read_blocked_search_results(result, task_id)
         for m in getattr(result, "matches", None) or ():
@@ -1310,8 +1317,8 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
                 "or narrow with a more specific pattern or file_glob."
             )
         elif target == "content" and offset == 0 and not is_programmatic_read():
-            _note_search_complete(_get_file_ops(task_id), result, result_dict,
-                                  pattern=pattern, path=path, file_glob=file_glob, output_mode=output_mode,
+            _note_search_complete(file_ops, result, result_dict,
+                                  pattern=pattern, path=search_root, file_glob=file_glob, output_mode=output_mode,
                                   task_id=task_id)
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:

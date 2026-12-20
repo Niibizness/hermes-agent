@@ -266,15 +266,16 @@ class Shell:
             getattr(self.env, "host_cwd_mount", None) or "/workspace",
         )
 
-    def native_read_enabled(self) -> bool:
-        """Whether ``read_file`` and ``search_files`` may bypass the shell: only POSIX + a backend whose
-        files are the host's (``uses_host_filesystem``: the file is on this host, path already native;
-        Windows keeps the shell path since the file tools hold Git-Bash-style paths there).
+    def native_read_enabled(self, *, page_path: str = "") -> bool:
+        """Host filesystem fast path for POSIX, plus native Windows paths for paged reads.
         ``HERMES_NATIVE_FILE_READ=0`` turns the fast path off."""
         flag = os.environ.get("HERMES_NATIVE_FILE_READ", "1").strip().lower()
         if flag in ("0", "false", "no", "off"):
             return False
-        return sys.platform != "win32" and self.host_fs
+        # A task-resolved Windows drive path can use the single-pass page reader.
+        # Leave MSYS-relative paths, shell writes and search on their existing transports.
+        native_page = os.path.isabs(page_path) and bool(os.path.splitdrive(page_path)[0])
+        return (sys.platform != "win32" or native_page) and self.host_fs
 
     def native_path(self, path: str) -> str:
         """``path`` resolved the way the shell resolves it: against the live backend cwd."""
@@ -815,6 +816,7 @@ class ShellFileOperations(FileOperations):
             'rt="$(readlink -f "$t" 2>/dev/null || realpath "$t" 2>/dev/null || true)"; '
             '[ -n "$rt" ] && { t="$rt"; d="$(dirname "$t")"; }; '
             "fi; "
+            'if [ -d "$t" ]; then echo "atomic write: destination is a directory" >&2; exit 1; fi; '
             'mkdir -p "$d"; '
             'tmp="$(mktemp -p "$d" ' + tmpl + ' 2>/dev/null '
             '|| mktemp "$d/.hermes-tmp.$$.XXXXXX" 2>/dev/null '
@@ -829,7 +831,9 @@ class ShellFileOperations(FileOperations):
             # new file: umask-default perms instead of mktemp's 0600 (#70856). Runs AFTER cat so a
             # write-masking umask can't EACCES the stream; quoted "=rw" so zsh doesn't =word-expand it.
             'if [ ! -e "$t" ]; then chmod "=rw" "$tmp" 2>/dev/null || true; fi; '
-            'mv -f "$tmp" "$t"; '
+            # GNU and BusyBox -T prevent a directory swapped in mid-write from receiving the temp.
+            'if mv --help 2>&1 | grep -q -- "-T"; then mv -fT "$tmp" "$t"; '
+            'else [ ! -d "$t" ] && mv -f "$tmp" "$t" || exit 1; fi; '
             "trap - EXIT")
         return self._exec(script, stdin_data=content)
 
@@ -1037,7 +1041,7 @@ class ShellFileOperations(FileOperations):
         path = self._expand_path(path)  # before shell escaping: ~ doesn't expand in quotes
         offset, limit = normalize_read_pagination(offset, limit)
 
-        if self._native_read_enabled():
+        if self.shell.native_read_enabled(page_path=path):
             return self._read_file_native(path, offset, limit)
 
         # Images / known-binary extensions never inline content; the sequential
@@ -1203,6 +1207,8 @@ class ShellFileOperations(FileOperations):
             page.append(bytes(kept) + b"\n")
 
         read_output = _strip_terminal_fence_leaks(b"".join(page).decode("utf-8", errors="replace"))
+        if _IS_WINDOWS:
+            read_output = read_output.replace("\r\n", "\n")
         result = self._assemble_read_result(
             read_output, offset=offset, end_line=end_line, total_lines=total_lines,
             file_size=file_size,

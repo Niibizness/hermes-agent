@@ -18,7 +18,7 @@ import os
 import stat
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Callable, Iterable, Mapping, NewType, Optional
 
 from terminal_backends.hosted_scope import current_sandbox_key, hosted_scope
@@ -100,6 +100,24 @@ def _current_scope_key() -> str:
     return current_sandbox_key() or ""
 
 
+_PathKey = str | PureWindowsPath
+
+
+def _path_key(path: str, scope: str) -> _PathKey:
+    # Windows path equality folds case and separators while preserving the original
+    # spelling for known_reads. Remote POSIX paths and hosted scopes stay literal.
+    if not scope and os.path.splitdrive(path)[0]:
+        return PureWindowsPath(path)
+    return path
+
+
+def lock_targets(paths: Iterable[str | None]) -> list[str]:
+    """Deduplicate before taking non-reentrant locks, in the same order across aliases."""
+    scope = _current_scope_key()
+    targets = {_path_key(p, scope): p for p in paths if p}
+    return [targets[k] for k in sorted(targets, key=lambda k: (isinstance(k, str), k))]
+
+
 def _host_version_for_compat(resolved: str) -> Version | None:
     """Stat + hash *resolved* on the host for legacy module-level wrappers.
 
@@ -131,11 +149,11 @@ class FileLedger:
     """Pure coordinator for per-task file views, cross-agent writer claims, and per-path locks."""
 
     def __init__(self) -> None:
-        self._views: dict[tuple[str, str], dict[str, View]] = defaultdict(dict)
-        self._writers: dict[tuple[str, str], tuple[str, int, float]] = {}
+        self._views: dict[tuple[str, str], dict[_PathKey, View]] = defaultdict(dict)
+        self._writers: dict[tuple[str, _PathKey], tuple[str, int, float]] = {}
         self._seq = 0
-        self._path_locks: dict[tuple[str, str], threading.Lock] = {}
-        self._path_lock_users: dict[tuple[str, str], int] = {}
+        self._path_locks: dict[tuple[str, _PathKey], threading.Lock] = {}
+        self._path_lock_users: dict[tuple[str, _PathKey], int] = {}
         self._meta_lock = threading.Lock()
         self._state_lock = threading.Lock()
 
@@ -146,7 +164,8 @@ class FileLedger:
     @contextmanager
     def lock(self, resolved: str, *, scope: str | None = None):
         """Per-``(scope, path)`` lock; dropped once the last holder/waiter exits."""
-        key = (self._scope(scope), resolved)
+        s = self._scope(scope)
+        key = (s, _path_key(resolved, s))
         with self._meta_lock:
             lock = self._path_locks.setdefault(key, threading.Lock())
             self._path_lock_users[key] = self._path_lock_users.get(key, 0) + 1
@@ -169,7 +188,7 @@ class FileLedger:
 
     def _put_view(self, scope: str, task_id: str, path: str, view: View) -> None:
         agent_views = self._views[(scope, task_id)]
-        agent_views[path] = view
+        agent_views[_path_key(path, scope)] = view
         _evict_oldest(agent_views, _MAX_PATHS_PER_AGENT)
 
     def saw(
@@ -188,7 +207,7 @@ class FileLedger:
         s = self._scope(scope)
         now = time.time()
         with self._state_lock:
-            existing = self._views.get((s, task_id), {}).get(path)
+            existing = self._views.get((s, task_id), {}).get(_path_key(path, s))
             kept_complete = bool(complete) or (
                 existing is not None
                 and existing.complete
@@ -211,7 +230,7 @@ class FileLedger:
         now = time.time()
         with self._state_lock:
             seq = self._next_seq()
-            self._writers[(s, path)] = (task_id, seq, now)
+            self._writers[(s, _path_key(path, s))] = (task_id, seq, now)
             _evict_oldest(self._writers, _MAX_GLOBAL_WRITERS)
             self._put_view(s, task_id, path, View(version=version, complete=True, seq=seq, read_ts=now))
 
@@ -228,7 +247,7 @@ class FileLedger:
         now = time.time()
         with self._state_lock:
             seq = self._next_seq()
-            self._writers[(s, path)] = (task_id, seq, now)
+            self._writers[(s, _path_key(path, s))] = (task_id, seq, now)
             _evict_oldest(self._writers, _MAX_GLOBAL_WRITERS)
             self._put_view(
                 s,
@@ -243,12 +262,12 @@ class FileLedger:
         with self._state_lock:
             views = self._views.get((s, task_id))
             if views is not None:
-                views.pop(path, None)
+                views.pop(_path_key(path, s), None)
 
     def view_of(self, task_id: str, path: str, *, scope: str | None = None) -> View | None:
         s = self._scope(scope)
         with self._state_lock:
-            return self._views.get((s, task_id), {}).get(path)
+            return self._views.get((s, task_id), {}).get(_path_key(path, s))
 
     def has_complete_view(
         self,
@@ -278,7 +297,7 @@ class FileLedger:
         for path, current in current_versions.items():
             if current is None or current == UNKNOWN:
                 continue
-            view = views.get(path)
+            view = views.get(_path_key(path, s))
             if view is not None and view.complete and view.version == current:
                 sha = version_sha256(current)
                 if sha is not None:
@@ -301,7 +320,7 @@ class FileLedger:
                 if target_scope is not None and s != target_scope:
                     continue
                 for path, view in paths.items():
-                    out.append((s, tid, path, view))
+                    out.append((s, tid, str(path), view))
             return out
 
     def drop_views_matching(
@@ -319,8 +338,9 @@ class FileLedger:
         with self._state_lock:
             for s, tid, p, v in stale:
                 views = self._views.get((s, tid))
-                if views is not None and views.get(p) == v:
-                    views.pop(p, None)
+                key = _path_key(p, s)
+                if views is not None and views.get(key) == v:
+                    views.pop(key, None)
 
     def decide(
         self,
@@ -340,8 +360,9 @@ class FileLedger:
             return None
         s = self._scope(scope)
         with self._state_lock:
-            view = self._views.get((s, task_id), {}).get(path)
-            writer = self._writers.get((s, path))
+            key = _path_key(path, s)
+            view = self._views.get((s, task_id), {}).get(key)
+            writer = self._writers.get((s, key))
 
         if writer is not None:
             writer_tid, writer_seq, writer_ts = writer
@@ -400,7 +421,7 @@ class FileLedger:
     def known_reads(self, task_id: str, *, scope: str | None = None) -> list[str]:
         s = self._scope(scope)
         with self._state_lock:
-            return list(self._views.get((s, task_id), {}).keys())
+            return [str(p) for p in self._views.get((s, task_id), {})]
 
     def writes_since(
         self,
@@ -411,12 +432,12 @@ class FileLedger:
         scope: str | None = None,
     ) -> dict[str, list[str]]:
         s = self._scope(scope)
-        paths_set = set(paths)
+        paths_set = {_path_key(p, s) for p in paths}
         out: dict[str, list[str]] = defaultdict(list)
         with self._state_lock:
             for (writer_scope, p), (writer_tid, _seq, ts) in self._writers.items():
                 if writer_scope == s and writer_tid != exclude_task_id and ts >= since_ts and p in paths_set:
-                    out[writer_tid].append(p)
+                    out[writer_tid].append(str(p))
         return dict(out)
 
     def forget_task(self, task_id: str, *, scope: str | None = None) -> None:
