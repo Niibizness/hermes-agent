@@ -230,8 +230,9 @@ def compute_obligation_id(session_key: str, message_ref: str, content: str) -> s
 
 def record_obligation(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
                       thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None,
-                      routing_metadata: Optional[dict] = None) -> None:
-    """Record a final response as owed to the platform (state='pending'); the store prunes old rows
+                      routing_metadata: Optional[dict] = None, turn_token: Optional[str] = None,
+                      attempting: bool = False) -> None:
+    """Record a final response as owed to the platform (pending or already attempting). Prune old rows
     in the same write."""
     pid, started = _owner_stamp()
     with _DB_LOCK, _store() as store:
@@ -239,12 +240,14 @@ def record_obligation(*, obligation_id: str, session_key: str, platform: str, ch
             obligation_id=obligation_id, session_key=session_key, platform=platform, chat_id=chat_id,
             thread_id=thread_id, content=content, adapter_profile=adapter_profile,
             owner=OwnerStamp(pid=pid, started_at=started),
-            routing_metadata=json.dumps(_routing_snapshot(routing_metadata)))
+            routing_metadata=json.dumps(_routing_snapshot(routing_metadata)), turn_token=turn_token,
+            attempting=attempting)
 
 
 def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
                             thread_id: Optional[str], content: str, since: float,
-                            adapter_profile: Optional[str] = None) -> None:
+                            adapter_profile: Optional[str] = None, routing_metadata: Optional[dict] = None,
+                            turn_token: Optional[str] = None) -> None:
     """Adopt a reply a killed process persisted but never ledgered. Unowned, so this boot's sweep
     claims it, and 'attempting', because a streamed reply may already be on screen: it is
     redelivered once, with the recovered marker. A no-op when the same reply was already ledgered
@@ -252,7 +255,8 @@ def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: s
     with _DB_LOCK, _store() as store:
         store.coordination.record_crash_left_reply(
             obligation_id=obligation_id, session_key=session_key, platform=platform, chat_id=chat_id,
-            thread_id=thread_id, content=content, since=since, adapter_profile=adapter_profile)
+            thread_id=thread_id, content=content, since=since, adapter_profile=adapter_profile,
+            routing_metadata=json.dumps(_routing_snapshot(routing_metadata)), turn_token=turn_token)
 
 
 def mark_attempting(obligation_id: str) -> None:
@@ -305,7 +309,8 @@ def _claimed_dict(row: ClaimedObligation) -> dict[str, Any]:
     carried so a runtime claim that is released unsent goes back to ``failed`` with the same error and
     keeps its retry eligibility. An adopted flood row carries ``adopted`` and its ``not_before``."""
     head = {"obligation_id": row.obligation_id, "session_key": row.session_key, "platform": row.platform,
-            "chat_id": row.chat_id, "thread_id": row.thread_id, "content": row.content}
+            "chat_id": row.chat_id, "thread_id": row.thread_id, "content": row.content,
+            "turn_token": row.turn_token}
     if row.adopted:
         return {**head, "profile": row.profile, "attempts": row.attempts, "adopted": True,
                 "not_before": row.not_before}
@@ -383,8 +388,8 @@ def sweep_failed_for_runtime(platform: str, now: Optional[float] = None, *,
     return [_claimed_dict(row) for row in claimed]
 
 
-def pending_resume_sessions() -> set[str]:
-    """Sessions whose turn already has a saved reply that is not delivered yet.
+def pending_resume_turns() -> set[tuple[str, Optional[str]]]:
+    """Turns whose session already has a saved reply that is not delivered yet.
 
     Auto-resume must leave these alone: resuming would generate a second answer while recovery
     still owes the first. Covers in-flight claims and flood waits as well as failed rows.
@@ -400,7 +405,7 @@ def pending_resume_sessions() -> set[str]:
     if not store_exists(scope):
         return set()
     with open_persistence_reader(scope.profile_dir, patience_s=0.0) as reader:
-        return set(reader.coordination.list_pending_obligation_sessions())
+        return set(reader.coordination.list_pending_obligation_turns())
 
 
 def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:

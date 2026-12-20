@@ -450,6 +450,7 @@ class ClaimedObligation:
     adopted: bool = False
     not_before: Optional[float] = None
     routing_metadata: Optional[str] = None
+    turn_token: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -620,11 +621,14 @@ class CoordinationRepository(SubagentLedger, Protocol):
 
     # ── delivery obligations (gateway/delivery_ledger.py) ──
 
-    def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None, owner: OwnerStamp, routing_metadata: Optional[str] = None) -> None:
-        """Insert or replace a ``pending`` row with 0 attempts, stamped to ``owner`` (``adapter_profile`` stripped, ``'default'`` when unset), then the retention prune in the same write."""
+    def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None, owner: OwnerStamp,
+                                   routing_metadata: Optional[str] = None, turn_token: Optional[str] = None,
+                                   attempting: bool = False) -> None:
+        """Insert or replace a ``pending`` or already ``attempting`` row with 0 attempts, stamped to ``owner`` (``adapter_profile`` stripped, ``'default'`` when unset), then the retention prune in the same write."""
         ...
 
-    def record_crash_left_reply(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, since: float, adapter_profile: Optional[str] = None) -> None:
+    def record_crash_left_reply(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, since: float, adapter_profile: Optional[str] = None,
+                                routing_metadata: Optional[str] = None, turn_token: Optional[str] = None) -> None:
         """Insert-or-ignore an unowned ``attempting`` row unless a row with this session key and content was created at or after ``since``."""
         ...
 
@@ -730,6 +734,6 @@ class CoordinationRepository(SubagentLedger, Protocol):
         """One read: the ``failed`` rows on ``platform`` stamped exactly to ``owner`` with the expected profile (``'default'`` for None); ``owner.started_at`` None returns () without a read."""
         ...
 
-    def list_pending_obligation_sessions(self) -> frozenset[str]:
-        """One non-creating read: distinct ``session_key`` values with obligations in ``pending``, ``attempting`` or ``failed``, or an empty set when the obligations table does not exist yet."""
+    def list_pending_obligation_turns(self) -> frozenset[tuple[str, Optional[str]]]:
+        """One non-creating read: distinct (session key, producing turn token) pairs with obligations in ``pending``, ``attempting`` or ``failed``, or an empty set when the obligations table does not exist yet."""
         ...

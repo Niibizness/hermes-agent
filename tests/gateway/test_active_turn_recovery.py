@@ -466,6 +466,30 @@ async def test_unclean_restart_resumes_only_the_turn_left_in_flight(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_crash_replay_uses_the_marked_relay_turn_not_the_first_author(tmp_path):
+    from gateway.delivery_ledger import sweep_recoverable
+    from gateway.platforms.event import MessageEvent
+
+    runner, store = _db_runner(tmp_path)
+    source = _make_source("shared")
+    entry = store.get_or_create_session(source)
+    second = _make_source("shared")
+    second.user_id, second.scope_id, second.profile = "second", "workspace", "worker"
+    second.delivered_via_upstream_relay = True
+    event = MessageEvent(text="question", source=second)
+    runner._reply_is_private = lambda event: False
+    assert await runner._mark_durable_active_turn(event, entry.session_key)
+    store.append_to_transcript(entry.session_id, {"role": "assistant", "content": "answer"})
+    _close_store_handles(store)
+
+    runner, store = _db_runner(tmp_path)
+    assert await runner._recover_unclean_sessions() == (0, 1)
+    (row,) = sweep_recoverable(deliverable_platforms={"discord"})
+    assert row["routing_metadata"] == {"user_id": "second", "scope_id": "workspace", "profile": "worker"}
+    _close_store_handles(store)
+
+
+@pytest.mark.asyncio
 async def test_unclean_restart_delivers_a_persisted_unledgered_reply_instead_of_regenerating(tmp_path):
     """Killed after the reply was persisted but before it reached the delivery ledger: the stored
     reply is ledgered for this boot's sweep (marked, it may already be on screen), not resumed."""

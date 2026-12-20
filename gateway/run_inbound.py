@@ -22,7 +22,7 @@ from pathlib import Path
 from agent.i18n import t
 from gateway.config import Platform
 from gateway.inbound_reply_context import reply_pointer
-from gateway.platforms.base_delivery_ledger import reply_is_private
+from gateway.platforms.base_delivery_ledger import mark_delivery_turn, reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.run_inbound_media import record_vision_note, rehome_inbound_media
 from gateway.run_inbound_reaped import evict_if_reaped, evict_reaped_agent_off_loop, reaped_session_id
@@ -1867,7 +1867,7 @@ class GatewayInboundMixin(
         if self._reply_is_private(event):
             return False
         try:
-            token = await self.async_session_store.mark_turn_active(session_key)
+            token = await mark_delivery_turn(self.async_session_store, session_key, event)
         except Exception as exc:
             logger.warning("Could not persist active-turn marker for %s: %s", session_key, exc)
             return False

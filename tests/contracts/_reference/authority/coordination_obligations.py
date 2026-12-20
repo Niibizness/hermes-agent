@@ -51,7 +51,7 @@ def _claimed_row(row: dict[str, Any], profile: str, *, needs_marker: bool, runti
         obligation_id=row["obligation_id"], session_key=row["session_key"], platform=row["platform"], chat_id=row["chat_id"],
         thread_id=row["thread_id"], content=row["content"], profile=profile, attempts=row["attempts"] + 1,
         needs_marker=needs_marker, marker=marker if needs_marker and marker else None, runtime_recovery=runtime,
-        last_error=last_error or None)
+        last_error=last_error or None, turn_token=row["turn_token"], routing_metadata=row["routing_metadata"])
 
 
 class ObligationLedger:
@@ -63,14 +63,17 @@ class ObligationLedger:
     def _obligations(self) -> dict[str, dict[str, Any]]:
         return self._table("delivery_obligations")
 
-    def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None, owner: OwnerStamp) -> None:
+    def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None, owner: OwnerStamp,
+                                   routing_metadata: Optional[str] = None, turn_token: Optional[str] = None,
+                                   attempting: bool = False) -> None:
         now = time.time()
         rows = self._obligations()
         rows[obligation_id] = {
             "obligation_id": obligation_id, "session_key": session_key, "platform": platform, "chat_id": str(chat_id),
-            "thread_id": str(thread_id) if thread_id else None, "content": content, "state": "pending", "attempts": 0,
+            "thread_id": str(thread_id) if thread_id else None, "content": content, "state": "attempting" if attempting else "pending", "attempts": 0,
             "created_at": now, "updated_at": now, "owner_pid": owner.pid, "owner_started_at": owner.started_at,
-            "last_error": None, "adapter_profile": _profile(adapter_profile)}
+            "last_error": None, "adapter_profile": _profile(adapter_profile),
+            "turn_token": turn_token, "routing_metadata": routing_metadata}
         for key in [key for key, row in rows.items() if row["state"] in ("delivered", "abandoned") and row["updated_at"] < now - OBLIGATION_RETENTION_SECONDS]:
             del rows[key]
         if len(rows) > OBLIGATION_MAX_ROWS:
@@ -78,7 +81,8 @@ class ObligationLedger:
             for row in ordered[:len(rows) - OBLIGATION_MAX_ROWS]:
                 del rows[row["obligation_id"]]
 
-    def record_crash_left_reply(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, since: float, adapter_profile: Optional[str] = None) -> None:
+    def record_crash_left_reply(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, since: float, adapter_profile: Optional[str] = None,
+                                routing_metadata: Optional[str] = None, turn_token: Optional[str] = None) -> None:
         now = time.time()
         rows = self._obligations()
         if obligation_id in rows or any(row["session_key"] == session_key and row["content"] == content and row["created_at"] >= since for row in rows.values()):
@@ -87,7 +91,8 @@ class ObligationLedger:
             "obligation_id": obligation_id, "session_key": session_key, "platform": platform, "chat_id": str(chat_id),
             "thread_id": str(thread_id) if thread_id else None, "content": content, "state": "attempting", "attempts": 0,
             "created_at": now, "updated_at": now, "owner_pid": None, "owner_started_at": None,
-            "last_error": None, "adapter_profile": _profile(adapter_profile)}
+            "last_error": None, "adapter_profile": _profile(adapter_profile),
+            "turn_token": turn_token, "routing_metadata": routing_metadata}
 
     def _update_state(self, obligation_id: str, state: str, error: str = "") -> None:
         row = self._obligations().get(obligation_id)
@@ -137,7 +142,7 @@ class ObligationLedger:
             return ClaimedObligation(
                 obligation_id=row["obligation_id"], session_key=row["session_key"], platform=row["platform"], chat_id=row["chat_id"],
                 thread_id=row["thread_id"], content=row["content"], profile=profile, attempts=row["attempts"], adopted=True,
-                not_before=flood_not_before(row["updated_at"], row["last_error"]))
+                turn_token=row["turn_token"], not_before=flood_not_before(row["updated_at"], row["last_error"]))
         claimed = _claimed_row(row, profile, needs_marker=row["state"] != "pending" or row["attempts"] > 0, flood=flood_row,
                                last_error=row["last_error"])
         row.update(owner_pid=owner.pid, owner_started_at=owner.started_at, attempts=row["attempts"] + 1, updated_at=now,
@@ -188,6 +193,6 @@ class ObligationLedger:
                      for row in self._obligations().values()
                      if row["state"] == "failed" and row["platform"] == platform and row["adapter_profile"] == expected_profile and _stamped(row, owner))
 
-    def list_pending_obligation_sessions(self) -> frozenset[str]:
-        return frozenset(row["session_key"] for row in self._obligations().values()
+    def list_pending_obligation_turns(self) -> frozenset[tuple[str, Optional[str]]]:
+        return frozenset((row["session_key"], row["turn_token"]) for row in self._obligations().values()
                          if row["state"] in ("pending", "attempting", "failed"))

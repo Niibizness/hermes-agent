@@ -38,6 +38,19 @@ def record(coord, oid: str, *, owner: OwnerStamp = OLD, platform: str = "telegra
                                      content=content, adapter_profile=profile, owner=owner)
 
 
+def test_turn_identity_and_routing_survive_atomic_attempt_and_crash_claims(backend, scope_a, clock):
+    coord = backend.open(scope_a).coordination
+    route = '{"user_id":"peer"}'
+    fields = dict(session_key="shared", platform="slack", chat_id="C1", thread_id=None, routing_metadata=route)
+    coord.record_delivery_obligation(**fields, obligation_id="a", content="one", owner=OLD,
+                                     attempting=True, turn_token="first")
+    coord.record_crash_left_reply(**fields, obligation_id="b", content="two", since=NOW, turn_token="second")
+    assert coord.list_pending_obligation_turns() == {("shared", "first"), ("shared", "second")}
+    rows = coord.sweep_recoverable_obligations(owner=ME, dead_owners=DEAD)
+    assert {(r.turn_token, r.routing_metadata, r.needs_marker) for r in rows} == {
+        ("first", route, True), ("second", route, True)}
+
+
 def test_flood_policy_helpers():
     assert is_flood_error("flood_control:12") and is_flood_error("Flood control exceeded. Retry in 7 seconds")
     assert not is_flood_error("send_path_degraded") and not is_flood_error(None)
@@ -55,7 +68,7 @@ def test_owners_and_failed_rows_are_read_by_exact_stamp(backend, scope_a, clock)
     coord.mark_obligation_delivered(obligation_id="o-done")
     # CONTRACT: owners of pending, attempting and failed rows, NULLs kept; delivered rows do not count.
     assert coord.list_obligation_owners() == frozenset({RecordedOwner(11, 111), RecordedOwner(22, 222)})
-    assert coord.list_pending_obligation_sessions() == frozenset({"sk-o-pending", "sk-o-mine"})
+    assert coord.list_pending_obligation_turns() == frozenset({("sk-o-pending", None), ("sk-o-mine", None)})
     # CONTRACT: this owner's failed rows; an unknown start time reads nothing; the error is cut to 500 characters; the profile is stripped.
     assert coord.list_owned_failed_obligations(owner=ME) == (FailedObligationRow(platform="telegram", adapter_profile="bot", updated_at=NOW, last_error="x" * 500, attempts=0, created_at=NOW),)
     assert coord.list_owned_failed_obligations(owner=OwnerStamp(pid=22, started_at=None)) == ()

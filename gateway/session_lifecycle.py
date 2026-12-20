@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.session")
+_ANY_TURN = object()
 
 
 def _now() -> datetime:
@@ -257,7 +258,7 @@ class SessionLifecycleMixin(SessionStoreHost):
 
     def _persist_turn_marker(
         self, session_key: str, token: Optional[str], started_at: Optional[datetime],
-        *, expected_token: Optional[str] = None,
+        *, expected_token: Optional[str] = None, routing: Optional[dict[str, str]] = None,
     ) -> bool:
         """Persist the active-turn pair outside ``_lock`` BEFORE publishing it in memory."""
         def _prepare(entry: SessionEntry):
@@ -265,6 +266,7 @@ class SessionLifecycleMixin(SessionStoreHost):
                 return ("abort", None, None)
             candidate = entry.to_dict()
             candidate["active_turn_token"] = token
+            candidate["active_turn_routing"] = routing
             candidate["active_turn_started_at"] = _iso(started_at)
             touched = _now() if started_at is not None else None
             if touched is not None:
@@ -277,6 +279,7 @@ class SessionLifecycleMixin(SessionStoreHost):
             if expected_token is not None and current.active_turn_token != expected_token:
                 return False
             current.active_turn_token = token
+            current.active_turn_routing = routing
             current.active_turn_started_at = started_at
             if touched is not None:
                 current.updated_at = touched
@@ -284,14 +287,14 @@ class SessionLifecycleMixin(SessionStoreHost):
 
         return self._persist_entry_candidate(session_key, _prepare, _publish)
 
-    def mark_turn_active(self, session_key: str) -> Optional[str]:
+    def mark_turn_active(self, session_key: str, *, routing: Optional[dict[str, str]] = None) -> Optional[str]:
         """Persist exact ownership of the running agent turn; returns the opaque token for
         :meth:`clear_turn_active`. Re-marking replaces the previous token so a stale asynchronous
         unwind cannot clear a newer turn."""
         token = uuid.uuid4().hex
         # Aware UTC, unlike the local wall clock elsewhere: the next process compares it with
         # epoch transcript timestamps and may run in another zone (DST, container vs unit TZ).
-        return token if self._persist_turn_marker(session_key, token, datetime.now(UTC)) else None
+        return token if self._persist_turn_marker(session_key, token, datetime.now(UTC), routing=routing) else None
 
     def clear_turn_active(self, session_key: str, token: str) -> bool:
         """Compare-and-swap clear an active-turn marker; ``False`` when the entry disappeared or a
@@ -364,6 +367,7 @@ class SessionLifecycleMixin(SessionStoreHost):
             if not entry.active_turn_token:
                 return False
             if _is_live_turn_marker(entry, epoch_now, max_age_seconds):
+                entry.resume_turn_token = entry.active_turn_token
                 if entry.resume_pending:
                     # A drain-timeout marker is more specific; keep it.
                     if entry.last_resume_marked_at is None:
@@ -375,6 +379,7 @@ class SessionLifecycleMixin(SessionStoreHost):
                     promoted += 1
             entry.active_turn_token = None
             entry.active_turn_started_at = None
+            entry.active_turn_routing = None
             return True
 
         self._update_all_entries_locked(_promote)
@@ -387,6 +392,7 @@ class SessionLifecycleMixin(SessionStoreHost):
                 return False
             entry.active_turn_token = None
             entry.active_turn_started_at = None
+            entry.active_turn_routing = None
             return True
         return self._update_all_entries_locked(_discard)
 
@@ -398,25 +404,31 @@ class SessionLifecycleMixin(SessionStoreHost):
                 return False
             entry.resume_pending = True
             entry.resume_reason = reason
+            entry.resume_turn_token = entry.active_turn_token
             entry.last_resume_marked_at = _now()
         return self._update_entry(session_key, _apply)
 
-    def clear_resume_pending(self, session_key: str) -> bool:
-        """Clear the resume-pending flag after a successful resumed turn; True if cleared."""
+    def clear_resume_pending(self, session_key: str, *, expected_turn_token: object = _ANY_TURN) -> bool:
+        """A ledger claim clears only its producing turn. Legacy rows match only legacy markers."""
+        def _matches(entry: SessionEntry) -> bool:
+            return entry.resume_pending and (expected_turn_token is _ANY_TURN or
+                                             entry.resume_turn_token == expected_turn_token)
+
         def _prepare(entry: SessionEntry):
-            if not entry.resume_pending:
+            if not _matches(entry):
                 return ("abort", None, None)
             # Save first (off-lock via _persist_entry_candidate). Clearing in memory before a save
             # that fails would let a retry see the flag as cleared and send, while the next boot
             # loads it as still set.
             candidate = entry.to_dict()
-            candidate.update(resume_pending=False, resume_reason=None, last_resume_marked_at=None)
+            candidate.update(resume_pending=False, resume_reason=None, last_resume_marked_at=None, resume_turn_token=None)
             return ("write", candidate, None)
 
         def _publish(current: SessionEntry, _state: Any) -> bool:
-            if not current.resume_pending:
+            if not _matches(current):
                 return False
             current.resume_pending = False
+            current.resume_turn_token = None
             current.resume_reason = None
             current.last_resume_marked_at = None
             return True

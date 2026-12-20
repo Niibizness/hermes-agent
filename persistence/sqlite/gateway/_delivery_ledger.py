@@ -47,7 +47,8 @@ def _ensure_obligations_table(conn) -> None:
             owner_started_at INTEGER,
             last_error TEXT,
             adapter_profile TEXT,
-            routing_metadata TEXT
+            routing_metadata TEXT,
+            turn_token TEXT
         )"""
     )
     columns = {row[1] for row in conn.execute("PRAGMA table_info(delivery_obligations)")}
@@ -55,6 +56,8 @@ def _ensure_obligations_table(conn) -> None:
         add_column_if_missing(conn, "delivery_obligations", "adapter_profile", "adapter_profile TEXT")
     if "routing_metadata" not in columns:
         add_column_if_missing(conn, "delivery_obligations", "routing_metadata", "routing_metadata TEXT")
+    if "turn_token" not in columns:
+        add_column_if_missing(conn, "delivery_obligations", "turn_token", "turn_token TEXT")
 
 
 # Drops settled rows past retention, then the oldest rows over the row cap, settled ones first.
@@ -78,7 +81,8 @@ def _prune_unlocked(conn, now: float) -> None:
 
 def _claimed_row(oid, session_key, platform, chat_id, thread_id, content, attempts, profile, *,
                  needs_marker: bool, runtime: bool = False, flood: bool = False,
-                 last_error: Optional[str] = None, routing_metadata: Optional[str] = None) -> ClaimedObligation:
+                 last_error: Optional[str] = None, routing_metadata: Optional[str] = None,
+                 turn_token: Optional[str] = None) -> ClaimedObligation:
     """A claimed row for redelivery. A marked row names its own cause: ``flood`` gets the flood marker at boot or at
     runtime, a ``runtime`` reconnect replay the reconnect marker, and a boot-recovered crash the caller's restart
     marker default (``marker`` None). ``last_error`` is the row's pre-claim error."""
@@ -87,7 +91,7 @@ def _claimed_row(oid, session_key, platform, chat_id, thread_id, content, attemp
         obligation_id=oid, session_key=session_key, platform=platform, chat_id=chat_id, thread_id=thread_id,
         content=content, needs_marker=needs_marker, marker=marker if needs_marker and marker else None,
         profile=profile, runtime_recovery=runtime, last_error=last_error or None, attempts=attempts + 1,
-        routing_metadata=routing_metadata)
+        routing_metadata=routing_metadata, turn_token=turn_token)
 
 
 def _expected_profile(profile: Optional[str]) -> str:
@@ -115,25 +119,27 @@ class DeliveryObligationVerbs:
     # Records a pending obligation owned by ``owner``, replacing a row with the same id, then prunes.
     def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str,
                                    thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None,
-                                   owner: OwnerStamp, routing_metadata: Optional[str] = None) -> None:
+                                   owner: OwnerStamp, routing_metadata: Optional[str] = None,
+                                   turn_token: Optional[str] = None, attempting: bool = False) -> None:
         now, (pid, started) = time.time(), (owner.pid, owner.started_at)
         def _do(conn):
             conn.execute(
                 """INSERT OR REPLACE INTO delivery_obligations
                    (obligation_id, session_key, platform, chat_id, thread_id,
                     content, state, attempts, created_at, updated_at,
-                    owner_pid, owner_started_at, adapter_profile, routing_metadata)
-                   VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?)""",
+                    owner_pid, owner_started_at, adapter_profile, routing_metadata, turn_token)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)""",
                 (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
-                 content, now, now, pid, started, str(adapter_profile).strip() if adapter_profile else "default",
-                 routing_metadata))
+                 content, "attempting" if attempting else "pending", now, now, pid, started,
+                 str(adapter_profile).strip() if adapter_profile else "default", routing_metadata, turn_token))
             _prune_unlocked(conn, now)
         with translated():
             self._obligation_write(_do)
 
     def record_crash_left_reply(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str,
                                 thread_id: Optional[str], content: str, since: float,
-                                adapter_profile: Optional[str] = None) -> None:
+                                adapter_profile: Optional[str] = None, routing_metadata: Optional[str] = None,
+                                turn_token: Optional[str] = None) -> None:
         """Adopt a reply a killed process persisted but never ledgered: unowned and ``attempting``, a no-op when the
         same reply was ledgered since ``since``."""
         now = time.time()
@@ -142,13 +148,13 @@ class DeliveryObligationVerbs:
                 """INSERT OR IGNORE INTO delivery_obligations
                    (obligation_id, session_key, platform, chat_id, thread_id,
                     content, state, attempts, created_at, updated_at,
-                    owner_pid, owner_started_at, adapter_profile)
-                   SELECT ?, ?, ?, ?, ?, ?, 'attempting', 0, ?, ?, NULL, NULL, ?
+                    owner_pid, owner_started_at, adapter_profile, routing_metadata, turn_token)
+                   SELECT ?, ?, ?, ?, ?, ?, 'attempting', 0, ?, ?, NULL, NULL, ?, ?, ?
                    WHERE NOT EXISTS (SELECT 1 FROM delivery_obligations
                                      WHERE session_key = ? AND content = ? AND created_at >= ?)""",
                 (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
                  content, now, now, str(adapter_profile).strip() if adapter_profile else "default",
-                 session_key, content, since))
+                 routing_metadata, turn_token, session_key, content, since))
         with translated():
             self._obligation_write(_do)
 
@@ -207,12 +213,12 @@ class DeliveryObligationVerbs:
             rows = conn.execute(
                 """SELECT obligation_id, session_key, platform, chat_id, thread_id,
                           content, state, attempts, created_at,
-                          owner_pid, owner_started_at, adapter_profile, last_error, updated_at, routing_metadata
+                          owner_pid, owner_started_at, adapter_profile, last_error, updated_at, routing_metadata, turn_token
                    FROM delivery_obligations
                    WHERE state IN ('pending', 'attempting', 'failed')"""
             ).fetchall()
             for (oid, session_key, platform, chat_id, thread_id, content, state, attempts, created_at,
-                 owner_pid, owner_started_at, adapter_profile, last_error, updated_at, routing_metadata) in rows:
+                 owner_pid, owner_started_at, adapter_profile, last_error, updated_at, routing_metadata, turn_token) in rows:
                 if RecordedOwner(pid=owner_pid, started_at=owner_started_at) not in dead_owners:
                     continue  # a live gateway still owns this row
                 if attempts >= OBLIGATION_MAX_ATTEMPTS or (now - created_at) > OBLIGATION_STALE_AFTER_SECONDS:
@@ -237,7 +243,8 @@ class DeliveryObligationVerbs:
                         claimed.append(ClaimedObligation(
                             obligation_id=oid, session_key=session_key, platform=platform, chat_id=chat_id,
                             thread_id=thread_id, content=content, profile=adapter_profile or "default",
-                            attempts=attempts, adopted=True, not_before=flood_not_before(updated_at, last_error)))
+                            attempts=attempts, adopted=True, turn_token=turn_token,
+                            not_before=flood_not_before(updated_at, last_error)))
                     continue
                 # Every claim starts a send, so the row leaves 'pending'/'failed' for 'attempting' in the same CAS; a
                 # claimed flood row also drops its stale refusal.
@@ -254,7 +261,7 @@ class DeliveryObligationVerbs:
                                                 adapter_profile or "default",
                                                 needs_marker=state != "pending" or attempts > 0, flood=flood_row,
                                                 last_error=last_error,
-                                                routing_metadata=routing_metadata))
+                                                routing_metadata=routing_metadata, turn_token=turn_token))
             return tuple(claimed)
         with translated():
             return self._obligation_write(_do)
@@ -276,7 +283,7 @@ class DeliveryObligationVerbs:
             rows = conn.execute(
                 """SELECT obligation_id, session_key, platform, chat_id, thread_id,
                           content, attempts, created_at, owner_pid,
-                          owner_started_at, last_error, adapter_profile, updated_at, routing_metadata
+                          owner_started_at, last_error, adapter_profile, updated_at, routing_metadata, turn_token
                    FROM delivery_obligations
                    WHERE state='failed' AND platform=?""", (platform,)).fetchall()
             current = {row[0]: row for row in rows}
@@ -285,7 +292,7 @@ class DeliveryObligationVerbs:
                 if row is None:
                     continue
                 (oid, session_key, row_platform, chat_id, thread_id, content, attempts, created_at,
-                 owner_pid, owner_started_at, last_error, adapter_profile, updated_at, routing_metadata) = row
+                 owner_pid, owner_started_at, last_error, adapter_profile, updated_at, routing_metadata, turn_token) = row
                 # Exact process-start matching prevents PID reuse from stealing work.
                 if adapter_profile != expected_profile or owner_pid != pid or owner_started_at != started:
                     continue
@@ -311,7 +318,7 @@ class DeliveryObligationVerbs:
                     claimed.append(_claimed_row(oid, session_key, row_platform, chat_id, thread_id, content,
                                                 attempts, adapter_profile, needs_marker=True, runtime=True,
                                                 flood=is_flood_error(last_error), last_error=last_error,
-                                                routing_metadata=routing_metadata))
+                                                routing_metadata=routing_metadata, turn_token=turn_token))
             return tuple(claimed)
         with translated():
             return self._obligation_write(_do)
@@ -365,15 +372,18 @@ class DeliveryObligationVerbs:
                      if adapter_profile == expected_profile and owner_pid == pid and owner_started_at == started)
 
     # Non-creating probe read: sessions with an undelivered obligation, keeping the handle's own lock wait.
-    def list_pending_obligation_sessions(self) -> frozenset[str]:
+    def list_pending_obligation_turns(self) -> frozenset[tuple[str, Optional[str]]]:
         def _read(conn):
             if not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_obligations'"
             ).fetchone():
                 return ()
+            # A read-only probe can precede the first writer's migration on upgrade.
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(delivery_obligations)")}
+            token = "turn_token" if "turn_token" in columns else "NULL"
             return conn.execute(
-                """SELECT DISTINCT session_key FROM delivery_obligations
-                   WHERE state IN ('pending', 'attempting', 'failed')""").fetchall()
+                f"""SELECT DISTINCT session_key, {token} FROM delivery_obligations
+                    WHERE state IN ('pending', 'attempting', 'failed')""").fetchall()
         with translated():
             rows = self._ledger_probe_read(_read)
-        return frozenset(key for (key,) in rows)
+        return frozenset((key, token) for key, token in rows)

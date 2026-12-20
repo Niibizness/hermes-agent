@@ -68,6 +68,16 @@ async def ledger_attempted(adapter: Any, event: Any, session_key: str, text: str
     return bool(saved)
 
 
+async def mark_delivery_turn(store: Any, session_key: str, event: Any) -> Optional[str]:
+    """Bind the relay destination to the crash marker. A shared lane's origin may name another author."""
+    source = getattr(event, "source", None)
+    if getattr(source, "delivered_via_upstream_relay", False) is not True:
+        return await store.mark_turn_active(session_key)
+    routing = {key: value for key in ("scope_id", "user_id", "profile")
+               if isinstance(value := getattr(source, key, None), str) and value.strip()}
+    return await store.mark_turn_active(session_key, routing=routing)
+
+
 def reply_is_private(adapter: Any, event: Any) -> bool:
     """True when *adapter* says *event*'s replies reach only its sender through a lane this process
     holds (Slack's native slash response_url, ``SlackAdapter.reply_is_private``). The delivery ledger
@@ -98,7 +108,7 @@ async def record_final_obligation(adapter: Any, event: Any, session_key: str, te
         return None
     try:
         from gateway.delivery_ledger import (
-            compute_obligation_id, ledger_enabled, mark_attempting, record_obligation)
+            compute_obligation_id, ledger_enabled, record_obligation)
         if not await asyncio.to_thread(ledger_enabled):
             return None
         source = event.source
@@ -115,8 +125,8 @@ async def record_final_obligation(adapter: Any, event: Any, session_key: str, te
             chat_id=source.chat_id, thread_id=getattr(source, "thread_id", None),
             content=text_content,
             adapter_profile=getattr(delivery_adapter, "_owner_profile", None),
-            routing_metadata=routing_metadata)
-        await asyncio.to_thread(mark_attempting, obligation_id)
+            routing_metadata=routing_metadata, attempting=True,
+            turn_token=getattr(event, "_gateway_active_turn_token", None))
         return obligation_id
     except Exception:
         logger.debug("delivery ledger record failed", exc_info=True)
@@ -132,9 +142,10 @@ async def finalize_final_obligation(adapter: Any, obligation_id: str, result: An
     backoff has passed instead of waiting for the next restart (#91653)."""
     try:
         from gateway.dead_targets import classify_dead_error
-        from gateway.delivery_ledger import is_reconnect_only, mark_delivered, mark_failed
+        from gateway.delivery_ledger import is_reconnect_only, mark_failed
+        from gateway.relay.obligation_replay import record_delivered
         if getattr(result, "success", False):
-            await asyncio.to_thread(mark_delivered, obligation_id)
+            await record_delivered(obligation_id)
             return
         error = str(getattr(result, "error", "") or "")
         await asyncio.to_thread(mark_failed, obligation_id, error)

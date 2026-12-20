@@ -127,13 +127,19 @@ class TestSchemaMigration:
                 last_error TEXT
             )"""
         )
+        # A read-only resume scan may run before the first writer migrates an older store.
+        _execute("""INSERT INTO delivery_obligations
+                    (obligation_id, session_key, platform, chat_id, content, state, created_at, updated_at)
+                    VALUES ('ob-1', 'legacy', 'slack', 'C1', 'reply', 'pending', 1, 1)""")
+        assert dl.pending_resume_turns() == {("legacy", None)}
         dl.mark_attempting("ob-1")  # the ledger's first use of the store's writer migrates the table
         with _holder()._read_ctx() as conn:
             columns = {
                 row[1] for row in conn.execute("PRAGMA table_info(delivery_obligations)")
             }
 
-        assert "adapter_profile" in columns
+        assert {"adapter_profile", "turn_token"} <= columns
+        assert dl.pending_resume_turns() == {("legacy", None)}
 
 
 class TestStateMachine:
@@ -451,7 +457,7 @@ class TestGatewayRedeliverySweep:
         assert sent["metadata"] == {"thread_id": "171.001"}
         assert _row("ob-1")["state"] == "delivered"
         runner._async_session_store.clear_resume_pending.assert_awaited_once_with(
-            "agent:main:slack:channel:C1"
+            "agent:main:slack:channel:C1", expected_turn_token=None
         )
 
     @pytest.mark.asyncio
@@ -695,7 +701,7 @@ class TestGatewayRedeliverySweep:
 
         assert n == 1
         runner._async_session_store.clear_resume_pending.assert_awaited_once_with(
-            "agent:main:slack:channel:C1"
+            "agent:main:slack:channel:C1", expected_turn_token=None
         )
         assert adapter.send.await_count == 1
         assert adapter.send.call_args.kwargs["content"].startswith(
@@ -816,7 +822,7 @@ class TestGatewayRedeliverySweep:
             await asyncio.sleep(0)
 
         runner._async_session_store.clear_resume_pending.assert_awaited_once_with(
-            "agent:main:slack:channel:C1"
+            "agent:main:slack:channel:C1", expected_turn_token=None
         )
         assert not task.done()
 

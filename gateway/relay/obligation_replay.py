@@ -58,7 +58,7 @@ def relay_refused_before_sending(adapter, row, result) -> bool:
 
 
 async def record_delivered(obligation_id) -> bool:
-    """Record a redelivery that already succeeded. A failed write is retried on its own: the
+    """Record a send that already succeeded. A failed write is retried on its own: the
     reply is out, and a row left ``attempting`` would be sent again at the next boot."""
     from gateway.delivery_ledger import mark_delivered
 
@@ -71,7 +71,7 @@ async def record_delivered(obligation_id) -> bool:
         except Exception:
             logger.debug("delivery ledger update failed", exc_info=True)
     logger.warning(
-        "obligation %s was redelivered but could not be recorded; the next boot may send it "
+        "obligation %s was sent but could not be recorded; the next boot may send it "
         "again with a recovery marker", obligation_id)
     return False
 
@@ -132,6 +132,7 @@ async def send_relay_obligation(runner, adapter, row, content, metadata):
     platform = Platform(row["platform"])
     routing = row.get("routing_metadata") or {}
     if not (routing.get("scope_id") or routing.get("user_id")):
+        logger.warning("Cannot replay relay obligation %s without the original scope or user", row["obligation_id"])
         await runner._release_runtime_claim_quiet(
             row["obligation_id"],
             "failed to defer unrouted relay obligation %s",

@@ -78,6 +78,26 @@ async def test_auto_resume_leaves_a_session_whose_reply_is_still_owed(state):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("same_turn", [False, True])
+async def test_obligation_only_holds_and_clears_its_own_turn(tmp_path, same_turn):
+    runner, _ = resume_runner()
+    store = runner.session_store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
+    entry = store.get_or_create_session(make_restart_source(chat_id="chat"))
+    key = entry.session_key
+    token = store.mark_turn_active(key)
+    ledger.record_obligation(obligation_id="owed", session_key=key, platform="telegram",
+                             chat_id="chat", thread_id=None, content="answer", turn_token=token)
+    orphan_and_expire_flood_wait()
+    if not same_turn:
+        store.mark_turn_active(key)
+    assert store.recover_interrupted_turns() == 1
+    assert runner._resume_pending_candidates() == ([] if same_turn else [entry])
+    assert len(await runner._claim_pending_obligations()) == 1
+    assert entry.resume_pending is not same_turn
+    store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_auto_resume_still_runs_for_a_session_with_no_saved_reply():
     runner, adapter = resume_runner()
     pending_session(runner)
@@ -102,11 +122,11 @@ async def test_auto_resume_runs_again_once_the_saved_reply_is_delivered():
 
 
 def test_owed_reply_probe_creates_nothing():
-    assert ledger.pending_resume_sessions() == set()
+    assert ledger.pending_resume_turns() == set()
     assert not store_exists(ledger._scope())
 
     save_reply()
-    assert ledger.pending_resume_sessions() == {SESSION_KEY}
+    assert ledger.pending_resume_turns() == {(SESSION_KEY, None)}
 
 
 @pytest.mark.asyncio

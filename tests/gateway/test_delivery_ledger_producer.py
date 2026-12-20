@@ -116,6 +116,25 @@ async def _run(adapter, event, response="final answer"):
 
 class TestProducerHook:
     @pytest.mark.asyncio
+    async def test_initial_send_survives_contention_without_replaying_success(self, monkeypatch):
+        adapter = _Adapter()
+        settle = dl.mark_delivered
+        attempts = []
+
+        def transient_failure(oid):
+            attempts.append(oid)
+            if len(attempts) == 1:
+                raise OSError("busy")
+            settle(oid)
+
+        monkeypatch.setattr(dl, "mark_delivered", transient_failure)
+        with patch.object(dl, "mark_attempting", side_effect=OSError("busy")):
+            await _run(adapter, _event())
+        assert adapter.sent == ["final answer"]
+        assert _rows()[0][1] == "delivered"
+        assert attempts == [_rows()[0][0]] * 2
+
+    @pytest.mark.asyncio
     async def test_normal_turn_records_and_delivers(self):
         adapter = _Adapter()
         await _run(adapter, _event())
