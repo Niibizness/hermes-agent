@@ -518,12 +518,12 @@ export function useSessionTileDelegate({
 
         return true
       },
-      updateHeldSession: (runtimeId, updater) => {
+      updateHeldSession: (runtimeId, updater, storedSessionId) => {
         if (!sessionStateByRuntimeIdRef.current.has(runtimeId)) {
           return false
         }
 
-        updateSessionState(runtimeId, updater)
+        updateSessionState(runtimeId, updater, storedSessionId)
 
         return true
       },

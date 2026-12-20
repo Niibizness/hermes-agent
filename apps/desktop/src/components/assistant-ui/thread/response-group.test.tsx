@@ -6,7 +6,9 @@ import { toChatMessages } from '@/lib/chat-messages'
 import { toRuntimeMessage } from '@/lib/chat-runtime'
 import type { SessionMessage } from '@/types/hermes'
 
-import { stubThreadEnvironment, ThreadRuntime } from '../test-utils'
+import { assistantMessage, stubThreadEnvironment, ThreadRuntime, userMessage } from '../test-utils'
+
+import { responseKeys } from './row-keys'
 
 import { Thread } from '.'
 
@@ -14,6 +16,31 @@ beforeEach(stubThreadEnvironment)
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+})
+
+it('passes each receipt row once to the response key across multiple assistant bubbles', () => {
+  const key = vi.spyOn(responseKeys, 'key')
+  const replies = [2, 3, 4].map(rowId => {
+    const message = assistantMessage()
+    const receipt = rowId === 4 ? { turnRowIds: [1, 2, 3, 4, 5], turnUserRowIds: [1] } : {}
+
+    return {
+      ...message,
+      id: `part-${rowId}`,
+      metadata: { ...message.metadata, custom: { rowId, ...receipt } }
+    } as ThreadMessage
+  })
+
+  try {
+    render(
+      <ThreadRuntime messages={[userMessage(), ...replies]}>
+        <Thread />
+      </ThreadRuntime>
+    )
+    expect(key).toHaveBeenCalledWith(expect.any(String), expect.any(Array), [2, 3, 4, 5])
+  } finally {
+    key.mockRestore()
+  }
 })
 
 it('keeps background continuations in one response with one action bar and the original message identities', async () => {

@@ -15,7 +15,15 @@ import type { MessageReaction } from '@/types/hermes'
  * on top of it so the interaction never waits on the backend to feel alive.
  */
 export const $localReactions = atom<Record<string, MessageReaction[]>>({})
-const pending = new Map<string, { confirmed?: MessageReaction[]; version: number; accepted: number }>()
+
+interface ReactionWrites {
+  confirmed?: MessageReaction[]
+  version: number
+  accepted: number
+  outstanding: Set<number>
+}
+
+const pending = new Map<string, ReactionWrites>()
 
 /**
  * Agent reactions announced live (`message.reaction` events), keyed by the
@@ -135,8 +143,9 @@ export function mergeReactions(
 /** A rejected click rolls back to the last acknowledged reaction, never another pending click. */
 export function setLocalReaction(key: string, emoji: null | string, persisted?: MessageReaction[]) {
   const previous = $localReactions.get()[key]
-  const write = pending.get(key) ?? { confirmed: previous, version: 0, accepted: 0 }
+  const write = pending.get(key) ?? { confirmed: previous, version: 0, accepted: 0, outstanding: new Set<number>() }
   const version = ++write.version
+  write.outstanding.add(version)
   pending.set(key, write)
   $localReactions.set({ ...$localReactions.get(), [key]: applyReaction(previous ?? persisted, emoji, 'user') })
 
@@ -145,15 +154,21 @@ export function setLocalReaction(key: string, emoji: null | string, persisted?: 
       return false
     }
 
-    if (reactions && version > write.accepted) {
+    write.outstanding.delete(version)
+    const accepted = reactions !== undefined && version > write.accepted
+    if (accepted) {
       write.confirmed = reactions
       write.accepted = version
     }
-    if (version !== write.version) {
-      return false
+
+    // The transcript can advance while a later click still owns the optimistic paint.
+    if (write.outstanding.has(write.version)) {
+      return accepted
     }
 
-    pending.delete(key)
+    if (!write.outstanding.size) {
+      pending.delete(key)
+    }
     const next = { ...$localReactions.get() }
     if (write.confirmed) {
       next[key] = write.confirmed
@@ -162,6 +177,6 @@ export function setLocalReaction(key: string, emoji: null | string, persisted?: 
     }
     $localReactions.set(next)
 
-    return true
+    return accepted
   }
 }

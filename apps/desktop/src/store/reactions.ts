@@ -46,7 +46,7 @@ export function writeReactions(sessionId: string, messageId: string, result: Mes
   }
 }
 
-/** The caller owns the optimistic paint and accepts only its latest response. */
+/** The caller reconciles each acknowledgement with later optimistic clicks. */
 export async function toggleMessageReaction(
   message: ChatMessage,
   emoji: null | string,

@@ -1,16 +1,17 @@
 // Double-click an assistant reply to heart it (the iMessage gesture), gated on
 // the same opt-in toggle as the rest of message reactions.
 import { AssistantRuntimeProvider, type ThreadMessage, useExternalStoreRuntime } from '@assistant-ui/react'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { useStore } from '@nanostores/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { atom } from 'nanostores'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { PRIMARY_SESSION_VIEW, SessionViewProvider } from '@/app/chat/session-view'
-import { createClientSessionState } from '@/lib/chat-runtime'
-import { $gateway } from '@/store/gateway'
+import { createClientSessionState, toRuntimeMessage } from '@/lib/chat-runtime'
+import * as gateway from '@/store/gateway'
 import { $reactionsEnabled } from '@/store/reactions-enabled'
-import { $localReactions } from '@/store/reactions-local'
-import { $activeSessionId, $messages } from '@/store/session'
+import { clearLiveReactionOverlays } from '@/store/reactions-local'
+import { $activeSessionId, $messages, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
 import * as sessions from '@/store/session-states'
 
 import { assistantMessage, stubThreadEnvironment } from '../test-utils'
@@ -21,10 +22,21 @@ import { Thread } from '.'
 stubThreadEnvironment()
 
 const request = vi.fn()
+const heart = { author: 'user', emoji: '❤️', at: 1 } as const
+const acknowledged = { row_id: 42, reactions: [heart] }
 
-function Harness() {
+function seedTranscript(id: string) {
+  sessions.publishSessionState(id, {
+    ...createClientSessionState('stored'),
+    busy: true,
+    messages: [{ id: 'assistant-1', role: 'assistant', parts: [{ type: 'text', text: 'done' }], rowId: 42 }]
+  })
+}
+
+function Harness({ id = 'main' }: { id?: string }) {
+  const state = useStore(sessions.$sessionStates)[id]
   const runtime = useExternalStoreRuntime<ThreadMessage>({
-    messages: [assistantMessage()],
+    messages: state ? state.messages.map(toRuntimeMessage) : [assistantMessage()],
     isRunning: false,
     onNew: async () => {}
   })
@@ -38,17 +50,20 @@ function Harness() {
 
 beforeEach(() => {
   $activeSessionId.set('main')
-  $gateway.set({ request } as never)
+  gateway.$gateway.set({ request } as never)
   request.mockReset().mockResolvedValue({ row_id: 42, reactions: [] })
-  vi.spyOn(sessions, 'requestForOwnedSession').mockImplementation(request)
-  $localReactions.set({})
+  vi.spyOn(gateway, 'requestGatewayForAgent').mockImplementation((connection, profile, method, params) =>
+    method === 'message.react' ? request(connection, profile, method, params) : Promise.resolve()
+  )
+  clearLiveReactionOverlays()
   $reactionsEnabled.set(false)
 })
 
 afterEach(() => {
   cleanup()
   $activeSessionId.set(null)
-  $gateway.set(null)
+  gateway.$gateway.set(null)
+  _resetSessionOwnerHintsForTests()
   $messages.set([])
   sessions.clearAllSessionStates()
   delete window.document.documentElement.dataset.hermesDesktopHost
@@ -135,35 +150,83 @@ describe('double-click to heart an assistant message', () => {
     expect(screen.queryByText('❤️')).toBeNull()
   })
 
-  it('writes only to the tile that owns a repeated message id', async () => {
+  it.each(['heart', 'retraction'])('keeps the accepted heart when the %s resolves first', async first => {
     $reactionsEnabled.set(true)
-    const message = { id: 'assistant-1', role: 'assistant' as const, parts: [], rowId: 42 }
-    $messages.set([message])
+    seedTranscript('main')
+    sessions.recordSessionEventScope({ session_id: 'main', connectionId: 'host', profile: 'one' })
+    const add = Promise.withResolvers<typeof acknowledged>()
+    const remove = Promise.withResolvers<never>()
+    request.mockReturnValueOnce(add.promise).mockReturnValueOnce(remove.promise)
+    render(<Harness />)
+    const text = await screen.findByText('done')
+    fireEvent.doubleClick(text, { detail: 2 })
+    fireEvent.doubleClick(text, { detail: 2 })
+    expect(screen.queryByText(heart.emoji)).toBeNull()
+    if (first === 'heart') {
+      await act(async () => add.resolve(acknowledged))
+      expect(screen.queryByText(heart.emoji)).toBeNull()
+      await act(async () => remove.reject(new Error('offline')))
+    } else {
+      await act(async () => remove.reject(new Error('offline')))
+      await act(async () => add.resolve(acknowledged))
+    }
+
+    expect(screen.getByText(heart.emoji)).toBeTruthy()
+    expect(sessions.$sessionStates.get().main.messages[0].reactions).toEqual([heart])
+    act(clearLiveReactionOverlays)
+    expect(screen.getByText(heart.emoji)).toBeTruthy()
+  })
+
+  it('uses an owner hint learned after the message mounted', async () => {
+    $reactionsEnabled.set(true)
+    seedTranscript('main')
+    render(<Harness />)
+    const text = await screen.findByText('done')
+    act(() => setSessionOwnerHint('stored', { connectionId: 'remote', profile: 'two' }))
+    request.mockResolvedValueOnce(acknowledged)
+    await act(async () => {
+      fireEvent.doubleClick(text, { detail: 2 })
+    })
+    expect(request).toHaveBeenCalledWith('remote', 'two', 'message.react', expect.objectContaining({ row_id: 42 }))
+    expect(sessions.$sessionStates.get().main.messages[0].reactions).toEqual([heart])
+  })
+
+  it('isolates identical stored session and message ids by proven profile', async () => {
+    $reactionsEnabled.set(true)
+    seedTranscript('main')
+    seedTranscript('tile')
     sessions.recordSessionEventScope({ session_id: 'main', connectionId: 'host', profile: 'one' })
     sessions.recordSessionEventScope({ session_id: 'tile', connectionId: 'host', profile: 'two' })
-    sessions.publishSessionState('tile', { ...createClientSessionState('stored'), busy: true, messages: [message] })
-    const tile = {
+    const view = (id: string) => ({
       ...PRIMARY_SESSION_VIEW,
-      $runtimeId: atom('tile'),
+      $runtimeId: atom(id),
       $storedId: atom('stored'),
       $transcriptStoredId: atom('stored')
-    }
-    const heart = { author: 'user', emoji: '❤️', at: 1 }
-    request.mockResolvedValueOnce({ row_id: 42, reactions: [heart] })
+    })
+    const add = Promise.withResolvers<typeof acknowledged>()
+    request.mockReturnValueOnce(add.promise)
     render(
       <>
-        <Harness />
-        <SessionViewProvider value={tile}>
+        <SessionViewProvider value={view('main')}>
           <Harness />
+        </SessionViewProvider>
+        <SessionViewProvider value={view('tile')}>
+          <div data-testid="tile">
+            <Harness id="tile" />
+          </div>
         </SessionViewProvider>
       </>
     )
-    const [, text] = await screen.findAllByText('done')
-    await act(async () => {
-      fireEvent.doubleClick(text!, { detail: 2 })
-    })
-    expect(screen.getAllByText('❤️')).toHaveLength(1)
-    expect($messages.get()).toEqual([message])
+    const tile = within(screen.getByTestId('tile'))
+    fireEvent.doubleClick(await tile.findByText('done'), { detail: 2 })
+    expect(screen.getAllByText(heart.emoji)).toHaveLength(1)
+    expect(request).toHaveBeenCalledWith(
+      'host', 'two', 'message.react', expect.objectContaining({ session_id: 'tile', row_id: 42, emoji: heart.emoji })
+    )
+    await act(async () => add.resolve(acknowledged))
+    act(clearLiveReactionOverlays)
+    expect(tile.getByText(heart.emoji)).toBeTruthy()
+    expect(sessions.$sessionStates.get().main.messages[0].reactions).toBeUndefined()
     expect(sessions.$sessionStates.get().tile.messages[0].reactions).toEqual([heart])
   })
 

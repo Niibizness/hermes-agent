@@ -8,7 +8,8 @@ import type { ChatMessage } from '@/lib/chat-messages'
 import { triggerHaptic } from '@/lib/haptics'
 import { isTouchInteraction } from '@/lib/touch-interaction'
 import { useStoresSelector } from '@/lib/use-session-slice'
-import { activeGatewayConnectionId } from '@/store/gateway'
+import { $activeGatewayRoute, $gateway, activeGatewayConnectionId } from '@/store/gateway'
+import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { $activeGatewayProfile } from '@/store/profile'
 import { QUICK_REACTIONS, toggleMessageReaction, writeReactions } from '@/store/reactions'
 import { $reactionsEnabled } from '@/store/reactions-enabled'
@@ -19,8 +20,18 @@ import {
   mergeReactions,
   setLocalReaction
 } from '@/store/reactions-local'
+import {
+  $activeSessionId,
+  $cronSessions,
+  $messagingSessions,
+  $selectedStoredSessionId,
+  $sessionOwnerHintsVersion,
+  $sessions,
+  $unlistedSessionOwnerRows
+} from '@/store/session'
 import { $runtimeSessionOwnersVersion } from '@/store/session-runtime-owners'
-import { knownOwnerForSession, sessionEventScopeFor } from '@/store/session-states'
+import { $sessionTiles, knownOwnerForSession, sessionEventScopeFor } from '@/store/session-states'
+import { $storedIdByRuntime } from '@/store/stored-id-by-runtime'
 import type { MessageReaction } from '@/types/hermes'
 
 // Stable empty identity — a fresh [] per render would re-run every consumer.
@@ -69,7 +80,25 @@ function useReactionTarget(messageId: string) {
   const transcript = useStore(view.$transcriptStoredId)
   const selected = useStore(view.$storedId)
   const sessionId = runtime ?? transcript ?? selected
-  const scope = useStoresSelector([$activeGatewayProfile, $runtimeSessionOwnersVersion], () => reactionScope(sessionId))
+  const scope = useStoresSelector(
+    [
+      $activeGatewayProfile,
+      $activeGatewayRoute,
+      $primaryGatewayRoute,
+      $gateway,
+      $runtimeSessionOwnersVersion,
+      $storedIdByRuntime,
+      $sessionTiles,
+      $sessionOwnerHintsVersion,
+      $sessions,
+      $cronSessions,
+      $messagingSessions,
+      $unlistedSessionOwnerRows,
+      $activeSessionId,
+      $selectedStoredSessionId
+    ],
+    () => reactionScope(sessionId)
+  )
 
   return useMemo(
     () => ({ sessionId, scope, key: JSON.stringify([scope, transcript ?? sessionId, messageId]) }),

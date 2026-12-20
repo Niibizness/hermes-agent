@@ -461,19 +461,20 @@ interface StoredRowSlot {
   leading: ChatMessage[]
 }
 
-/** Fresh rows define the order of shared anchors. Keep each held-only run
- *  immediately before its next anchor, including copied heads after rotation.
- *  Only break ties between two unanchored runs by id on an unrotated timeline. */
+/** Keep backfilled rows ahead of the refreshed tail up to their shared anchor.
+ *  A held row directly adjacent to that anchor belongs beside it, even when
+ *  the page brings an earlier row that the held window missed. */
 function mergedRowOrder(held: number[], page: number[]): number[] {
-  const increasing = (rows: number[]) => rows.every((id, i) => !i || rows[i - 1] < id)
-  const ordered = increasing(held) && increasing(page)
   const positions = new Map(page.map((id, i) => [id, i]))
   const result: number[] = []
   let cursor = 0
 
-  for (const id of held) {
+  for (const [index, id] of held.entries()) {
     const anchor = positions.get(id)
-    while (cursor < page.length && (anchor !== undefined ? cursor <= anchor : ordered && page[cursor] < id)) {
+    const neighbor = held[index + 1] === id + 1 ? positions.get(id + 1) : undefined
+    const end = anchor === undefined ? (neighbor ?? cursor) : anchor + 1
+
+    while (cursor < end) {
       result.push(page[cursor++])
     }
     if (anchor === undefined) {

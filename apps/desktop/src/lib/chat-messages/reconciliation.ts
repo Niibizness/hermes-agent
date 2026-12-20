@@ -262,6 +262,31 @@ const timelinePartMatch = (stored: ChatMessagePart, local: ChatMessagePart) => {
   return false
 }
 
+/** Match repeated parts once in local order, skipping the consumed prefix on every lookup. */
+function timelinePartMatcher(parts: ChatMessagePart[]) {
+  let firstUnused = 0
+  const consumed = new Set<number>()
+
+  return (part: ChatMessagePart) => {
+    for (let index = firstUnused; index < parts.length; index++) {
+      if (consumed.has(index) || !timelinePartMatch(part, parts[index])) {
+        continue
+      }
+
+      if (index === firstUnused) {
+        firstUnused++
+        while (consumed.delete(firstUnused)) {
+          firstUnused++
+        }
+      } else {
+        consumed.add(index)
+      }
+
+      return parts[index]
+    }
+  }
+}
+
 // Last merge per (stored row, view row). The live path reconciles every flush;
 // a row whose stored object and view counterpart are unchanged (or whose view
 // row is our own previous merge — the merge is idempotent) must come back as
@@ -315,35 +340,19 @@ export function reconcileLocalAssistantTimeline(
       return memo
     }
 
-    let firstUnused = 0
-    const consumed = new Set<number>()
+    const takeMatch = timelinePartMatcher(local.parts)
     let parts: ChatMessagePart[] | null = null
     let sameOccurrence: boolean | undefined
 
     for (let partIndex = 0; partIndex < message.parts.length; partIndex += 1) {
       const part = message.parts[partIndex]
 
-      let localIndex = firstUnused
-      while (
-        localIndex < local.parts.length &&
-        (consumed.has(localIndex) || !timelinePartMatch(part, local.parts[localIndex]))
-      ) {
-        localIndex++
-      }
+      const localPart = takeMatch(part)
 
-      if (localIndex === local.parts.length) {
+      if (!localPart) {
         continue
       }
 
-      if (localIndex === firstUnused) {
-        firstUnused++
-        while (consumed.delete(firstUnused)) {
-          firstUnused++
-        }
-      } else {
-        consumed.add(localIndex)
-      }
-      const localPart = local.parts[localIndex]
       const completedAt = latestBoundary(part.completedAt, localPart.completedAt)
       const timestamp = earliestBoundary(part.timestamp, localPart.timestamp)
       // A background REST refresh sends 2 KB previews for long tool outputs;

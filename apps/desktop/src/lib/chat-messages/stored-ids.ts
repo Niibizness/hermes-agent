@@ -26,16 +26,15 @@ export function storedRendererId(message: SessionMessage, kind: string): string 
 // re-read of the same page yields the same ids and the first keeps its own.
 export function withUniqueMessageIds<T extends { id: string }>(messages: T[]): T[] {
   const taken = new Set(messages.map(message => message.id))
-  const seen = new Set<string>()
+  const nextSuffix = new Map<string, number>()
 
   return messages.map(message => {
-    if (!seen.has(message.id)) {
-      seen.add(message.id)
+    let n = nextSuffix.get(message.id)
+    if (n === undefined) {
+      nextSuffix.set(message.id, 1)
 
       return message
     }
-
-    let n = 1
 
     while (taken.has(`${message.id}-dup-${n}`)) {
       n++
@@ -43,7 +42,7 @@ export function withUniqueMessageIds<T extends { id: string }>(messages: T[]): T
 
     const id = `${message.id}-dup-${n}`
     taken.add(id)
-    seen.add(id)
+    nextSuffix.set(message.id, n + 1)
 
     return { ...message, id }
   })

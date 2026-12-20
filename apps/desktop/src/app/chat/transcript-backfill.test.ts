@@ -307,6 +307,15 @@ describe('mergeNewerTranscriptPage', () => {
 })
 
 describe('graftRefreshedTailOntoBackfill', () => {
+  it('keeps the held prefix when only the merged lineage exposes a rotation', () => {
+    const held = [chat('a', 9), chat('b', 11), chat('old', 14)]
+    const page = [chat('middle', 5), chat('fresh', 14)]
+    const merged = graftRefreshedTailOntoBackfill(page, held)
+
+    expect(merged).toEqual([...held.slice(0, 2), ...page])
+    expect(graftRefreshedTailOntoBackfill(page, merged)).toEqual(merged)
+  })
+
   it('keeps copied head prompts ahead of lower-numbered middle rows across refreshes', () => {
     const held = [chat('a', 9), chat('b', 11), chat('c', 5)]
     const page = [chat('fresh-c', 5), chat('d', 14)]

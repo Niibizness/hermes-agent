@@ -66,6 +66,7 @@ import {
   noteSessionEvent,
   publishSessionState,
   SESSION_WATCHDOG_TIMEOUT_MS,
+  sessionTileDelegate,
   setLiveTurnBackend,
   setSessionStalled,
   settleEndedLiveTurn
@@ -900,6 +901,10 @@ export function resetTypingActivityTracking(): void {
   lastRendererInputAt = 0
 }
 
+function hasLiveClaim(state: ClientSessionState | undefined) {
+  return state && (state.busy || state.turnLive || state.needsInput || state.awaitingResponse)
+}
+
 /** Restore sidebar liveness after a renderer/backend reconnect. Stream events
  * normally own these states, but events emitted while Desktop was disconnected
  * cannot be replayed. `session.active_list` is the authoritative in-memory
@@ -917,10 +922,14 @@ export function rehydrateLiveSessionStatuses(
   profileKey = 'default',
   stateAtRequest = $sessionStates.get()
 ): void {
+  if (!Array.isArray(response?.sessions)) {
+    return
+  }
+
   const seen = new Set<string>()
   const workingStoredIds = new Set<string>()
 
-  for (const session of response.sessions ?? []) {
+  for (const session of response.sessions) {
     const runtimeSessionId = session.id?.trim()
     const storedSessionId = session.session_key?.trim()
     const needsInput = session.status === 'waiting'
@@ -933,7 +942,7 @@ export function rehydrateLiveSessionStatuses(
     seen.add(runtimeSessionId)
     noteLiveSessionSource(storedSessionId, session.source, profileKey)
 
-    if (working) {
+    if (session.status !== 'idle') {
       workingStoredIds.add(storedSessionId)
     }
 
@@ -956,8 +965,7 @@ export function rehydrateLiveSessionStatuses(
     const busy = working || Boolean(existing?.awaitingResponse && !existing.sawAssistantPayload)
 
     if (
-      session.status === 'idle' && !busy && existing?.storedSessionId === storedSessionId &&
-      (existing.busy || existing.turnLive || existing.needsInput || existing.awaitingResponse)
+      session.status === 'idle' && !busy && existing?.storedSessionId === storedSessionId && hasLiveClaim(existing)
     ) {
       settleEndedLiveTurn(runtimeSessionId, 'poll')
       setSessionStalled(storedSessionId, false)
@@ -974,12 +982,11 @@ export function rehydrateLiveSessionStatuses(
       existing.busy !== busy ||
       existing.needsInput !== needsInput
     ) {
-      publishSessionState(runtimeSessionId, {
-        ...(existing ?? createClientSessionState(storedSessionId)),
-        busy,
-        needsInput,
-        storedSessionId
-      })
+      const update = (state: ClientSessionState) => ({ ...state, busy, needsInput, storedSessionId })
+
+      if (!sessionTileDelegate()?.updateHeldSession?.(runtimeSessionId, update, storedSessionId)) {
+        publishSessionState(runtimeSessionId, update(existing ?? createClientSessionState(storedSessionId)))
+      }
     }
 
     if (working || session.status === 'starting') {
@@ -1008,41 +1015,31 @@ export function rehydrateLiveSessionStatuses(
     setSessionStalled(storedSessionId, isQuiet)
   }
 
-  // A runtime this profile's snapshot reported live LAST poll but not this one
-  // has ended: the gateway reaps a session out of `_sessions` when its turn
-  // completes and its transport goes away. Settle it through the normal publish
-  // path so the busy→idle transition fires — that edge is what clears the
-  // spinner AND marks the row unread ("your turn"). Only ids this profile
-  // previously saw are eligible, so another profile's live rows are untouched.
-  const previouslyLive = liveRuntimeIdsByProfile.get(profileKey)
-
-  if (previouslyLive) {
-    for (const runtimeSessionId of previouslyLive) {
-      if (seen.has(runtimeSessionId)) {
-        continue
-      }
-
-      const existing = $sessionStates.get()[runtimeSessionId]
-
-      if (existing !== stateAtRequest[runtimeSessionId]) {
-        seen.add(runtimeSessionId)
-
-        continue
-      }
-
-      if (existing?.busy || existing?.needsInput || existing?.awaitingResponse || existing?.turnLive) {
-        settleEndedLiveTurn(runtimeSessionId, 'poll')
-      }
-    }
-  }
-
+  reapMissingRuntimes(profileKey, seen, stateAtRequest)
   liveRuntimeIdsByProfile.set(profileKey, seen)
 
   // Completions the reconnect reconcile downgraded blind: this snapshot is the
   // terminal fact it lacked. Every parked session not reported working is
   // over, whether or not an earlier poll ever saw its runtime (a turn that
   // started just before the drop was never polled).
-  confirmReconnectSettlesExcept(workingStoredIds)
+  confirmReconnectSettlesExcept(workingStoredIds, stateAtRequest)
+}
+
+/** A profile can only reap runtimes its own gateway previously reported. */
+function reapMissingRuntimes(profileKey: string, seen: Set<string>, stateAtRequest: Record<string, ClientSessionState>) {
+  for (const runtimeId of liveRuntimeIdsByProfile.get(profileKey) ?? []) {
+    if (seen.has(runtimeId)) {
+      continue
+    }
+
+    const existing = $sessionStates.get()[runtimeId]
+    if (existing !== stateAtRequest[runtimeId]) {
+      // A newer event defers the verdict until the next snapshot.
+      seen.add(runtimeId)
+    } else if (hasLiveClaim(existing)) {
+      settleEndedLiveTurn(runtimeId, 'poll')
+    }
+  }
 }
 
 /** Params for the live-status poll. With a session open the session RPC

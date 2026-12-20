@@ -424,11 +424,12 @@ export function writeSessionState(runtimeId: string, updater: (state: ClientSess
 /** The backend reported the turn over and its end events never arrived. Settle
  *  it like the running=false edge: nothing is interrupted, the kept stream
  *  bubble is remembered so a late message.complete settles onto it. */
-export function settleEndedLiveTurn(runtimeId: string, source: 'watchdog' | 'poll') {
+export function settleEndedLiveTurn(runtimeId: string, source: 'watchdog' | 'poll' | 'reconnect') {
   const occurredAt = Date.now() / 1000
 
   writeSessionState(runtimeId, state => {
-    if (!isLiveTurnAwaitingEvents(state) && !(source === 'poll' && state.needsInput)) {
+    const parked = source === 'reconnect' && (state.streamId || state.messages.some(message => message.pending))
+    if (!parked && !isLiveTurnAwaitingEvents(state) && !(source === 'poll' && state.needsInput)) {
       return state
     }
 
@@ -778,28 +779,27 @@ function handleTransition(previous: ClientSessionState | null, next: ClientSessi
   }
 }
 
-/** Stored ids whose busy claim a PRIMARY reconnect reconcile retired without
- *  any proof the turn ended — mapped to their runtime id so a later confirm
- *  can still consult the socket-proven owner (the unread marker's profile
- *  bucket). The authoritative post-reconnect snapshot settles each one:
- *  `confirmReconnectSettlesExcept` when the runtime is idle or gone, a busy
- *  re-assert (stream event or `working` row) when the turn is still live. */
+/** Keep the runtime id for transcript settlement and the socket-proven unread bucket. */
 const unconfirmedReconnectSettles = new Map<string, string>()
 let deferringReconcileUnread = false
 
-/** A fresh authoritative snapshot arrived: every parked completion whose
- *  session it does not report as still working is over and earns its unread
- *  dot. The parked set itself is the eligibility list — a turn that started
- *  just before the drop was never polled, so "seen live last poll" cannot be
- *  the gate. Pass an empty set when no snapshot can be had (old gateway): a
- *  parked completion with no confirm producer must fall back to lighting
- *  rather than never lighting. No-op when nothing is parked. */
-export function confirmReconnectSettlesExcept(workingStoredIds: ReadonlySet<string>) {
+/** A parked turn may never have been polled. Without a snapshot (old gateway),
+ *  only restore its unread dot. A newer event defers a stale snapshot's verdict. */
+export function confirmReconnectSettlesExcept(
+  workingStoredIds: ReadonlySet<string>,
+  stateAtRequest?: Readonly<Record<string, ClientSessionState>>
+) {
   for (const [storedId, runtimeId] of unconfirmedReconnectSettles) {
-    if (!workingStoredIds.has(storedId)) {
-      unconfirmedReconnectSettles.delete(storedId)
-      lightUnreadCompletion(storedId, runtimeSessionOwner(runtimeId))
+    const current = $sessionStates.get()[runtimeId]
+    if (workingStoredIds.has(storedId) || (stateAtRequest && current !== stateAtRequest[runtimeId])) {
+      continue
     }
+
+    unconfirmedReconnectSettles.delete(storedId)
+    if (stateAtRequest && current?.storedSessionId === storedId) {
+      settleEndedLiveTurn(runtimeId, 'reconnect')
+    }
+    lightUnreadCompletion(storedId, runtimeSessionOwner(runtimeId))
   }
 }
 
@@ -957,18 +957,10 @@ export function clearAllSessionStates() {
  *  runtimes (primary events record no scope). Neither can clear live
  *  work riding a different, still-healthy connection.
  *
- *  Direction of failure is deliberate: a turn that IS still live (transient
- *  socket blip, same backend) re-asserts busy on its next event or inflight
- *  snapshot within a beat, so at worst its arc blinks once. A dead turn's
- *  state, by contrast, would never clear on its own. `needsInput` is left
- *  untouched — a blocking prompt is the one claim the user must explicitly
- *  answer, and post-reconnect refresh re-asserts or retires it via its own
- *  path. Transition side-effects run through publishSessionState, so
- *  watchdogs disarm and stall hints drop — but the unread dot is deferred:
- *  a PRIMARY downgrade is blind, so the completion is parked until the
- *  post-reconnect `session.active_list` snapshot confirms the turn is gone
- *  (`confirmReconnectSettlesExcept`) or a busy re-assert proves it alive
- *  (#113029). A SCOPED downgrade lights it at once: no poll covers that socket.
+ *  A live turn reasserts busy on its next event or snapshot. Leave blocking
+ *  prompts to their own refresh. The primary poll confirms parked completions
+ *  before finalizing messages and lighting unread (#113029). Scoped sockets
+ *  have no such poll, so their unread dot lights immediately.
  *
  *  The downgrade goes through the delegate's `retireBusyClaim` (the wiring
  *  cache's updateSessionState), not straight into this mirror: the claim has
@@ -2060,7 +2052,11 @@ export interface SessionTileDelegate {
    *  cache, focused view, and tile mirrors settle together. Returns false
    *  without writing when the cache never held it (no phantom entries); the
    *  caller writes the mirror itself. */
-  updateHeldSession?(runtimeId: string, updater: (state: ClientSessionState) => ClientSessionState): boolean
+  updateHeldSession?(
+    runtimeId: string,
+    updater: (state: ClientSessionState) => ClientSessionState,
+    storedSessionId?: string
+  ): boolean
   /**
    * Resolves with the EXACT identity that ACCEPTED the prompt. A
    * session-not-found recovery can rebind the runtime, so the accepted runtime

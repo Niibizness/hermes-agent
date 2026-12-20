@@ -2,6 +2,7 @@ import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { type MutableRefObject, useLayoutEffect, useRef } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { rehydrateLiveSessionStatuses } from '@/app/contrib/hooks/use-background-sync'
 import { group } from '@/components/pane-shell/tree/model'
 import { $layoutTree, noteActiveTreeGroup } from '@/components/pane-shell/tree/store'
 import type { ChatMessage } from '@/lib/chat-messages'
@@ -1345,7 +1346,6 @@ describe('useSessionStateCache — held transcript gate keeps live rows (#117867
 // #93059: reconnect used to downgrade the $sessionStates mirror only, leaving
 // this cache (which warm resume ORs over `running: false`) still busy.
 describe('useSessionStateCache — reconnect busy reconcile (#93059)', () => {
-  // Only retireBusyClaim is reachable from the store.
   const asDelegate = (partial: Partial<SessionTileDelegate>) => partial as SessionTileDelegate
 
   // Stands in for "no wiring mounted": every claim is a miss, nothing written.
@@ -1356,6 +1356,36 @@ describe('useSessionStateCache — reconnect busy reconcile (#93059)', () => {
     setSessionTileDelegate(inertDelegate)
     clearAllSessionStates()
     setActiveSessionId(null)
+  })
+
+  it.each(['missing', 'idle'])('clears a polled working turn from both cache and mirror when %s', status => {
+    let cache!: Cache
+    const id = 'cached'
+    const session = { id, session_key: 'stored' }
+    setActiveSessionId(id)
+    render(<Harness activeSessionId={id} onReady={value => (cache = value)} selectedStoredSessionId="stored" />)
+    act(() => {
+      cache.updateSessionState(id, state => ({ ...state, messages: [assistantText('saved', 'reply')] }), 'stored')
+    })
+    setSessionTileDelegate(
+      asDelegate({
+        updateHeldSession(runtimeId, updater) {
+          cache.updateSessionState(runtimeId, updater)
+
+          return true
+        }
+      })
+    )
+
+    act(() => rehydrateLiveSessionStatuses({ sessions: [{ ...session, status: 'working' }] }))
+    expect($sessionStates.get()[id].busy).toBe(true)
+    const working = cache.sessionStateByRuntimeIdRef.current.get(id)
+    act(() => rehydrateLiveSessionStatuses({ sessions: status === 'missing' ? [] : [{ ...session, status: 'idle' }] }))
+
+    expect($sessionStates.get()[id].busy).toBe(false)
+    expect(working?.busy).toBe(true)
+    expect(cache.sessionStateByRuntimeIdRef.current.get(id)).toBe($sessionStates.get()[id])
+    expect($sessionStates.get()[id].messages[0].id).toBe('saved')
   })
 
   it('retires the wiring cache entry, not just the store mirror', () => {

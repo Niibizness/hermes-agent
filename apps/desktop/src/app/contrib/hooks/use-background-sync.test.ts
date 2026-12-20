@@ -25,6 +25,7 @@ import {
   $workingSessionIds,
   clearAllSessionStates,
   publishSessionState,
+  reconcileBusyStatesOnReconnect,
   SESSION_WATCHDOG_TIMEOUT_MS
 } from '@/store/session-states'
 import {
@@ -1225,7 +1226,12 @@ describe('reconcileActiveTranscript', () => {
 })
 
 describe('rehydrateLiveSessionStatuses', () => {
-  it.each(['missing', 'idle'])('settles the pending tool when a working runtime becomes %s', status => {
+  it.each([
+    ['missing', false],
+    ['idle', false],
+    ['missing', true],
+    ['idle', true]
+  ] as const)('settles a pending tool on %s (reconnect %s)', (status, reconnect) => {
     const id = 'runtime-tool'
     const session = { id, session_key: 'stored-tool' }
     $activeSessionId.set(id)
@@ -1244,7 +1250,14 @@ describe('rehydrateLiveSessionStatuses', () => {
         }
       ]
     })
-    rehydrateLiveSessionStatuses({ sessions: [{ ...session, status: 'working' }] })
+    if (reconnect) {
+      reconcileBusyStatesOnReconnect()
+      expect($sessionStates.get()[id].busy).toBe(false)
+    } else {
+      rehydrateLiveSessionStatuses({ sessions: [{ ...session, status: 'working' }] })
+    }
+    rehydrateLiveSessionStatuses({})
+    expect($sessionStates.get()[id].messages[0].pending).toBe(true)
     rehydrateLiveSessionStatuses({ sessions: status === 'missing' ? [] : [{ ...session, status: 'idle' }] })
 
     expect($sessionStates.get()[id]).toMatchObject({
@@ -1253,6 +1266,22 @@ describe('rehydrateLiveSessionStatuses', () => {
       heartbeatSettledStreamId: 'reply',
       messages: [{ pending: false, parts: [{ completedAt: expect.any(Number) }] }]
     })
+  })
+
+  it('waits for a fresh terminal snapshot if a parked transcript changed during the poll', () => {
+    const id = 'runtime-parked'
+    $activeSessionId.set(id)
+    publishSessionState(id, { ...createClientSessionState('stored-parked'), busy: true, streamId: 'reply' })
+    reconcileBusyStatesOnReconnect()
+    const before = $sessionStates.get()
+    const updated = { ...before[id], messages: toChatMessages([{ role: 'assistant', content: 'late', timestamp: 1 }]) }
+    publishSessionState(id, updated)
+    rehydrateLiveSessionStatuses({ sessions: [] }, Date.now(), 'default', before)
+    expect($sessionStates.get()[id]).toBe(updated)
+    rehydrateLiveSessionStatuses({ sessions: [{ id, session_key: 'stored-parked', status: 'starting' }] })
+    expect($sessionStates.get()[id].streamId).toBe('reply')
+    rehydrateLiveSessionStatuses({ sessions: [] })
+    expect($sessionStates.get()[id].streamId).toBeNull()
   })
 
   it('restores running sessions after reconnect without opening them', () => {
