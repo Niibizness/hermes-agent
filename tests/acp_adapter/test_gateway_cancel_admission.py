@@ -34,6 +34,23 @@ async def settle(agent, task, outcome):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ValueError, asyncio.CancelledError])
+async def test_failed_staging_does_not_cancel_next_prompt(monkeypatch, error):
+    agent = agent_with_queued_prompt()
+
+    async def fail(content, home):
+        await agent.cancel("s")
+        raise error()
+
+    prompt = [TextContentBlock(type="text", text="hello")]
+    with monkeypatch.context() as patch:
+        patch.setattr("acp_adapter.gateway_media.stage_user_content", fail)
+        with pytest.raises(error):
+            await agent._prepare_submit("s", prompt)
+    assert await agent._prepare_submit("s", prompt) is not None
+
+
+@pytest.mark.asyncio
 async def test_cancel_targets_queued_acp_admission_not_the_running_generation():
     agent = agent_with_queued_prompt()
     task = await queued(agent)

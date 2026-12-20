@@ -238,13 +238,13 @@ def _prepare(root: Path) -> Path:
 
 
 @contextmanager
-def _locked(home: Path | str):
+def _locked(home: Path | str, *, timeout: float | None = None):
     """Hold the mailbox dir lock. A dir this token cannot use raises ``MailboxUnusable``
     (logged once per dir with its owner and the remedy); errors inside the body pass through."""
     root = _root(home)
     with ExitStack() as stack:
         try:
-            stack.enter_context(_FileLock(_prepare(root)))
+            stack.enter_context(_FileLock(_prepare(root), timeout=timeout))
         except PermissionError as exc:
             raise _unusable(root, exc) from exc
         _warned_unusable.discard(root)
@@ -358,33 +358,43 @@ def cancel_queued_delivery(
 
 def read_delivery_result(profile_home: Path | str, delivery_id: str) -> dict[str, Any] | None:
     """Read admission/claim/terminal state without waiting or deleting its receipt."""
+    record = _read_receipt(profile_home, delivery_id)
+    if record is not None and record.get('admission_id') and record.get('status') == 'canonical':
+        return {**record, 'status': 'queued'}
+    return record
+
+
+def _read_receipt(profile_home: Path | str, delivery_id: str, *, timeout: float | None = None):
     key = _delivery_id(delivery_id)
     if not _root(profile_home).is_dir():
         return None
     # atomic_replace can fall back to an in-place rewrite on Windows. Use the writer's
     # short lock so local pollers never open a partially rewritten or sharing-locked file.
-    with _locked(profile_home) as root:
-        record = _read(root / f'{key}.json')
-    if record is not None and record.get('admission_id') and record.get('status') == 'canonical':
-        # Older owners used this transitional spelling. Publication/recovery updates it;
-        # a reader never dials the owner or replays an admission just to inspect its receipt.
-        return {**record, 'status': 'queued'}
-    return record
+    with _locked(profile_home, timeout=timeout) as root:
+        return _read(root / f'{key}.json')
 
 
 _PENDING = ("queued", "claimed")
 _POLL_SECONDS = 0.5
 
 
-def _poll_receipt(profile_home: Path | str, delivery_id: str) -> dict[str, Any] | None:
-    """A waiter's read: the receipt file the owner republishes when the admission settles (and on
-    restart recovery). Never an authority RPC: a wait outlives owner restarts, and replaying the
-    envelope (``read_delivery_result``) is for producers re-confirming their admission."""
-    record = _read(_root(profile_home) / f"{_delivery_id(delivery_id)}.json")
+def _poll_receipt(profile_home: Path | str, delivery_id: str, previous: dict | None) -> tuple[dict | None, bool]:
+    """Return the last receipt and whether to poll again. Never wait beyond the caller's budget
+    on a busy mailbox, or mistake a Windows sharing violation for a missing receipt."""
+    try:
+        record = _read_receipt(profile_home, delivery_id, timeout=0)
+    except RuntimeError as exc:
+        if not isinstance(exc.__cause__, BlockingIOError):
+            raise
+        return previous, True
+    except OSError as exc:
+        if getattr(exc, "winerror", None) not in (32, 33):
+            raise
+        return previous, True
     if record is not None and record.get("status") == "canonical":
         # Admitted with its outcome not yet published (an older owner's last write): pending.
-        return {**record, "status": "queued"}
-    return record
+        return {**record, "status": "queued"}, True
+    return record, record is not None and record["status"] in _PENDING
 
 
 def await_delivery(
@@ -401,9 +411,10 @@ def await_delivery(
     an owner restart mid-wait is just a longer pending stretch.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
+    record = None
     while True:
-        record = _poll_receipt(profile_home, delivery_id)
-        if record is None or record["status"] not in _PENDING:
+        record, pending = _poll_receipt(profile_home, delivery_id, record)
+        if not pending:
             return record
         if should_stop is not None and should_stop():
             return record
@@ -421,9 +432,10 @@ async def await_delivery_async(
     import asyncio
 
     deadline = None if timeout is None else time.monotonic() + timeout
+    record = None
     while True:
-        record = await asyncio.to_thread(_poll_receipt, profile_home, delivery_id)
-        if record is None or record["status"] not in _PENDING:
+        record, pending = await asyncio.to_thread(_poll_receipt, profile_home, delivery_id, record)
+        if not pending:
             return record
         if should_stop is not None and should_stop():
             return record

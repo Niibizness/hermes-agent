@@ -911,6 +911,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         self._enter_submitting(session_id)
         try:
             staged = await stage_user_content(content, self._home)
+        except BaseException:
+            self._pending_cancels.discard(session_id)
+            raise
         finally:
             await self._exit_submitting(session_id)
         if self._is_closed(session_id):

@@ -239,6 +239,39 @@ def test_non_dict_ticket_fails_exact_id_reads_closed(tmp_path):
     assert bad.read_text(encoding="utf-8") == '"oops"'
 
 
+@pytest.mark.platforms("windows")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_wait_retries_sharing_violation_under_mailbox_lock(tmp_path, monkeypatch, asynchronous):
+    from contextlib import contextmanager
+
+    key = "a" * 32
+    with mailbox._locked(tmp_path) as root:
+        mailbox._write(root / f"{key}.json", {"status": "settled"})
+    locked, read = mailbox._locked, mailbox._read
+    calls = []
+
+    @contextmanager
+    def observe(home, **kwargs):
+        with locked(home, **kwargs) as directory:
+            calls.append("locked")
+            yield directory
+
+    def busy_once(path):
+        calls.append("read")
+        if calls.count("read") == 1:
+            raise OSError(13, "sharing violation", str(path), 32)
+        return read(path)
+
+    monkeypatch.setattr(mailbox, "_locked", observe)
+    monkeypatch.setattr(mailbox, "_read", busy_once)
+    monkeypatch.setattr(mailbox, "_POLL_SECONDS", 0.01)
+    result = (await mailbox.await_delivery_async(tmp_path, key, 3) if asynchronous
+              else mailbox.await_delivery(tmp_path, key, 3))
+    assert result["status"] == "settled"
+    assert calls == ["locked", "read", "locked", "read"]
+
+
 def test_receipt_wait_polls_the_local_receipt_and_outlives_an_unreachable_owner(tmp_path, monkeypatch):
     """A sender's wait reads the receipt file the owner republishes; it never dials the authority
     (one fresh websocket per 0.5 s tick for up to 30 min) and an owner restart mid-wait is just a
