@@ -183,7 +183,10 @@ const MEDIA_DELIVERY_EXTS = [
 
 // Sort longest-first so the alternation never matches a shorter ext as a
 // prefix of a longer one (e.g. `tar` before a hypothetical `tar.gz`).
-const _MEDIA_EXT_ALTERNATION = [...MEDIA_DELIVERY_EXTS].sort((a, b) => b.length - a.length).join('|')
+const _MEDIA_EXT_ALTERNATION = [...MEDIA_DELIVERY_EXTS]
+  .sort((a, b) => b.length - a.length)
+  .join('|')
+  .replace(/[a-z]/g, letter => `[${letter}${letter.toUpperCase()}]`)
 
 /**
  * Unquoted path branch: starts with a path anchor (`~/`, `/`, `X:\` or `X:/`),
@@ -191,7 +194,7 @@ const _MEDIA_EXT_ALTERNATION = [...MEDIA_DELIVERY_EXTS].sort((a, b) => b.length 
  * extension. Matches the Python-side `MEDIA_TAG_CLEANUP_RE` behavior where
  * `(?:[^\S\n]+\S+?)*?\.(?:EXT)` permits spaces inside filenames (#96657).
  */
-const _MEDIA_PATH_ANCHORED = `(?:~/|/|[A-Za-z]:[/\\\\])\\S+?(?:[^\\S\\n]+\\S+?)*?\\.(?:${_MEDIA_EXT_ALTERNATION})(?=[\\s\`"'*_,;:)\\]}]|MEDIA:|$)`
+const _MEDIA_PATH_ANCHORED = `(?:~/|/|[A-Za-z]:[/\\\\])\\S+?(?:[^\\S\\n]+\\S+?)*?\\.(?:${_MEDIA_EXT_ALTERNATION})(?=[.!?]*(?:[\\s\`"'*_,;:)\\]}]|MEDIA:|$))`
 
 // Bare-word fallback for paths the anchored branch misses (relative paths,
 // unknown extensions). Stop before backtick and double-quote so an inline-code

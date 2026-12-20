@@ -8,6 +8,17 @@ const SPACED = '/home/hermes/Morten - Nobly Kickoff - Opening and cue cards EN.d
 const CARD = `[File: Morten - Nobly Kickoff - Opening and cue cards EN.docx](#media:${encodeURIComponent(SPACED)})`
 
 describe('renderMediaTags with interior spaces', () => {
+  it('keeps sentence punctuation outside a spaced Windows path without splitting compound extensions', () => {
+    for (const name of ['My Report.pdf', 'My Report.PdF', 'My Files.tar.gz']) {
+      const path = `C:\\Users\\Niko Pc\\${name}`
+      for (const suffix of ['.', '!', '?']) {
+        const prose = `Open MEDIA:${path}${suffix}`
+        expect(mediaTagValues(prose)).toEqual([path])
+        expect(renderMediaTags(prose)).toBe(`Open [File: ${name}](#media:${encodeURIComponent(path)})${suffix}`)
+      }
+    }
+  })
+
   it('keeps the whole spaced path in one card on every surface that reads MEDIA tags', () => {
     expect(renderMediaTags(`MEDIA:${SPACED}`)).toBe(CARD)
     expect(renderMediaTags(`Here you go: MEDIA:${SPACED} — enjoy`)).toBe(`Here you go: ${CARD} — enjoy`)
