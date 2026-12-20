@@ -69,8 +69,8 @@ def test_transport_failure_logs_exact_request_bytes_and_class_chain(caplog):
     assert "example.invalid" not in message
 
 
-def _zero_event_then_completed_client(seen_inputs: list):
-    """``responses.create`` that dies before any stream event on the first call and completes on
+def _retry_then_completed_client(seen_inputs: list, *, first_stream=None):
+    """``responses.create`` that fails on the first call and completes on
     the second; records the ``input`` list each physical attempt was given."""
     from tests.agent.test_run_agent_codex_responses import _FakeCreateStream
 
@@ -84,6 +84,8 @@ def _zero_event_then_completed_client(seen_inputs: list):
     def _create(**kwargs):
         seen_inputs.append(kwargs.get("input") or (kwargs.get("extra_body") or {}).get("input"))
         if len(seen_inputs) == 1:
+            if first_stream is not None:
+                return first_stream
             raise httpx.ConnectError("no first byte")
         return _FakeCreateStream(events)
 
@@ -108,7 +110,7 @@ def test_zero_event_retry_prunes_oversized_tool_output_and_logs_size_delta(monke
     monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path, raising=False)
     agent = _build_agent(monkeypatch)
     seen: list = []
-    agent.client = _zero_event_then_completed_client(seen)
+    agent.client = _retry_then_completed_client(seen)
 
     with caplog.at_level(logging.INFO, logger="agent.codex_runtime"):
         response = agent._run_codex_stream(_oversized_codex_kwargs(760_396))
@@ -125,12 +127,27 @@ def test_zero_event_retry_prunes_oversized_tool_output_and_logs_size_delta(monke
     assert re.search(r"serialized_input_bytes=\d+ -> \d+", prune_logs[0])
 
 
+def test_midstream_retry_keeps_oversized_input_without_relay(monkeypatch):
+    from tests.agent.test_run_agent_codex_responses import _build_agent
+
+    def interrupted():
+        yield SimpleNamespace(type="response.output_text.delta", delta="partial")
+        raise httpx.RemoteProtocolError("disconnected")
+
+    agent = _build_agent(monkeypatch)
+    seen = []
+    agent.client = _retry_then_completed_client(seen, first_stream=interrupted())
+    response = agent._run_codex_stream(_oversized_codex_kwargs(760_396))
+    assert response.status == "completed"
+    assert len(seen) == 2 and seen[0] == seen[1]
+
+
 def test_zero_event_retry_without_prunable_output_logs_unchanged_resend(monkeypatch, caplog):
     from tests.agent.test_run_agent_codex_responses import _build_agent
 
     agent = _build_agent(monkeypatch)
     seen: list = []
-    agent.client = _zero_event_then_completed_client(seen)
+    agent.client = _retry_then_completed_client(seen)
     kwargs = _oversized_codex_kwargs(300_000)
     kwargs["input"][2]["output"] = ["not-a-string"]  # nothing prunable
     kwargs["input"][0]["content"] = "u" * 300_000  # still a large payload
@@ -153,7 +170,7 @@ def test_zero_event_retry_keeps_a_skill_whole_and_spills_the_oversized_sibling(m
     monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path, raising=False)
     agent = _build_agent(monkeypatch)
     seen: list = []
-    agent.client = _zero_event_then_completed_client(seen)
+    agent.client = _retry_then_completed_client(seen)
     kwargs = _oversized_codex_kwargs(300_000)
     skill = "s" * 208_000
     kwargs["input"][3:3] = [{"type": "function_call", "call_id": "call_skill", "name": "skill_view", "arguments": "{}"},

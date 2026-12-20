@@ -93,6 +93,29 @@ def test_completed_without_done_settles_pending_function_call():
     assert final.status == "completed"
 
 
+@pytest.mark.parametrize("status", ["failed", "incomplete", "cancelled"])
+def test_terminal_frame_supplies_missing_status_after_partial_output(status):
+    events = [
+        {"type": "response.output_text.delta", "delta": "partial"},
+        {"type": f"response.{status}", "response": {"id": "r1"}},
+    ]
+    final = _consume_codex_event_stream(events, model="gpt-test")
+    assert final.status == status
+
+
+def test_large_streamed_arguments_preserve_initial_fragment_and_done_override():
+    events = _stream_completed_without_done()
+    events[1].item.arguments = '{"text":"'
+    events[2:-1] = [
+        {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": part}
+        for part in ["abc"] * 4096 + ['"}']
+    ]
+    final = _consume_codex_event_stream(events, model="gpt-test")
+    assert final.output[0].arguments == '{"text":"' + "abc" * 4096 + '"}'
+    events.insert(-1, {"type": "response.function_call_arguments.done", "item_id": "fc_1", "arguments": "{}"})
+    assert _consume_codex_event_stream(events, model="gpt-test").output[0].arguments == "{}"
+
+
 def test_control_stream_with_done_still_authoritative():
     """Sanity: the same stream WITH output_item.done must keep working
     (the fix must not regress the normal path or override .done data)."""

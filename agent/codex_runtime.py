@@ -1005,7 +1005,7 @@ class _CodexResponseAssembler:
             if item_id:
                 announced_sequence, announced_index = self.announced_output_order[item_id]
                 self.pending_function_calls[item_id] = {
-                    "item": item, "arguments": str(_event_field(item, "arguments", "") or ""),
+                    "item": item, "argument_parts": [str(_event_field(item, "arguments", "") or "")],
                     "output_index": announced_index, "sequence": announced_sequence,
                 }
 
@@ -1059,12 +1059,12 @@ class _CodexResponseAssembler:
         if pending is None:
             return  # the item itself lands on output_item.done
         if "delta" in event_type:
-            pending["arguments"] += _event_field(event, "delta", "") or ""
+            pending["argument_parts"].append(_event_field(event, "delta", "") or "")
         elif event_type.endswith("function_call_arguments.done"):
             # Authoritative for the accumulated string; an explicit "" (zero-arg call) counts, only a
             # missing field keeps the streamed deltas.
             if (done_args := _event_field(event, "arguments", None)) is not None:
-                pending["arguments"] = str(done_args)
+                pending["argument_parts"] = [str(done_args)]
 
     def _on_reasoning_delta(self, event: Any, event_type: str) -> None:
         reasoning_text = _event_field(event, "delta", "")
@@ -1127,19 +1127,19 @@ class _CodexResponseAssembler:
 
     def _on_terminal(self, event: Any, event_type: str) -> bool:
         self.saw_terminal = True
+        self.terminal_status = event_type.removeprefix("response.")
         resp_obj = _event_field(event, "response")
         if resp_obj is not None:
             self.terminal_usage, self.terminal_response_id = _event_field(resp_obj, "usage"), _event_field(resp_obj, "id")
             self.terminal_service_tier = _event_field(resp_obj, "service_tier")
             rstatus = _event_field(resp_obj, "status")
-            if isinstance(rstatus, str):
+            if isinstance(rstatus, str) and rstatus.strip():
                 self.terminal_status = rstatus
             if event_type == "response.incomplete":
                 self.terminal_incomplete_details = _event_field(resp_obj, "incomplete_details")
             elif event_type == "response.failed":
                 self.terminal_error = _event_field(resp_obj, "error")
         self.saw_response_completed = self.saw_response_completed or event_type == "response.completed"
-        self.terminal_status = self.terminal_status or event_type.removeprefix("response.")
         return True
 
     # Exact-type handlers first, then substring-matched ones in priority order. ``error`` frames
@@ -1148,6 +1148,7 @@ class _CodexResponseAssembler:
         "error": lambda self, event, event_type: _raise_stream_error(event),
         "response.output_item.added": _on_item_added, "response.output_item.done": _on_item_done,
         "response.completed": _on_terminal, "response.incomplete": _on_terminal, "response.failed": _on_terminal,
+        "response.cancelled": _on_terminal,
         "response.refusal.delta": _on_refusal_delta,
     }
     _FUZZY_HANDLERS = (
@@ -1172,7 +1173,7 @@ class _CodexResponseAssembler:
                 name=_event_field(item, "name", None), status="completed",
                 # Empty/whitespace arguments become "{}" so zero-delta calls stay executable; malformed
                 # non-empty JSON passes through untouched.
-                arguments=(pending["arguments"] or "").strip() or "{}",
+                arguments="".join(pending["argument_parts"]).strip() or "{}",
             )))
         # output_index is optional: protocol order only when every entry has one, else wire order.
         if all(entry[0] is not None for entry in indexed):
@@ -1315,6 +1316,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             agent._fire_stream_delta(text)
 
     def _on_event(event: Any) -> None:  # TTFB/activity touch — once per SSE event.
+        nonlocal received_event
+        received_event = True
         now = time.time()
         # Lifecycle frames can precede text, so the first accepted parsed event is the Responses
         # equivalent of Chat Completions' first chunk. Preserve the per-attempt reset; the ``_fenced``
@@ -1478,6 +1481,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 watchdog_state.last_progress_ts = None
                 logger.info("Codex physical stream retry at %.3f (attempt=%s/%s, model=%s)",
                     watchdog_state.retry_started_ts, attempt + 1, max_stream_retries + 1, model)
+        received_event = False  # Unmanaged Relay streams bypass on_chunk.
         intercepted_events: list = []
         writer_token["value"] = writer_token["raw_stream"] = event_stream = None
         writer_token["superseded_logged"] = False
@@ -1510,7 +1514,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     else "Codex Responses stream transport failed mid-iteration (attempt %s/%s); retrying. %s error=%s",
                     attempt + 1, max_stream_retries + 1, agent._client_log_context(), exc,
                 )
-                if not intercepted_events:  # zero-event attempt: never resend a pathological payload silently
+                if not received_event and not intercepted_events:
                     api_kwargs = _prune_zero_event_retry_payload(api_kwargs, attempt + 1, max_stream_retries + 1)
                 continue
             except RuntimeError:

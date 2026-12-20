@@ -1594,6 +1594,11 @@ class TestCodexValidateResponse:
         r = SimpleNamespace(output=[{"type": "message", "content": []}])
         assert transport.validate_response(r) is True
 
+    @pytest.mark.parametrize("status", ["failed", "cancelled"])
+    def test_partial_output_cannot_override_failure(self, transport, status):
+        response = SimpleNamespace(status=status, output=[{"type": "message"}], output_text="partial")
+        assert transport.validate_response(response) is False
+
 
 
 
