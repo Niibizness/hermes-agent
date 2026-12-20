@@ -54,7 +54,9 @@ def _read_suffix(holder: StoreHolder, conn, session_ids: list[str], start: int, 
 
     rows = read_identities(holder, conn, suffix, display=display, active_clause=active_clause)
     stamps = [row["timestamp"] for row in rows]
-    if not stamps or any(type(stamp) not in (int, float) for stamp in stamps):
+    if not stamps:
+        return rows, 0, set(), set()
+    if any(type(stamp) not in (int, float) for stamp in stamps):
         return None
     prefix_json = json.dumps(prefix)
     prefix_max = conn.execute(

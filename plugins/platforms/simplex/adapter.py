@@ -222,6 +222,8 @@ class SimplexAdapter(BasePlatformAdapter):
         self._timed_out_file_ids: OrderedDict[str, None] = OrderedDict()
         self._max_timed_out_files = 500
         self._file_wait_seconds = _FILE_WAIT_SECONDS
+        self._upload_changed = asyncio.Condition()
+        self._upload_results: OrderedDict[int, bool] = OrderedDict()
         self._pending_responses: dict[str, asyncio.Future] = {}  # awaited command replies
         self._corr_counter = 0
         # SimpleX has no client-side split, so the split delay equals the plain one.
@@ -275,6 +277,7 @@ class SimplexAdapter(BasePlatformAdapter):
         self._pending_text_batch_tasks.clear()
         self._pending_text_batches.clear()
         self._pending_responses.clear()
+        self._upload_results.clear()
         self._pending_file_timeouts.clear()
         self._pending_file_transfers.clear()
         self._requested_files.clear()
@@ -503,9 +506,24 @@ class SimplexAdapter(BasePlatformAdapter):
         logger.info("SimpleX: file %s received, delivering", file_id)
         await self._safe_handle_chat_item(item, "SimpleX: error processing deferred file message")
 
+    async def _on_upload_finished(self, resp: dict) -> None:
+        item = _as_dict(resp.get("chatItem") or resp.get("chatItem_"))
+        file = _as_dict(_as_dict(item.get("chatItem")).get("file"))
+        file_id = _as_dict(resp.get("fileTransferMeta")).get("fileId", file.get("fileId"))
+        if not isinstance(file_id, int):
+            return
+        # A completion can arrive before the sender resumes from its command reply.
+        async with self._upload_changed:
+            self._upload_results[file_id] = resp.get("type") in ("sndFileCompleteXFTP", "sndFileComplete")
+            while len(self._upload_results) > self._max_pending_files:
+                self._upload_results.popitem(last=False)
+            self._upload_changed.notify_all()
+
     _EVENT_HANDLERS = {
         "contactRequest": _on_contact_request, "rcvFileDescrReady": _on_rcv_file_descr_ready,
         "newChatItems": _on_new_chat_items, "newChatItem": _on_new_chat_item, "rcvFileComplete": _on_rcv_file_complete,
+        "sndFileCompleteXFTP": _on_upload_finished, "sndFileComplete": _on_upload_finished,
+        "sndFileError": _on_upload_finished, "sndFileCancelled": _on_upload_finished,
     }
 
     async def _safe_handle_chat_item(self, item: dict, err_msg: str) -> None:
@@ -681,7 +699,8 @@ class SimplexAdapter(BasePlatformAdapter):
             logger.warning("SimpleX: command timed out: %s", command[:50])
         except Exception as e:
             logger.warning("SimpleX: command failed: %s — %s", command[:50], e)
-        self._pending_responses.pop(corr_id, None)
+        finally:
+            self._pending_responses.pop(corr_id, None)
         return None
 
     async def _send_fire_and_forget(self, command: str) -> bool:
@@ -689,10 +708,33 @@ class SimplexAdapter(BasePlatformAdapter):
         returns whether the WebSocket write succeeded."""
         return await self._send_ws({"corrId": self._make_corr_id(), "cmd": command})
 
-    async def _send_items(self, chat_id: str, items: list, error: str) -> SendResult:
+    async def _upload_complete(self, item: dict) -> bool:
+        file = _as_dict(_as_dict(item.get("chatItem")).get("file"))
+        status = _as_dict(file.get("fileStatus")).get("type")
+        if status == "sndComplete":
+            return True
+        file_id = file.get("fileId")
+        if not isinstance(file_id, int) or status in ("sndCancelled", "sndError"):
+            return False
+        try:
+            async with asyncio.timeout(self._file_wait_seconds), self._upload_changed:
+                await self._upload_changed.wait_for(lambda: file_id in self._upload_results)
+                return self._upload_results.pop(file_id)
+        except TimeoutError:
+            logger.warning("SimpleX: timed out waiting for upload of fileId=%s", file_id)
+            return False
+
+    async def _send_items(self, chat_id: str, items: list, error: str, *, wait_for_upload: bool = False) -> SendResult:
         """Send a structured ``/_send`` payload and await the reply."""
         result = await self._send_command(_send_cmd(chat_id, items))
-        return SendResult(success=True) if result is not None else SendResult(success=False, error=error)
+        if not result or result.get("type") not in ("newChatItems", "newChatItem"):
+            return SendResult(success=False, error=error)
+        sent = result.get("chatItems") if result["type"] == "newChatItems" else [result]
+        if not isinstance(sent, list) or not sent:
+            return SendResult(success=False, error=error)
+        if wait_for_upload and not await self._upload_complete(_as_dict(sent[0])):
+            return SendResult(success=False, error=error)
+        return SendResult(success=True)
 
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
@@ -805,15 +847,20 @@ class SimplexAdapter(BasePlatformAdapter):
                 return SendResult(success=False, error=str(e))
         if not file_path or not Path(file_path).exists():
             return SendResult(success=False, error="Image file not found")
-        with tempfile.TemporaryDirectory(prefix="simplex-") as work_dir:
-            try:
-                png_path, thumb_uri = await asyncio.to_thread(self._prepare_image, file_path, work_dir)
-            except Exception as exc:
-                logger.warning("SimpleX: failed to prepare image: %s", exc)
-                return SendResult(success=False, error=f"Failed to prepare image: {exc}")
-            # /_send addresses by numeric ID; /f only accepts display names.
-            item = {"filePath": png_path, "msgContent": {"type": "image", "image": thumb_uri, "text": caption or ""}}
-            return await self._send_items(chat_id, [item], "Failed to send image")
+        try:
+            with tempfile.TemporaryDirectory(prefix="simplex-") as work_dir:
+                worker = asyncio.create_task(asyncio.to_thread(self._prepare_image, file_path, work_dir))
+                try:
+                    png_path, thumb_uri = await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    # Cancelling to_thread cannot stop the writer. Join it before removing its directory.
+                    await asyncio.gather(worker, return_exceptions=True)
+                    raise
+                item = {"filePath": png_path, "msgContent": {"type": "image", "image": thumb_uri, "text": caption or ""}}
+                return await self._send_items(chat_id, [item], "Failed to send image", wait_for_upload=png_path != file_path)
+        except Exception as exc:
+            logger.exception("SimpleX: failed to prepare image")
+            return SendResult(success=False, error=f"Failed to prepare image: {exc}")
 
     async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None,
                               reply_to: Optional[str] = None, **kwargs) -> SendResult:

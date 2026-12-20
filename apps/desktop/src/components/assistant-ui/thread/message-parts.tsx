@@ -33,7 +33,7 @@ import { SCAFFOLD_LABEL_CLASS, SCAFFOLD_META_CLASS, ScaffoldRow } from '@/compon
 import { useI18n } from '@/i18n'
 import { mcpTargets, toolLabels } from '@/lib/connector-tools'
 import { generatedImageFromResult } from '@/lib/generated-images'
-import { hasReadableReasoning, reasoningDisplayText } from '@/lib/reasoning-blocks'
+import { REASONING_TAGS, hasReadableReasoning, reasoningDisplayText } from '@/lib/reasoning-blocks'
 import { isTodoToolName } from '@/lib/todos'
 import { type CardToolName, isCardTool, isCardToolName } from '@/lib/tool-render-class'
 import { useEnterAnimation } from '@/lib/use-enter-animation'
@@ -457,26 +457,7 @@ const ReasoningAccordionGroup: FC<{ children?: ReactNode; endIndex: number; star
       return null
     }
 
-    let result: string | null = null
-
-    for (let i = Math.max(0, startIndex); i <= endIndex; i += 1) {
-      const part = s.message.parts[i]
-
-      if (part?.type !== 'reasoning' || typeof part.text !== 'string') {
-        continue
-      }
-
-      const line = preview(i, part.text, pending)
-
-      if (line !== null && (result === null || (pending && line))) {
-        result = line
-      }
-      if (!pending && result) {
-        break
-      }
-    }
-
-    return result
+    return reasoningGroupSnippet(s.message.parts, startIndex, endIndex, pending, preview)
   })
 
   if (snippet === null) {
@@ -537,11 +518,8 @@ function clipGraphemes(text: string, max: number, end: 'head' | 'tail'): string 
   return ''
 }
 
-/** One readable line of reasoning: markdown markers stripped. Settled, the opening of its first
- *  line; live, the TAIL of its newest line, so a model reasoning in one long paragraph visibly
- *  moves as tokens stream instead of freezing on that paragraph's first words. */
-export function reasoningSnippet(text: string, live: boolean): string {
-  const lines = text
+function readableLines(text: string) {
+  return text
     .split('\n')
     .map(line =>
       line
@@ -550,9 +528,16 @@ export function reasoningSnippet(text: string, live: boolean): string {
         .trim()
     )
     .filter(hasReadableReasoning)
+}
 
-  const line = (live ? lines.at(-1) : lines[0]) ?? ''
+/** Show the opening words when settled and the newest words while streaming. */
+export function reasoningSnippet(text: string, live: boolean): string {
+  const lines = readableLines(text)
 
+  return clipReasoningLine((live ? lines.at(-1) : lines[0]) ?? '', live)
+}
+
+function clipReasoningLine(line: string, live: boolean): string {
   if (line.length <= SNIPPET_MAX_CHARS) {
     return line
   }
@@ -571,13 +556,33 @@ export function reasoningSnippet(text: string, live: boolean): string {
 interface ReasoningPreview {
   text: string
   live: boolean
-  lineStart: number
-  previous: string | null
   snippet: string | null
-  tagged: boolean
 }
 
+const UNPAIRED_CLOSE = new RegExp(`</(?:${REASONING_TAGS})>`, 'i')
+
 function previewLine(text: string, live: boolean): string | null {
+  // A suffix determines the live excerpt once it contains a complete readable
+  // line or enough normalized text to cover the grapheme cut. Widen for sparse
+  // markup and blank lines. Replacements need no comparison with the old prefix.
+  const windowSize = SNIPPET_MAX_CHARS + CLIP_WINDOW_SLACK
+
+  for (let width = windowSize * 2; live && width < text.length; width *= 2) {
+    const tail = text.slice(-width)
+    const normalized = reasoningDisplayText(tail)
+    // An inline closing tag can belong to an opener outside this window.
+    if (UNPAIRED_CLOSE.test(normalized) || tail.includes('-->')) {
+      continue
+    }
+
+    const lines = readableLines(normalized)
+    const last = lines.at(-1)
+
+    if (last && (lines.length > 1 || last.length > windowSize)) {
+      return clipReasoningLine(last, true)
+    }
+  }
+
   if (!hasReadableReasoning(text)) {
     return null
   }
@@ -585,22 +590,6 @@ function previewLine(text: string, live: boolean): string | null {
   return reasoningSnippet(reasoningDisplayText(text), live)
 }
 
-function liveReasoningLine(text: string, lineStart: number) {
-  // A plain tail wider than the grapheme window determines the entire excerpt.
-  // Markdown and long whitespace runs still need the start of the line.
-  const windowSize = SNIPPET_MAX_CHARS + CLIP_WINDOW_SLACK
-  const tail = text.slice(Math.max(lineStart, text.length - windowSize * 2))
-  const bounded =
-    tail.length > windowSize &&
-    !/[*_`<]/.test(tail) &&
-    tail.replace(/^[\s#>•-]+/, '').trimEnd().length > windowSize &&
-    hasReadableReasoning(tail)
-
-  return previewLine(bounded ? tail : text.slice(lineStart), true)
-}
-
-// Keep the last complete line while the next one is still blank. A wrapper can span
-// lines, so tagged parts and edits go through the full display normalizer.
 export function createReasoningPreview() {
   const parts = new Map<number, ReasoningPreview>()
 
@@ -611,37 +600,41 @@ export function createReasoningPreview() {
       return cached.snippet
     }
 
-    const prior = live && cached?.live && text.startsWith(cached.text) ? cached : undefined
-    const delta = text.slice(prior?.text.length ?? 0)
-    const tagged = Boolean(prior?.tagged || delta.includes('<'))
-    let lineStart = prior?.lineStart ?? 0
-    let previous = prior?.previous ?? null
-    let snippet: string | null
+    const snippet = previewLine(text, live)
 
-    if (live && !tagged) {
-      const newline = delta.lastIndexOf('\n')
-
-      if (newline >= 0) {
-        const end = text.length - delta.length + newline
-        const complete = previewLine(text.slice(lineStart, end), true)
-
-        if (complete || previous === null) {
-          previous = complete
-        }
-        lineStart = end + 1
-      }
-
-      const current = liveReasoningLine(text, lineStart)
-
-      snippet = current || (previous ?? current)
-    } else {
-      snippet = previewLine(text, live)
-    }
-
-    parts.set(index, { text, live, lineStart, previous, snippet, tagged })
+    parts.set(index, { text, live, snippet })
 
     return snippet
   }
+}
+
+export function reasoningGroupSnippet(
+  parts: readonly { type: string; text?: unknown }[],
+  start: number,
+  end: number,
+  live: boolean,
+  preview: ReturnType<typeof createReasoningPreview>
+) {
+  let fallback: string | null = null
+
+  const first = Math.max(0, start)
+
+  for (let i = live ? end : first; i >= first && i <= end; i += live ? -1 : 1) {
+    const part = parts[i]
+
+    if (part?.type !== 'reasoning' || typeof part.text !== 'string') {
+      continue
+    }
+
+    const line = preview(i, part.text, live)
+
+    if (line) {
+      return line
+    }
+    fallback ??= line
+  }
+
+  return fallback
 }
 
 // Read the part from context, same contract as MarkdownText's

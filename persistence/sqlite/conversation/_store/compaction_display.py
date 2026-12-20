@@ -146,6 +146,8 @@ def _later_tool_copy_ids(db: Any, rows: Iterable[Any]) -> set[int]:
         original = first.get(owner(row))
         if original is None or original["display_order"] >= row["display_order"]:
             return False
+        if "tool_content_identity" in row.keys():
+            return not original["active"] or original["tool_content_identity"] != row["tool_content_identity"]
         return not original["active"] or original["content"] != row["content"]
 
     return {row["id"] for row in candidates

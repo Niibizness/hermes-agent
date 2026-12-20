@@ -219,7 +219,7 @@ def test_send_gif_preserves_sibling_and_releases_conversion_on_failure(tmp_path,
         workers.append(threading.get_ident())
         return prepare(*args)
 
-    async def fail_send(chat_id, items, error):
+    async def fail_send(chat_id, items, error, **kwargs):
         path = Path(items[0]["filePath"])
         prepared.append(path)
         with Image.open(path) as converted:
@@ -233,6 +233,90 @@ def test_send_gif_preserves_sibling_and_releases_conversion_on_failure(tmp_path,
     assert sibling.read_bytes() == b"keep"
     assert prepared and not prepared[0].exists()
     assert workers and threading.get_ident() not in workers
+
+
+@pytest.mark.parametrize("reply", ["sndFileCompleteXFTP", "sndFileError", "chatCmdError"])
+def test_converted_image_survives_command_reply_until_upload_finishes(tmp_path, reply):
+    from PIL import Image
+
+    adapter = _adapter_with_ws()
+    source = tmp_path / "photo.gif"
+    Image.new("RGB", (4, 4)).save(source)
+    sent = []
+
+    async def run():
+        queued = asyncio.Event()
+
+        async def send(payload):
+            command = json.loads(payload)
+            item = json.loads(command["cmd"].split(" json ", 1)[1])[0]
+            sent.append(Path(item["filePath"]))
+            file = {"fileId": 17, "fileStatus": {"type": "sndStored"}}
+            response = {"type": "newChatItems", "chatItems": [{"chatItem": {"file": file}}]}
+            if reply == "chatCmdError":
+                response = {"type": reply}
+            await adapter._handle_event({"corrId": command["corrId"], "resp": response})
+            queued.set()
+
+        adapter._ws.send.side_effect = send
+        sending = asyncio.create_task(adapter.send_image_file("42", str(source)))
+        await asyncio.wait_for(queued.wait(), timeout=5)
+        if reply != "chatCmdError":
+            await adapter._handle_event({"resp": {"type": "sndFileCompleteXFTP", "fileTransferMeta": {"fileId": 18}}})
+            await asyncio.sleep(0)
+            assert not sending.done()
+            with Image.open(sent[0]) as converted:
+                converted.load()
+                assert converted.format == "PNG"
+            await adapter._handle_event({"resp": {"type": reply, "fileTransferMeta": {"fileId": 17}}})
+        return await asyncio.wait_for(sending, timeout=5)
+
+    result = asyncio.run(run())
+    assert result.success == (reply == "sndFileCompleteXFTP")
+    assert not sent[0].exists()
+
+
+def test_cancelled_image_preparation_keeps_directory_until_worker_exits(tmp_path, monkeypatch):
+    adapter = _adapter_with_ws()
+    source = tmp_path / "photo.gif"
+    source.touch()
+    release = threading.Event()
+    written = []
+
+    async def run():
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def prepare(path, work_dir):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(timeout=5)
+            output = Path(work_dir) / "image.png"
+            output.write_bytes(b"finished")
+            written.append(output)
+            return str(output), ""
+
+        monkeypatch.setattr(adapter, "_prepare_image", prepare)
+        sending = asyncio.create_task(adapter.send_image_file("42", str(source)))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        sending.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await sending
+
+    asyncio.run(run())
+    assert written and not written[0].exists()
+    adapter._ws.send.assert_not_awaited()
+
+
+def test_image_temp_directory_failure_returns_send_result(tmp_path, monkeypatch):
+    adapter = _adapter_with_ws()
+    source = tmp_path / "photo.gif"
+    source.touch()
+    monkeypatch.setattr(_simplex.tempfile, "TemporaryDirectory", MagicMock(side_effect=OSError("temp unavailable")))
+    result = asyncio.run(adapter.send_image_file("42", str(source)))
+    assert not result.success and "temp unavailable" in result.error
+    adapter._ws.send.assert_not_awaited()
 
 
 @pytest.mark.asyncio

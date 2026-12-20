@@ -566,9 +566,22 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             return None
         try:
             url = self._api_url(f"/api/v1/attachment/{quote(att_guid, safe='')}/download")
-            async with self.client.stream("GET", url, timeout=60, follow_redirects=True) as resp:
-                resp.raise_for_status()
-                data = await read_httpx_body_with_limit(resp, media_type="BlueBubbles attachment")
+            client = self.client
+            request = client.build_request("GET", url, timeout=60)
+            # HTTPX auto-follow drains each intermediate body into memory.
+            for _ in range(client.max_redirects + 1):
+                resp = await client.send(request, stream=True, follow_redirects=False)
+                try:
+                    if resp.next_request is not None:
+                        request = resp.next_request
+                        continue
+                    resp.raise_for_status()
+                    data = await read_httpx_body_with_limit(resp, media_type="BlueBubbles attachment")
+                    break
+                finally:
+                    await resp.aclose()
+            else:
+                raise httpx.TooManyRedirects("Too many attachment redirects", request=request)
             mime = (att_meta.get("mimeType") or "").lower()
             if mime.startswith("image/"):
                 return await cache_image_from_bytes_async(data, _closed_ext(mime, _BLUEBUBBLES_IMAGE_EXT_OVERRIDES, ".jpg"))

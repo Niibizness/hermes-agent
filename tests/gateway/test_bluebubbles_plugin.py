@@ -240,6 +240,35 @@ class TestBlueBubblesGuidResolution:
 class TestBlueBubblesAttachmentDownload:
     """Verify _download_attachment routes to the correct cache helper."""
 
+    def test_redirect_closes_unread_body_before_downloading_attachment(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        events = []
+
+        class RedirectBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                events.append("read")
+                yield b"oversized redirect"
+
+            async def aclose(self):
+                events.append("closed")
+
+        def respond(request):
+            if request.url.path == "/image":
+                events.append("download")
+                return httpx.Response(200, content=b"png")
+            return httpx.Response(302, headers={"Location": "/image"}, stream=RedirectBody())
+
+        async def download():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond), follow_redirects=True) as adapter.client:
+                return await adapter._download_attachment("att", {"mimeType": "image/png"})
+
+        cache = AsyncMock(return_value="saved.png")
+        monkeypatch.setattr("plugins.platforms.bluebubbles.adapter.cache_image_from_bytes_async", cache)
+        monkeypatch.setattr("gateway.platforms.base.get_inbound_media_max_bytes", lambda: 4)
+        assert asyncio.run(download()) == "saved.png"
+        assert events == ["closed", "download"]
+        cache.assert_awaited_once_with(b"png", ".png")
+
     def test_oversize_attachment_stops_before_next_chunk(self, monkeypatch):
         import asyncio
 

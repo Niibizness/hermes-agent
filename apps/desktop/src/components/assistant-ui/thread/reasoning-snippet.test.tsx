@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest'
 
-import { createReasoningPreview, reasoningSnippet } from './message-parts'
+import { createReasoningPreview, reasoningGroupSnippet, reasoningSnippet } from './message-parts'
 
 import { hasReadableReasoning, reasoningDisplayText } from '@/lib/reasoning-blocks'
 
@@ -26,23 +26,48 @@ it('tracks streamed lines, rewrites, wrappers and settlement independently for e
   }
 })
 
-it('does not resplit completed reasoning or a growing plain paragraph', () => {
+it('skips markdown-only parts when choosing the first settled excerpt', () => {
+  const parts = ['***', 'First readable', 'Last readable', '___'].map(text => ({ type: 'reasoning', text }))
   const preview = createReasoningPreview()
-  const paragraph = words(0, 5000)
+
+  expect(reasoningGroupSnippet(parts, 0, 3, false, preview)).toBe('First readable')
+  expect(reasoningGroupSnippet(parts, 0, 3, true, preview)).toBe('Last readable')
+})
+
+it('unwraps a long thought even when its closing tag is followed by prose', () => {
+  const text = '<think>' + words(0, 1000) + '</think> done'
+
+  expect(createReasoningPreview()(0, text, true)).toBe(reasoningSnippet(reasoningDisplayText(text), true))
+})
+
+it.each(['plain words ', '**bold** and _italics_ ', '< x and y > '])('bounds live processing for %s', chunk => {
+  const preview = createReasoningPreview()
+  const paragraph = (chunk.includes('<') ? '<think>' : '') + chunk.repeat(4000)
 
   preview(0, paragraph, true)
   preview(1, paragraph, true)
   const split = vi.spyOn(String.prototype, 'split')
+  const startsWith = vi.spyOn(String.prototype, 'startsWith')
+  const replace = vi.spyOn(String.prototype, 'replace')
   let longest = 0
+  let latest = ''
 
   try {
     preview(0, paragraph, true)
-    preview(1, paragraph + ' latest', true)
-    longest = Math.max(0, ...split.mock.contexts.map(value => String(value).length))
+    for (let i = 0; i < 10; i += 1) {
+      latest = preview(1, paragraph + chunk.repeat(i) + ' latest', true) ?? ''
+    }
+    longest = Math.max(
+      ...[...split.mock.contexts, ...replace.mock.contexts].map(value => String(value).length),
+      ...startsWith.mock.calls.map(([prefix]) => prefix.length)
+    )
   } finally {
     split.mockRestore()
+    startsWith.mockRestore()
+    replace.mockRestore()
   }
 
+  expect(latest).toBe(reasoningSnippet(reasoningDisplayText(paragraph + chunk.repeat(9) + ' latest'), true))
   expect(longest).toBeLessThan(500)
 })
 

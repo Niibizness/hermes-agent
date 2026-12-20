@@ -16,6 +16,7 @@ from session_rules.turns import INFLIGHT_TASK_RESTATEMENT, STEER_DISPLAY_KIND
 _COLUMNS = (
     "id, session_id, role, timestamp, display_kind, display_metadata, display_identity, display_order, "
     "active, compacted, message_uid, absorbed_message_uids, _compressed_summary, "
+    "tool_call_id, tool_name, tool_calls IS NOT NULL AS has_calls, "
     f"CASE WHEN role = 'user' THEN substr(CAST(content AS BLOB), 1, {4 * _REPLAY_FRAME_SCAN}) END AS prefix"
 )
 
@@ -29,12 +30,28 @@ def _needs_body(row, *, users_only):
             or INFLIGHT_TASK_RESTATEMENT in (row["display_metadata"] or ""))
 
 
+def _resolve_copies(group, needed):
+    if len(group) < 2:
+        return
+    if not any(row["id"] in needed for row in group):
+        if len({row["display_identity"] for row in group}) == 1:
+            return
+        # With every other field of the tool display key fixed, differing hashes
+        # identify rewritten output without reading the original or its stub.
+        if (group[0]["role"] == "tool" and not any(row["has_calls"] for row in group)
+                and len({(row["tool_call_id"], row["tool_name"]) for row in group}) == 1):
+            for row in group:
+                row["tool_content_identity"] = row["display_identity"]
+            return
+    needed.update((row["id"], row) for row in group)
+
+
 def read_identities(holder, conn, session_ids, *, display, active_clause, users_only=False):
     """Fetch bodies only for ambiguous copies, legacy keys, carriers and requested prompt previews.
 
     A display key always contains the timestamp. A legacy row alone on its tick cannot match
-    another key. Rewritten tool outputs and stripped text copies need a content comparison
-    only when occurrences of the same uid on that tick have different identities.
+    another key. Stripped text copies and tool copies with differing call metadata
+    may need a content comparison when their identities differ.
     """
     clause = "" if display else active_clause
     if users_only:
@@ -54,9 +71,7 @@ def read_identities(holder, conn, session_ids, *, display, active_clause, users_
         if ticks[tick] > 1 and (display or row["role"] == "tool"):
             copies.setdefault((*tick, row["message_uid"]), []).append(row)
     for group in copies.values():
-        if len(group) > 1 and (len({r["display_identity"] for r in group}) > 1
-                               or any(r["id"] in needed for r in group)):
-            needed.update((r["id"], r) for r in group)
+        _resolve_copies(group, needed)
     for chunk in _id_chunks(needed):
         for body in conn.execute(
                 "SELECT id, content, tool_call_id, tool_calls, tool_name, "

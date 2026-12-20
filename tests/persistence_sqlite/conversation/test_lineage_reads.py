@@ -7,6 +7,7 @@ import pytest
 
 from persistence.conversation.messages import TranscriptView
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.conversation._store.compression import publish_compression_child
 from persistence.sqlite.conversation._store.messages import (
     _resume_lineage_ids, append_messages_batch, assert_resume_safe, get_messages_as_conversation,
 )
@@ -26,13 +27,16 @@ def db(tmp_path):
 
 
 @contextmanager
-def _observed(db, monkeypatch):
+def _observed(db, monkeypatch, *, projected=None):
     queries, heavy = [], []
 
     def observe(cursor, values):
         if any(isinstance(v, str) and len(v) > 10_000 for v in values):
             heavy.append(values[0])
-        return sqlite3.Row(cursor, values)
+        row = sqlite3.Row(cursor, values)
+        if projected is not None and "display_identity" in row.keys():
+            projected.append(row["session_id"])
+        return row
 
     borrow = db._read_ctx
 
@@ -80,6 +84,44 @@ def test_forward_and_jump_read_only_selected_payloads(db, monkeypatch):
         assert more and [r["content"] for r in rows] == ["question", "answer"]
         assert jump["messages"] == rows and jump["pagination"]["total"] == 4
         assert not heavy
+
+
+def test_rotated_tool_stubs_do_not_load_originals_for_pages_or_jumps(db, monkeypatch):
+    create_session(db, "root", "desktop")
+    append_messages_batch(db, "root", [
+        {"role": "user", "content": "question", "timestamp": 10.0},
+        {"role": "assistant", "content": "answer", "timestamp": 11.0},
+        *[{"role": "tool", "content": f"output {i} " + "y" * 50_000, "tool_call_id": f"call{i}",
+           "tool_name": "terminal", "timestamp": 12.0 + i} for i in range(8)],
+    ])
+    anchor = db._read_one("SELECT MIN(id) FROM messages")[0]
+    kept = [dict(row, content="[terminal output demoted at compaction]") for row in db._read_all(
+        "SELECT role, timestamp, message_uid, tool_call_id, tool_name FROM messages WHERE role = 'tool'")]
+    publish_compression_child(db, parent_session_id="root", child_session_id="tip", source="desktop",
+                              messages=kept, require_compression_lease=False)
+    with _observed(db, monkeypatch) as (_, heavy):
+        rows, more, _ = get_messages_page(db, "tip", view=TranscriptView.DISPLAY, limit=3,
+                                         include_ancestors=True, tool_preview_chars=40)
+        jump = get_session_messages_around(db, "tip", anchor, limit=2)
+        assert more and rows[-1]["content"].startswith("output 0 ")
+        assert jump["messages"] == rows[:2] and jump["pagination"]["total"] == 10
+        assert not heavy
+
+
+def test_latest_page_expands_past_empty_tip_without_loading_old_segments(db, monkeypatch):
+    for i in range(16):
+        create_session(db, f"s{i}", "desktop", parent_session_id=f"s{i-1}" if i else None)
+        if i < 15:
+            append_messages_batch(db, f"s{i}", [
+                {"role": "user", "content": f"{i}-{j}", "timestamp": 10.0 * i + j} for j in range(4)])
+            end_session(db, f"s{i}", "compression")
+
+    projected = []
+    with _observed(db, monkeypatch, projected=projected):
+        rows, more, _ = get_messages_page(db, "s15", view=TranscriptView.DISPLAY, limit=2,
+                                         include_ancestors=True, latest=True)
+    assert more and [r["content"] for r in rows] == ["14-2", "14-3"]
+    assert set(projected) == {"s14"}
 
 
 def test_cursor_and_resume_survive_a_thousand_rotations(db, monkeypatch):
