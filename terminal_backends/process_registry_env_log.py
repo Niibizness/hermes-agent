@@ -4,7 +4,8 @@ import re
 import time
 from typing import Any, NamedTuple
 
-_HEADER = re.compile(r"([0-9]{1,20}) ([0-9]{1,20}) (?:(run)|exit:([0-9]{0,9}))")
+_HEADER = re.compile(r"([0-9]{1,20}) ([0-9]{1,20}) (?:(run|more)|exit:([0-9]{0,9}))")
+_PAGE_BYTES = 64 * 1024
 
 
 class LogDelta(NamedTuple):
@@ -15,6 +16,7 @@ class LogDelta(NamedTuple):
     offset: int
     exit_code: int | None
     delta: str
+    more: bool = False
 
 
 def log_delta_command(quoted_log_path: str, offset: int, quoted_pid_path: str, quoted_exit_path: str) -> str:
@@ -31,12 +33,13 @@ def log_delta_command(quoted_log_path: str, offset: int, quoted_pid_path: str, q
 
     The status is taken BEFORE the size: the wrapper shell writes the exit file
     only after the command it wraps has returned, so once the wrapper is gone its
-    output is in the log, and the delta in that reply is the last of it.
+    output is in the log. A full page with unread bytes reports ``more`` instead
+    of the status so even an exited process drains through the final byte.
     The size is read before the tail and the tail cut at that same size, so a
     growing file never sends a byte twice; a file that shrank was rotated or
     truncated, so the offset drops to 0 and the reader starts over.
 
-    While the process runs, the window end is pulled back to a UTF-8 character
+    Except on the final page after exit, the window end is pulled back to a UTF-8 character
     boundary (the backend decodes each ``execute()`` result on its own, so a
     straddling multibyte char would become U+FFFD and break watch patterns at the
     seam): up to 3 trailing continuation bytes are held for the next poll and the
@@ -49,6 +52,7 @@ def log_delta_command(quoted_log_path: str, offset: int, quoted_pid_path: str, q
         f"S=$({{ wc -c < {quoted_log_path}; }} 2>/dev/null | tr -dc '0-9'); "
         f"S=${{S:-0}}; "
         f'if [ "$S" -lt "$O" ]; then O=0; fi; '
+        f'if [ "$S" -gt $((O+{_PAGE_BYTES})) ]; then S=$((O+{_PAGE_BYTES})); T=more; fi; '
         f'case "$T" in exit:*) ;; *) '
         # Scan back up to 3 continuation bytes (octal 200-277) to the lead byte; if
         # the lead's declared length (3xx=2, 34x-35x=3, 36x-37x=4) exceeds the bytes
@@ -77,9 +81,9 @@ def parse_log_delta_reply(raw: str) -> LogDelta | None:
     match = _HEADER.fullmatch(header.strip())
     if match is None:
         return None
-    size, offset, running, code = match.groups()
-    exit_code = None if running else int(code) if code else -1
-    return LogDelta(int(size), int(offset), exit_code, delta)
+    size, offset, status, code = match.groups()
+    exit_code = None if status else int(code) if code else -1
+    return LogDelta(int(size), int(offset), exit_code, delta, status == "more")
 
 
 def fallback_exit_code(env: Any, quoted_pid_path: str, quoted_exit_path: str) -> int | None:

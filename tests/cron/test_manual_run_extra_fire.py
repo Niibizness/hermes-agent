@@ -5,6 +5,7 @@ claim_dispatch -> mark_job_run), the same calls the cronjob tool, the dashboard 
 ticker make around the agent run.
 """
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -151,6 +152,40 @@ def test_run_at_or_after_the_due_slot_is_the_scheduled_fire(clock):
 
     done = get_job(job["id"])
     assert (done["state"], done["repeat"]["completed"]) == ("completed", 1)
+
+
+@pytest.mark.parametrize("repeat", [1, 3])
+def test_trigger_during_scheduled_run_restores_recomputed_interval(clock, repeat):
+    job = create_job("digest", "every 60m", name="digest", repeat=repeat)
+    clock["now"] += timedelta(hours=1)
+    claimed = claim_job_for_fire(job["id"], return_job=True)
+    assert isinstance(claimed, dict) and claim_dispatch(job["id"])
+    clock["now"] += timedelta(minutes=2)
+    trigger_job(job["id"], extra_prompt="include yesterday")
+    clock["now"] += timedelta(minutes=3)
+    assert mark_job_run(job["id"], success=True, expected_fire_owner=claimed["fire_claim"]["by"])
+
+    [queued] = get_due_jobs()
+    assert queued["manual_run_prompt"] == "include yesterday"
+    slot = (clock["now"] + timedelta(hours=1)).isoformat()
+    _fire(job["id"])
+    after = get_job(job["id"])
+    assert after["next_run_at"] == (slot if repeat > 1 else None)
+    assert after["state"] == ("scheduled" if repeat > 1 else "completed")
+    assert after["repeat"] == {"times": repeat, "completed": 1}
+    assert "manual_run_prompt" not in after
+
+
+def test_manual_run_before_second_dst_hour_keeps_reminder(clock):
+    zone = ZoneInfo("America/New_York")
+    clock["now"] = datetime(2026, 11, 1, 1, 45, tzinfo=zone, fold=0)
+    job = create_job("remind me", "in 30m", name="reminder")
+    slot = datetime(2026, 11, 1, 1, 15, tzinfo=zone, fold=1).isoformat()
+    save_jobs([dict(job, next_run_at=slot)])
+    _fire(job["id"], manual=True)
+    after = get_job(job["id"])
+    assert after["next_run_at"] == slot
+    assert after["repeat"]["completed"] == 0
 
 
 def test_trigger_landing_during_a_manual_run_survives_its_completion(clock):

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, List, Optional
 from agent.command_token_source import build_command_token_provider, materialize_probe_api_key
 from hermes_cli.providers import custom_provider_aliases, custom_provider_slug, get_label
+from hermes_cli.route_identity import normalize_route_base_url
 from utils import base_url_host_matches, same_base_url_origin
 
 # Log-record parity with the origin module.
@@ -42,13 +43,13 @@ def _save_discovered_models_to_config(
         if not isinstance(providers, list):
             return
 
-        norm_url = api_url.strip().rstrip("/").lower()
+        norm_url = _norm_url(api_url)
         changed = False
         for entry in providers:
             if not isinstance(entry, dict):
                 continue
             entry_url = (entry.get("base_url", "") or entry.get("url", "")).strip()
-            if entry_url.rstrip("/").lower() != norm_url or _entry_api_mode(entry) != api_mode:
+            if _norm_url(entry_url) != norm_url or _entry_api_mode(entry) != api_mode:
                 continue
             if headers is not None and _extra_headers_from_config(entry) != headers:
                 continue
@@ -662,11 +663,11 @@ def _extend_unique(target: list, items) -> None:
 
 
 def _norm_url(url: Any) -> str:
-    # Effective base URLs of every built-in row we emit (normalized lower+rstrip). Section 4 uses this to
+    # Effective base URLs of every built-in row we emit. Section 4 uses this to
     # hide ``custom_providers`` entries that point at the same endpoint as a built-in (e.g. a user-defined
     # "my-dashscope" on https://coding-intl.dashscope.aliyuncs.com/v1 collides with the built-in
     # alibaba-coding-plan row when DASHSCOPE_API_KEY is present). Fixes #16970.
-    return str(url or "").strip().rstrip("/").lower()
+    return normalize_route_base_url(str(url or "").strip())
 
 
 def _entry_base_url(entry: dict, keys: tuple = ("base_url", "url", "api")) -> str:
@@ -843,7 +844,7 @@ class _PickerBuild:
 
     @property
     def current_base_url_norm(self) -> str:
-        return self.current_base_url.rstrip("/").lower()
+        return _norm_url(self.current_base_url)
 
     @property
     def resolved_fast_custom_probe(self) -> bool:
@@ -1263,7 +1264,7 @@ def _lap_custom_provider_rows(b: _PickerBuild, custom_providers: list) -> None:
         entry_extra_headers = _extra_headers_from_config(entry)
         prefix = _display_prefix(raw_name)
         provider_key = str(entry.get("provider_key") or "").strip()
-        group_key = (api_url, cred_identity, api_mode, tuple(sorted(entry_extra_headers.items())), prefix.lower())
+        group_key = (_norm_url(api_url), cred_identity, api_mode, tuple(sorted(entry_extra_headers.items())), prefix.lower())
         display_name = prefix or raw_name
         grp = groups.setdefault(group_key, {
             "slug": custom_provider_slug(display_name, provider_key), "name": display_name,

@@ -89,6 +89,31 @@ class TestEnvPollerIncrementalRead:
             assert (n - size) == 0 if complete else 0 < (n - size) <= 3
 
 
+    @pytest.mark.skipif(not shutil.which("sh"), reason="needs a POSIX sh")
+    def test_exited_burst_drains_bounded_utf8_pages_before_completion(self, tmp_path, registry, monkeypatch):
+        body = "x" * 65535 + "🚀" + "y" * 70000 + "done"
+        (tmp_path / "log").write_bytes(body.encode())
+        (tmp_path / "exit").write_bytes(b"7")
+        (tmp_path / "pid").write_bytes(b"99999999")
+        session = _make_session()
+        pages = []
+
+        class Shell:
+            def execute(self, command, **kwargs):
+                assert len(pages) < 5, "poller did not finish draining the log"
+                result = subprocess.run(["sh", "-c", command], cwd=tmp_path, capture_output=True, timeout=30)
+                raw = result.stdout
+                pages.append(raw.partition(b"\n")[2])
+                return {"output": raw.decode("utf-8")}
+
+        monkeypatch.setattr("terminal_backends.process_registry.time.sleep", lambda _: None)
+        monkeypatch.setattr(registry, "_move_to_finished", lambda *_: None)
+        registry._env_poller_loop(session, Shell(), "log", "pid", "exit")
+        assert session.exit_code == 7
+        assert b"".join(pages) == body.encode()
+        assert all(0 < len(page) <= 65536 for page in pages)
+        assert session.output_buffer.endswith("done")
+
     def test_delta_is_appended_not_replaced(self, registry):
         session = _make_session(sid="proc_append", output="already here ")
         session.exited = False

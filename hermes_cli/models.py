@@ -2583,7 +2583,7 @@ def cached_fetch_api_models(
         from agent.command_token_source import materialize_probe_api_key
         return fetch_api_models(materialize_probe_api_key(api_key), base_url, timeout=timeout, api_mode=api_mode, headers=headers)
 
-    normalized_url = str(base_url or "").strip().rstrip("/").lower()
+    normalized_url = normalize_route_base_url(str(base_url or "").strip())
     if not normalized_url:  # nothing to key the cache on
         return None if cache_only else _chat_catalog_rows(_live())
 

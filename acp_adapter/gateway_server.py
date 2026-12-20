@@ -480,6 +480,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             raise GatewayClientError("not_found")
         admission_id = self._admissions.get(session_id)
         if admission_id is None:
+            # A newer queued prompt can finish before the one still executing.
+            admission_id = next((aid for sid, aid in reversed(self._inflight) if sid == session_id), None)
+        if admission_id is None:
             if session_id in self._submitting:
                 self._pending_cancels.add(session_id)
             return

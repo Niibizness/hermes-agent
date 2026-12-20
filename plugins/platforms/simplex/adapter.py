@@ -14,6 +14,7 @@ the daemon reports received-attachment paths relative to it, so they are joined 
 import asyncio
 import base64
 import contextlib
+import io
 import json
 import logging
 import ntpath
@@ -21,6 +22,8 @@ import os
 import posixpath
 import random
 import re
+import subprocess
+import tempfile
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone, UTC
@@ -152,6 +155,19 @@ def _file_transfer_details(resp: dict) -> tuple[Optional[int], Optional[str], st
     return file_id, file_path, str(item_file.get("fileName") or transfer.get("fileName") or "")
 
 
+def _pending_send_key(resp: dict) -> Optional[str]:
+    """A /_send acknowledgement can precede the daemon reading the file for XFTP."""
+    items = resp.get("chatItems") or [resp]
+    item = _as_dict(items[0] if isinstance(items, list) else items)
+    info = _as_dict(_as_dict(item.get("chatItem")).get("file"))
+    status = info.get("fileStatus")
+    if isinstance(status, dict):
+        status = status.get("type")
+    if info.get("fileId") is None or status in ("sndComplete", "sndCancelled", "sndError"):
+        return None
+    return _file_key(item, info["fileId"])
+
+
 def _file_needs_deferral(file_info: dict, file_path: Optional[str], *, from_completion: bool) -> bool:
     """True when an inbound XFTP file is still downloading (missing path, incomplete status,
     or an absolute pre-populated path whose bytes have not landed on disk yet)."""
@@ -208,6 +224,7 @@ class SimplexAdapter(BasePlatformAdapter):
         self._pending_corr_ids: set = set()  # cosmetic echo filter: corrIds we minted, bounded
         self._max_pending_corr = 200
         self._pending_file_transfers: OrderedDict[str, dict] = OrderedDict()  # awaiting rcvFileComplete
+        self._outgoing_images: dict[str, contextlib.ExitStack] = {}
         self._max_pending_files = 200
         self._pending_file_timeouts: dict[str, asyncio.Task] = {}
         self._requested_files: OrderedDict[str, None] = OrderedDict()
@@ -276,6 +293,9 @@ class SimplexAdapter(BasePlatformAdapter):
         self._pending_responses.clear()
         self._pending_file_timeouts.clear()
         self._pending_file_transfers.clear()
+        for cleanup in self._outgoing_images.values():
+            cleanup.close()
+        self._outgoing_images.clear()
         self._requested_files.clear()
         self._timed_out_file_ids.clear()
         self._mark_disconnected()
@@ -502,7 +522,14 @@ class SimplexAdapter(BasePlatformAdapter):
         logger.info("SimpleX: file %s received, delivering", file_id)
         await self._safe_handle_chat_item(item, "SimpleX: error processing deferred file message")
 
+    async def _on_send_finished(self, resp: dict) -> None:
+        item = _as_dict(resp.get("chatItem"))
+        file_id, _, _ = _file_transfer_details(resp)
+        if file_id is not None and (cleanup := self._outgoing_images.pop(_file_key(item, file_id), None)):
+            cleanup.close()
+
     _EVENT_HANDLERS = {
+        "sndFileComplete": _on_send_finished, "sndFileCancelled": _on_send_finished, "sndFileError": _on_send_finished,
         "contactRequest": _on_contact_request, "rcvFileDescrReady": _on_rcv_file_descr_ready,
         "newChatItems": _on_new_chat_items, "newChatItem": _on_new_chat_item, "rcvFileComplete": _on_rcv_file_complete,
     }
@@ -691,7 +718,7 @@ class SimplexAdapter(BasePlatformAdapter):
     async def _send_items(self, chat_id: str, items: list, error: str) -> SendResult:
         """Send a structured ``/_send`` payload and await the reply."""
         result = await self._send_command(_send_cmd(chat_id, items))
-        return SendResult(success=True) if result is not None else SendResult(success=False, error=error)
+        return SendResult(success=True, raw_response=result) if result is not None else SendResult(success=False, error=error)
 
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
@@ -752,19 +779,27 @@ class SimplexAdapter(BasePlatformAdapter):
         """Ensure *file_path* is PNG/JPEG and return ``(png_path, thumb_data_uri)``. SimpleX clients
         can't show WebP etc. inline, so convert to PNG when needed and build a 128px JPEG thumbnail for
         the ``image`` field. Uses Pillow when available, else ImageMagick ``convert``."""
-        import subprocess
-        import tempfile
-        p = Path(file_path)
-        needs_png = p.suffix.lower() not in (".png", ".jpg", ".jpeg")
-        png_path = str(p.with_suffix(".png")) if needs_png else file_path
+        if Path(file_path).suffix.lower() in (".png", ".jpg", ".jpeg"):
+            return file_path, SimplexAdapter._image_thumbnail(file_path, file_path)
+        # The daemon needs the same shared directory as the source through the transfer.
+        with tempfile.NamedTemporaryFile(dir=Path(file_path).parent, suffix=".png", delete=False) as tmp:
+            png_path = tmp.name
+        try:
+            return png_path, SimplexAdapter._image_thumbnail(file_path, png_path)
+        except BaseException:
+            Path(png_path).unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _image_thumbnail(file_path: str, png_path: str) -> str:
+        needs_png = png_path != file_path
         thumb_uri = ""
         try:
             from PIL import Image
-            import io
-            img = Image.open(file_path)
-            if needs_png:
-                img.save(png_path, "PNG")
-            thumb = img.copy()
+            with Image.open(file_path) as img:
+                if needs_png:
+                    img.save(png_path, "PNG")
+                thumb = img.copy()
             thumb.thumbnail((128, 128))
             if thumb.mode not in ("RGB", "L"):
                 if thumb.mode in ("RGBA", "LA", "P"):
@@ -778,20 +813,19 @@ class SimplexAdapter(BasePlatformAdapter):
             thumb.save(buf, "JPEG", quality=70)
             thumb_uri = _THUMB_URI_PREFIX + base64.b64encode(buf.getvalue()).decode()
         except ImportError:
-            try:
-                if needs_png:
-                    subprocess.run(["convert", file_path, png_path],
-                                   check=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
-                with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
-                    tmp_path = tmp.name
-                subprocess.run(["convert", file_path, "-resize", "128x128", "-quality", "70", tmp_path],
+            if needs_png:
+                # Only the first frame: ImageMagick otherwise writes numbered siblings for GIFs.
+                subprocess.run(["convert", file_path + "[0]", png_path],
                                check=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
-                with open(tmp_path, "rb") as f:
-                    thumb_uri = _THUMB_URI_PREFIX + base64.b64encode(f.read()).decode()
-                os.remove(tmp_path)
+                if not Path(png_path).stat().st_size:
+                    raise OSError("ImageMagick produced no PNG")
+            try:
+                result = subprocess.run(["convert", png_path, "-resize", "128x128", "-quality", "70", "jpeg:-"],
+                                        check=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+                thumb_uri = _THUMB_URI_PREFIX + base64.b64encode(result.stdout).decode()
             except (FileNotFoundError, subprocess.SubprocessError) as exc:
                 logger.warning("SimpleX: image conversion unavailable: %s", exc)
-        return png_path, thumb_uri
+        return thumb_uri
 
     async def send_image(self, chat_id: str, image_url: str, caption: Optional[str] = None, **kwargs) -> SendResult:
         """Send an image. Supports ``file://`` URLs and ``http(s)://`` URLs."""
@@ -810,9 +844,14 @@ class SimplexAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.warning("SimpleX: failed to prepare image: %s", exc)
             return SendResult(success=False, error=f"Failed to prepare image: {exc}")
-        # /_send addresses by numeric ID; /f only accepts display names.
-        item = {"filePath": png_path, "msgContent": {"type": "image", "image": thumb_uri, "text": caption or ""}}
-        return await self._send_items(chat_id, [item], "Failed to send image")
+        with contextlib.ExitStack() as cleanup:
+            if png_path != file_path:
+                cleanup.callback(Path(png_path).unlink, missing_ok=True)
+            item = {"filePath": png_path, "msgContent": {"type": "image", "image": thumb_uri, "text": caption or ""}}
+            result = await self._send_items(chat_id, [item], "Failed to send image")
+            if png_path != file_path and result.success and (key := _pending_send_key(_as_dict(result.raw_response))):
+                self._outgoing_images[key] = cleanup.pop_all()
+            return result
 
     async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None,
                               reply_to: Optional[str] = None, **kwargs) -> SendResult:

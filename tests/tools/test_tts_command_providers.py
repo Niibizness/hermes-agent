@@ -18,6 +18,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -377,6 +378,37 @@ class TestRenderCommandTtsTemplate:
 # ---------------------------------------------------------------------------
 
 class TestRunCommandTts:
+    @staticmethod
+    def _run_chunks(monkeypatch, stdout, stderr):
+        def stream(chunks):
+            return SimpleNamespace(encoding="utf-8", buffer=SimpleNamespace(read1=lambda _: next(chunks, b"")))
+
+        proc = SimpleNamespace(pid=4242, returncode=0, poll=lambda: 0, wait=lambda timeout: 0,
+                               stdout=stream(stdout), stderr=stream(stderr))
+        monkeypatch.setattr("speech.command_provider.spawn_owned", lambda *a, **kw: proc)
+        monkeypatch.setattr("speech.command_provider.release_process_group_once_empty", lambda *a, **kw: None)
+        return _run_command_tts("stub", timeout=10)
+
+    def test_pipe_reads_keep_split_unicode_and_flush_each_stream(self, monkeypatch):
+        result = self._run_chunks(monkeypatch, iter([b"a\xf0", b"\x9f", b"\x9a\x80b"]),
+                                  iter([b"\xc3", b"\xa9\xe2"]))
+        assert result.stdout == "a🚀b"
+        assert result.stderr == "é\ufffd"
+
+    def test_chatty_provider_drains_both_streams_with_bounded_capture(self, monkeypatch, tmp_path):
+        from speech.transcription.command import _read_command_stt_output
+
+        stdout = iter([b"x" * 65536] * 100 + [b"end"])
+        stderr = iter([b"y" * 65536] * 100 + [b"last diagnostic"])
+        result = self._run_chunks(monkeypatch, stdout, stderr)
+        assert list(stdout) == list(stderr) == []
+        assert len(result.stderr) <= 65536 and result.stderr.endswith("last diagnostic")
+        assert len(result.stdout) < 5_000_000
+        transcript = tmp_path / "transcript.txt"
+        with pytest.raises(RuntimeError, match="too large"):
+            _read_command_stt_output(transcript, result.stdout, "txt")
+        transcript.write_text("complete transcript", encoding="utf-8")
+        assert _read_command_stt_output(transcript, result.stdout, "txt") == "complete transcript"
 
 
     def test_silent_after_progress_still_times_out_with_stderr(self, tmp_path):

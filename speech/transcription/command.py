@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 
 from agent.model_metadata import CHARS_PER_TOKEN
 from speech.command_provider import (
+    MAX_TRANSCRIPT_CHARS,
     _command_output_format, _command_timeout, _is_command_provider_config as _is_command_stt_provider_config,
     _named_provider_config, _resolve_command_config, command_env_passthrough as _command_stt_env_passthrough,
     command_failure_detail, render_command_template as _render_command_stt_template,
@@ -60,10 +61,15 @@ _get_command_stt_output_format = partial(_command_output_format, formats=COMMAND
 
 def _read_command_stt_output(output_path: Path, stdout: str, fmt: str) -> str:
     """Transcript: non-empty output file > non-empty stdout (curl one-liners) > RuntimeError. JSON is returned raw."""
-    content = (output_path.read_text(encoding="utf-8-sig", errors="replace").strip()
-               if output_path.exists() else "")
-    if content or (stdout or "").strip():
-        return content or stdout.strip()
+    content = ""
+    if output_path.exists():
+        with output_path.open(encoding="utf-8-sig", errors="replace") as source:
+            content = source.read(MAX_TRANSCRIPT_CHARS + 1)
+    text = content if len(content) > MAX_TRANSCRIPT_CHARS or content.strip() else stdout or ""
+    if len(text) > MAX_TRANSCRIPT_CHARS:
+        raise RuntimeError(f"Command STT transcript too large (limit {MAX_TRANSCRIPT_CHARS} characters)")
+    if transcript := text.strip():
+        return transcript
     raise RuntimeError(f"Command STT provider wrote no output file at {output_path} and produced no stdout")
 
 

@@ -37,7 +37,7 @@ from hermes_cli._early_recovery import (
     write_durable_text,
 )
 from hermes_cli.update_cmd_common import _record_stop
-from hermes_cli.update_cmd_stash import _clear_pending_autostash
+from hermes_cli.update_cmd_stash import _check_ignored_collisions, _clear_pending_autostash
 from hermes_cli.update_custody import run_git
 
 logger = logging.getLogger("hermes_cli.update_cmd")
@@ -275,6 +275,7 @@ def arm_commit_point(git_cmd, root: Path, expected_sha: str, **move) -> str | No
     if refused := claim_commit_gate_or_refuse():
         return refused
     try:
+        _check_ignored_collisions(git_cmd, root, move["target"])
         arm_commit_obligations(root, expected_sha)
         arm_tree_move(git_cmd, root, **move)
     except OSError as exc:

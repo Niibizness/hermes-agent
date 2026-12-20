@@ -17,6 +17,8 @@ import struct
 import subprocess
 import tempfile
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -224,9 +226,18 @@ def _remove_quietly(path: Optional[str]) -> None:
             pass
 
 
-def _wav_sidecar_path(output_path: str) -> str:
-    """Path a WAV-native engine writes to before conversion to *output_path*'s format."""
-    return output_path if output_path.endswith(".wav") else output_path.rsplit(".", 1)[0] + ".wav"
+@contextmanager
+def _wav_sidecar_path(output_path: str) -> Iterator[str]:
+    """Keep the intermediate on the output volume for the no-ffmpeg rename."""
+    if output_path.lower().endswith(".wav"):
+        yield output_path
+        return
+    with tempfile.NamedTemporaryFile(dir=Path(output_path).parent, suffix=".wav", delete=False) as tmp:
+        wav_path = tmp.name
+    try:
+        yield wav_path
+    finally:
+        _remove_quietly(wav_path)
 
 
 def _finalize_wav_output(wav_path: str, output_path: str) -> str:
@@ -240,7 +251,6 @@ def _finalize_wav_output(wav_path: str, output_path: str) -> str:
         return output_path
     _ffmpeg_run(ffmpeg, ["-i", wav_path, "-y", "-loglevel", "error", output_path],
                 check=True, capture=False)
-    _remove_quietly(wav_path)
     return output_path
 
 

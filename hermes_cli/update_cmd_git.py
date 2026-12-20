@@ -445,7 +445,8 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: 
         if refused:
             raise subprocess.CalledProcessError(1, "merge", stderr=refused)  # no marker, no move
         with (checkout_move or _no_move)(upstream):
-            run_git(git_cmd, ["merge", "--ff-only", upstream], cwd=cwd, check=True, **_no_prompt_git_kwargs())
+            run_git(git_cmd, ["merge", "--ff-only", "--no-overwrite-ignore", upstream],
+                    cwd=cwd, check=True, **_no_prompt_git_kwargs())
     except (OSError, subprocess.SubprocessError) as exc:  # CustodyRefused is an OSError; a timeout too
         if refused or _commit.settle_failed_tree_move(cwd):
             # Back at ``pre``; that is still new code when the origin pull moved first, and disarm

@@ -12,8 +12,9 @@ the idle-timeout process runner and the generic ``<section>.providers.<name>`` r
 
 from __future__ import annotations
 
+import codecs
+import io
 import os
-import queue
 import re
 import shlex
 import shutil
@@ -192,6 +193,24 @@ def provider_popen_group_kwargs(os_name: str) -> dict[str, Any]:
     return {}
 
 
+_DIAGNOSTIC_CHARS = 64 * 1024
+MAX_TRANSCRIPT_CHARS = 4 * 1024 * 1024
+
+
+def _command_chunks(stream: Any):
+    """read1 returns promptly for progress messages, even before a newline."""
+    read1 = getattr(getattr(stream, "buffer", None), "read1", None)
+    if read1 is None:
+        while chunk := stream.read(65536):
+            yield chunk
+        return
+    decoder = codecs.getincrementaldecoder(getattr(stream, "encoding", None) or "utf-8")(errors="replace")
+    while raw := read1(65536):
+        yield decoder.decode(raw)
+    if tail := decoder.decode(b"", final=True):
+        yield tail
+
+
 def run_command_provider(
     command: str, timeout: float, env_passthrough: Optional[list] = None,
 ) -> subprocess.CompletedProcess:
@@ -221,42 +240,36 @@ def run_command_provider(
     proc = spawn_owned(command, purpose="tts-command", shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,  # noqa: S604 -- user-configured command provider; placeholders are shell-quoted when rendered
                        text=True, encoding="utf-8", errors="replace", env=delegated_child_subprocess_env(scrubbed),
                        stdin=subprocess.DEVNULL, **group)
-    output_queue: queue.Queue[tuple[str, Optional[str]]] = queue.Queue()
-    chunks: dict[str, list[str]] = {"stdout": [], "stderr": []}
+    # Drain directly into bounded storage. Even a fast producer cannot build a queue
+    # behind the watchdog. One excess character distinguishes overflow from an exact fit.
+    transcript = io.StringIO()
+    diagnostics = {"stdout": "", "stderr": ""}
+    changed = threading.Condition()
     open_streams = {"stdout", "stderr"}
+    deadline = time.monotonic() + timeout
 
     def read_stream(name: str, stream: Any) -> None:
-        encoding = getattr(stream, "encoding", None) or "utf-8"
-        read1 = getattr(getattr(stream, "buffer", None), "read1", None)
+        nonlocal deadline
         try:
-            while True:
-                chunk = stream.read(65536) if read1 is None else read1(65536).decode(encoding, errors="replace")
-                if not chunk:
-                    break
-                output_queue.put((name, chunk))
+            for chunk in _command_chunks(stream):
+                with changed:
+                    deadline = time.monotonic() + timeout
+                    diagnostics[name] = (diagnostics[name] + chunk)[-_DIAGNOSTIC_CHARS:]
+                    if name == "stdout" and transcript.tell() <= MAX_TRANSCRIPT_CHARS:
+                        transcript.write(chunk[:MAX_TRANSCRIPT_CHARS + 1 - transcript.tell()])
         finally:
-            output_queue.put((name, None))
+            with changed:
+                open_streams.discard(name)
+                changed.notify()
 
     readers = [threading.Thread(target=read_stream, args=(name, stream), daemon=True)
                for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr))]
     for reader in readers:
         reader.start()
-    deadline = time.monotonic() + timeout
-    timed_out = False
-    while open_streams:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            timed_out = True
-            break
-        try:
-            name, chunk = output_queue.get(timeout=min(0.05, remaining))
-        except queue.Empty:
-            continue
-        if chunk is None:
-            open_streams.discard(name)
-            continue
-        chunks[name].append(chunk)
-        deadline = time.monotonic() + timeout
+    with changed:
+        while open_streams and (remaining := deadline - time.monotonic()) > 0:
+            changed.wait(timeout=remaining)
+        timed_out = bool(open_streams)
     if not timed_out:
         try:
             proc.wait(timeout=max(0.0, deadline - time.monotonic()))
@@ -266,19 +279,15 @@ def run_command_provider(
         terminate_command_process_tree(proc)
         for reader in readers:
             reader.join(timeout=0.5)
-        while not output_queue.empty():
-            name, chunk = output_queue.get_nowait()
-            if chunk:
-                chunks[name].append(chunk)
     if proc.poll() is not None:
         release_process_group_once_empty(proc.pid, proc=proc)  # a tree we failed to stop stays covered
-    stdout, stderr = "".join(chunks["stdout"]), "".join(chunks["stderr"])
+    stdout, stderr = diagnostics["stdout"], diagnostics["stderr"]
     if timed_out:
         raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr) from (
             subprocess.TimeoutExpired(command, timeout))
     if proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, command, output=stdout, stderr=stderr)
-    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+    return subprocess.CompletedProcess(command, proc.returncode, transcript.getvalue(), stderr)
 
 
 # ---- Generic ``<section>.providers.<name>`` config layer (TTS and STT share it) ----

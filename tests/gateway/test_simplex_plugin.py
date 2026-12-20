@@ -12,6 +12,9 @@ import base64
 import io
 import json
 import posixpath
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -199,6 +202,60 @@ def test_prepare_image_flattens_jpeg_incompatible_modes(tmp_path, mode, color):
     with Image.open(io.BytesIO(base64.b64decode(encoded))) as thumbnail:
         assert thumbnail.mode == "RGB"
         assert thumbnail.size == (128, 64)
+
+
+def test_image_conversion_keeps_sibling_and_cleans_up_after_send(tmp_path):
+    from PIL import Image
+
+    adapter = _adapter_with_ws()
+    source = tmp_path / "photo.gif"
+    Image.new("RGB", (4, 4), "red").save(source)
+    sibling = tmp_path / "photo.png"
+    sibling.write_bytes(b"unrelated")
+    sent = []
+
+    async def send_items(chat, items, error):
+        path = Path(items[0]["filePath"])
+        sent.append(path)
+        assert path.read_bytes().startswith(b"\x89PNG")
+        assert sibling.read_bytes() == b"unrelated"
+        return _simplex.SendResult(success=True)
+
+    adapter._send_items = send_items
+    result = asyncio.run(adapter.send_image_file("contact-42", str(source)))
+    assert result.success and not sent[0].exists()
+    assert sibling.read_bytes() == b"unrelated"
+
+
+def test_image_survives_daemon_ack_until_xftp_completion(tmp_path):
+    from PIL import Image
+
+    adapter = _adapter_with_ws()
+    source = tmp_path / "photo.gif"
+    Image.new("RGB", (4, 4), "red").save(source)
+    item = {"chatInfo": {"type": "direct", "contact": {"contactId": 42}},
+            "chatItem": {"file": {"fileId": 7, "fileStatus": {"type": "sndStored"}}}}
+    adapter._send_command = AsyncMock(return_value={"type": "newChatItems", "chatItems": [item]})
+    result = asyncio.run(adapter.send_image_file("42", str(source)))
+    assert result.success
+    [png] = tmp_path.glob("*.png")
+    assert png.read_bytes().startswith(b"\x89PNG")
+    asyncio.run(adapter._handle_event({"type": "sndFileComplete", "chatItem": item}))
+    assert not png.exists()
+
+
+def test_failed_imagemagick_conversion_never_sends_sibling(tmp_path, monkeypatch):
+    adapter = _adapter_with_ws()
+    source = tmp_path / "photo.webp"
+    source.write_bytes(b"broken")
+    (tmp_path / "photo.png").write_bytes(b"unrelated")
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    monkeypatch.setattr(subprocess, "run", MagicMock(side_effect=subprocess.CalledProcessError(1, "convert")))
+    adapter._send_items = AsyncMock()
+    result = asyncio.run(adapter.send_image_file("contact-42", str(source)))
+    assert not result.success
+    adapter._send_items.assert_not_awaited()
+    assert list(tmp_path.glob("*.png")) == [tmp_path / "photo.png"]
 
 
 @pytest.mark.asyncio

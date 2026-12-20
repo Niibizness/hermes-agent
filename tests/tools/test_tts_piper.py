@@ -94,6 +94,30 @@ def _reset_piper_cache():
 
 
 class TestGeneratePiperTts:
+    def test_failed_conversion_cleans_only_temporary_wav(self, tmp_path, monkeypatch):
+        model = self._prepare_voice_files(tmp_path)
+        monkeypatch.setattr(tts_tool, "_import_piper", lambda: _StubPiperVoice)
+        monkeypatch.setattr("speech.synthesis.delivery.shutil.which", lambda _: "ffmpeg")
+        monkeypatch.setattr("speech.synthesis.delivery._ffmpeg_run", MagicMock(side_effect=OSError("conversion failed")))
+        sibling = tmp_path / "notes.wav"
+        sibling.write_bytes(b"recording")
+        with pytest.raises(OSError, match="conversion failed"):
+            tts_tool._generate_piper_tts("hello", str(tmp_path / "notes.mp3"), {"piper": {"voice": str(model)}})
+        assert list(tmp_path.glob("*.wav")) == [sibling]
+        assert sibling.read_bytes() == b"recording"
+
+    def test_mp3_preserves_existing_wav(self, tmp_path, monkeypatch):
+        model = self._prepare_voice_files(tmp_path)
+        monkeypatch.setattr(tts_tool, "_import_piper", lambda: _StubPiperVoice)
+        monkeypatch.setattr("speech.synthesis.delivery.shutil.which", lambda _: None)
+        sibling = tmp_path / "notes.wav"
+        sibling.write_bytes(b"original recording")
+        out = tmp_path / "notes.mp3"
+        tts_tool._generate_piper_tts("hello", str(out), {"piper": {"voice": str(model)}})
+        assert out.read_bytes().startswith(b"RIFF")
+        assert sibling.read_bytes() == b"original recording"
+        assert list(tmp_path.glob("*.wav")) == [sibling]
+
     def _prepare_voice_files(self, tmp_path, voice=DEFAULT_PIPER_VOICE):
         model = tmp_path / f"{voice}.onnx"
         model.write_bytes(b"model")

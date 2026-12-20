@@ -24,6 +24,30 @@ from tests.waiting import wait_until
 
 
 class TestCachedFetchApiModels:
+    @pytest.mark.parametrize("other", ["teama/v1?org=A", "TeamA/v1?org=a"])
+    def test_case_sensitive_endpoints_keep_separate_rows_and_caches(self, monkeypatch, other):
+        from hermes_cli import models
+        from hermes_cli.model_switch_providers import _PickerBuild, _lap_user_provider_rows
+
+        first = "https://gw.example.com/TeamA/v1?org=A"
+        second = "https://gw.example.com/" + other
+        build = _PickerBuild(current_provider="custom", current_base_url=second, current_model="",
+                             max_models=None, for_picker=True, force_fresh_nous_tier=False,
+                             probe_custom_providers=False, probe_current_custom_provider=False,
+                             refresh=False, excluded=set(), curated={})
+        _lap_user_provider_rows(build, {
+            key: {"base_url": url, "models": [key], "discover_models": False}
+            for key, url in (("first", first), ("second", second))})
+        assert [(row["api_url"], row["models"], row["is_current"]) for row in build.results] == [
+            (first, ["first"], False), (second, ["second"], True)]
+
+        cache = {}
+        monkeypatch.setattr(models, "_load_provider_models_cache", lambda: cache)
+        monkeypatch.setattr(models, "_save_provider_models_cache", cache.update)
+        assert models.cached_fetch_api_models("key", first, fetch_models=lambda: ["one"]) == ["one"]
+        assert models.cached_fetch_api_models("key", second, fetch_models=lambda: ["two"]) == ["two"]
+        assert models.cached_fetch_api_models("key", first, cache_only=True) == ["one"]
+
     def _entry(self, models, age_seconds, fp="fp"):
         return {"fp": fp, "at": time.time() - age_seconds, "models": list(models)}
 

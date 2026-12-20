@@ -23,6 +23,18 @@ def _isolated_hermes_home(tmp_path):
         yield tmp_path
 
 
+@pytest.mark.parametrize("key", ["model.api_base", "api_base"])
+def test_setting_api_base_replaces_existing_canonical_url(key, _isolated_hermes_home):
+    path = _isolated_hermes_home / "config.yaml"
+    path.write_text("model:\n  default: example\n  base_url: https://old.test/v1\n  api_base: https://legacy.test/v1\n",
+                    encoding="utf-8")
+    set_config_value(key, "https://new.test/v1")
+    saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert saved["model"]["base_url"] == "https://new.test/v1"
+    assert saved["model"]["default"] == "example"
+    assert "api_base" not in saved and "api_base" not in saved["model"]
+
+
 def _read_env(tmp_path):
     return (tmp_path / ".env").read_text()
 

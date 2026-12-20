@@ -33,6 +33,26 @@ async def settle(agent, task, outcome):
     return await asyncio.wait_for(task, 2)
 
 
+def test_cancel_after_queued_prompt_settles_reaches_running_prompt():
+    async def exercise():
+        agent = agent_with_queued_prompt()
+        first = await queued(agent)
+        agent._gateway.rpc.return_value = {"admission_id": "second"}
+        second = asyncio.create_task(agent.prompt([TextContentBlock(type="text", text="again")], "s"))
+        await asyncio.sleep(0)
+        await agent.cancel("s")
+        await agent._project({"session_id": "s", "type": "message.complete", "admission_id": "second",
+                              "payload": {"outcome": "cancelled", "text": ""}})
+        assert (await asyncio.wait_for(second, 2)).stop_reason == "cancelled"
+        await agent.cancel("s")
+        cancelled = [call.kwargs["admission_id"] for call in agent._gateway.rpc.await_args_list
+                     if call.args[0] == "prompt.cancel"]
+        assert cancelled == ["second", "ours"]
+        assert (await settle(agent, first, "cancelled")).stop_reason == "cancelled"
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.asyncio
 async def test_cancel_targets_queued_acp_admission_not_the_running_generation():
     agent = agent_with_queued_prompt()

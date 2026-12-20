@@ -60,20 +60,20 @@ def _run_helper(cmd: list, timeout: int) -> subprocess.CompletedProcess:
 # --- NeuTTS (subprocess via speech/synthesis/neutts_synth.py so the ~500MB model exits after use) ---
 def _generate_neutts(text: str, output_path: str, tts_config: dict[str, Any]) -> str:
     neutts_config = tts_config.get("neutts") or {}
-    wav_path = _wav_sidecar_path(output_path)
-    cmd = [
-        sys.executable, str(Path(__file__).parent / "neutts_synth.py"),
-        "--text", text,
-        "--out", wav_path,
-        "--ref-audio", neutts_config.get("ref_audio", "") or str(_NEUTTS_SAMPLES / "jo.wav"),
-        "--ref-text", neutts_config.get("ref_text", "") or str(_NEUTTS_SAMPLES / "jo.txt"),
-        "--model", neutts_config.get("model", "neuphonic/neutts-air-q4-gguf"),
-        "--device", neutts_config.get("device", "cpu")]
-    result = _run_helper(cmd, 120)
-    if result.returncode != 0:  # the synth script reports success lines as "OK:" on stderr too
-        error_lines = [l for l in result.stderr.strip().splitlines() if not l.startswith("OK:")]
-        raise RuntimeError(f"NeuTTS synthesis failed: {chr(10).join(error_lines) or 'unknown error'}")
-    return _finalize_wav_output(wav_path, output_path)
+    with _wav_sidecar_path(output_path) as wav_path:
+        cmd = [
+            sys.executable, str(Path(__file__).parent / "neutts_synth.py"),
+            "--text", text,
+            "--out", wav_path,
+            "--ref-audio", neutts_config.get("ref_audio", "") or str(_NEUTTS_SAMPLES / "jo.wav"),
+            "--ref-text", neutts_config.get("ref_text", "") or str(_NEUTTS_SAMPLES / "jo.txt"),
+            "--model", neutts_config.get("model", "neuphonic/neutts-air-q4-gguf"),
+            "--device", neutts_config.get("device", "cpu")]
+        result = _run_helper(cmd, 120)
+        if result.returncode != 0:  # the synth script reports success lines as "OK:" on stderr too
+            error_lines = [l for l in result.stderr.strip().splitlines() if not l.startswith("OK:")]
+            raise RuntimeError(f"NeuTTS synthesis failed: {chr(10).join(error_lines) or 'unknown error'}")
+        return _finalize_wav_output(wav_path, output_path)
 
 
 # --- Piper (local neural VITS, 44 languages) ---
@@ -159,13 +159,13 @@ def _generate_piper_tts(text: str, output_path: str, tts_config: dict[str, Any])
                 speaker_id=speaker_id)
         except ImportError:
             logger.warning("[Piper] SynthesisConfig not available in this piper-tts version — advanced knobs ignored")
-    wav_path = _wav_sidecar_path(output_path)
-    with wave.open(wav_path, "wb") as wav_file:
-        if syn_config is not None:
-            voice.synthesize_wav(text, wav_file, syn_config=syn_config)
-        else:
-            voice.synthesize_wav(text, wav_file)
-    return _finalize_wav_output(wav_path, output_path)
+    with _wav_sidecar_path(output_path) as wav_path:
+        with wave.open(wav_path, "wb") as wav_file:
+            if syn_config is not None:
+                voice.synthesize_wav(text, wav_file, syn_config=syn_config)
+            else:
+                voice.synthesize_wav(text, wav_file)
+        return _finalize_wav_output(wav_path, output_path)
 
 
 # --- KittenTTS (local ONNX, 25-80MB models, CPU only) ---
@@ -190,6 +190,6 @@ def _generate_kittentts(text: str, output_path: str, tts_config: dict[str, Any])
         text, voice=kt_config.get("voice", DEFAULT_KITTENTTS_VOICE),
         speed=kt_config.get("speed", 1.0), clean_text=kt_config.get("clean_text", True))
     import soundfile as sf
-    wav_path = _wav_sidecar_path(output_path)
-    sf.write(wav_path, audio, 24000)
-    return _finalize_wav_output(wav_path, output_path)
+    with _wav_sidecar_path(output_path) as wav_path:
+        sf.write(wav_path, audio, 24000)
+        return _finalize_wav_output(wav_path, output_path)

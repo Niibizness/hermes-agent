@@ -247,9 +247,10 @@ def spawn_background_process(
         if conflict_note:
             logger.warning("background proc %s: %s", proc_session.id, conflict_note)
             result_data["watch_patterns_ignored"] = conflict_note
+        # A caller falling back to wait() needs the same reply as a notification.
+        if completion_output_chars:
+            proc_session.completion_output_chars = int(completion_output_chars)
         if notify_on_complete:
-            if completion_output_chars:
-                proc_session.completion_output_chars = int(completion_output_chars)
             # Not a bare flag write: a command that already exited would never queue its notice.
             process_registry.arm_completion_notice(proc_session)
             result_data["notify_on_complete"] = True

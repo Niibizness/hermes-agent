@@ -29,10 +29,10 @@ def restore_target(job: dict[str, Any]) -> Optional[str]:
 
 
 def _future_slot(value: Any, now: datetime) -> Optional[str]:
-    from cron.jobs import _parse_aware
+    from cron.jobs import _instant_after, _parse_aware
 
     parsed = _parse_aware(value) if isinstance(value, str) else None
-    return value if parsed is not None and parsed > now else None
+    return value if parsed is not None and _instant_after(parsed, now) else None
 
 
 def pending_slot(job: dict[str, Any], now: datetime, manual_fire: bool) -> Optional[str]:
@@ -45,7 +45,13 @@ def pending_slot(job: dict[str, Any], now: datetime, manual_fire: bool) -> Optio
     return _future_slot(stored, now) if manual_fire else None
 
 
-def stamp_claim(job: dict[str, Any], slot: str) -> None:
+def _recurring_budget_spent(job: dict[str, Any]) -> bool:
+    repeat = job.get("repeat") or {}
+    times = repeat.get("times") or 0
+    return job.get("schedule", {}).get("kind") in {"cron", "interval"} and 0 < times <= repeat.get("completed", 0)
+
+
+def stamp_claim(job: dict[str, Any], slot: Optional[str]) -> None:
     """Mark the fresh ``fire_claim`` as an extra fire and put ``next_run_at`` back on *slot* in the
     same save, so the scheduled occurrence survives a crash before ``mark_job_run``."""
     job["fire_claim"][_CLAIM_KEY] = slot
@@ -62,7 +68,10 @@ def claim_slot(job: dict[str, Any], now: datetime, manual_fire: bool, *, save_ma
 
     undo = {key: job[key] for key in _SLOT_FIELDS if key in job} if save_manual_undo else None
     job.pop("pending_slot", None)
-    if slot := pending_slot(job, now, manual_fire):
+    if queued(job) and _recurring_budget_spent(job):
+        # Queued during the last scheduled run. There is no regular slot left to restore.
+        stamp_claim(job, None)
+    elif slot := pending_slot(job, now, manual_fire):
         stamp_claim(job, slot)
     elif job.get("schedule", {}).get("kind") in {"cron", "interval"}:
         nxt = compute_next_run(job["schedule"], now.isoformat(), timezone=job.get("timezone"))
@@ -97,18 +106,30 @@ def release_unstarted_manual_claim(claimed_job: dict[str, Any]) -> bool:
 
 def is_extra(job: dict[str, Any]) -> bool:
     claim = job.get("fire_claim")
-    return isinstance(claim, dict) and bool(claim.get(_CLAIM_KEY))
+    return isinstance(claim, dict) and _CLAIM_KEY in claim
 
 
 _MARKERS = ("manual_run_at", RESTORE_KEY, "manual_run_prompt")
 
 
 def held_markers(job: dict[str, Any]) -> dict[str, Any]:
-    """The run-now markers of a ``trigger_job`` that landed while this extra fire was in flight: the
-    claim popped RESTORE_KEY in its own save, so a ``queued`` job at completion was triggered
-    after the claim (``fire_claim.at`` cannot tell: the heartbeat refreshes it). That trigger is
-    its own run-now, so the caller puts these back after the outcome clears the markers."""
-    return {key: job[key] for key in _MARKERS if key in job} if queued(job) else {}
+    """An extra claim restores the slot and a recurring claim advances it. A queued
+    marker still matching next_run_at therefore arrived after either claim."""
+    if not job.get("fire_claim") or not queued(job):
+        return {}
+    if not is_extra(job) and job.get("schedule", {}).get("kind") not in {"cron", "interval"}:
+        return {}
+    return {key: job[key] for key in _MARKERS if key in job}
+
+
+def restore_queued(job: dict[str, Any], held: dict[str, Any]) -> None:
+    """Keep the request due and save the regular slot calculated at completion."""
+    if not held:
+        return
+    if job.get("state") == "completed":
+        job.update(state="scheduled", enabled=True)
+    held[RESTORE_KEY] = job["next_run_at"]
+    job.update(held, next_run_at=held["manual_run_at"])
 
 
 def reschedule(job: dict[str, Any], at: str) -> None:
@@ -126,9 +147,14 @@ def settle(job: dict[str, Any], now: str) -> None:
     the run was in flight: a one-shot fires at once; a recurring job DROPS it and takes its next
     natural occurrence, as on a scheduled run (the tick's pre-run advance has usually moved it
     already, and keeping it due would make every tick during the run log a lost-claim fire)."""
-    from cron.jobs import compute_next_run
+    from cron.jobs import _complete_job_record, compute_next_run
 
-    if queued(job) or _future_slot(job.get("next_run_at"), datetime.fromisoformat(now)):
+    if queued(job):
+        return
+    if _recurring_budget_spent(job):
+        _complete_job_record(job)
+        return
+    if _future_slot(job.get("next_run_at"), datetime.fromisoformat(now)):
         return
     if job.get("schedule", {}).get("kind") == "once":
         job["next_run_at"] = now

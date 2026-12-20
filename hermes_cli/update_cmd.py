@@ -837,7 +837,7 @@ def _reconcile_diverged_checkout(git_cmd, branch: str, pre_pull_sha, *, target_r
             f"merging origin/{branch} instead of resetting so local commits survive...")
         # Best-effort safety tag as a recovery anchor.
         _git_run(git_cmd, ["tag", f"pre-update-{_time.strftime('%Y%m%d-%H%M%S')}"])
-        if _git_run(git_cmd, ["merge", "--no-edit", merge_ref]).returncode != 0:
+        if _git_run(git_cmd, ["merge", "--no-edit", "--no-overwrite-ignore", merge_ref]).returncode != 0:
             _git_run(git_cmd, ["merge", "--abort"])
             print("✗ Merge conflict between local commits and upstream — update stopped, nothing was changed.")
             print(f"  Resolve manually: cd {_m().PROJECT_ROOT} && git merge origin/{branch}")
@@ -1027,9 +1027,9 @@ def _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha) -> N
         # Keep detached local commits reachable, too. Named branches are
         # untouched by checkout --detach; an autostash protects dirty files.
         _park_detached_head(git_cmd, _m().PROJECT_ROOT, branch)
-        _git_run(git_cmd, ["checkout", "--detach", target_sha], check=True)
+        _git_run(git_cmd, ["checkout", "--detach", "--no-overwrite-ignore", target_sha], check=True)
         return
-    merge_result = _git_run(git_cmd, ["merge", "--ff-only", target_sha])
+    merge_result = _git_run(git_cmd, ["merge", "--ff-only", "--no-overwrite-ignore", target_sha])
     if merge_result.returncode == 0:
         return
     ancestry = _git_run(git_cmd, ["merge-base", "--is-ancestor", "HEAD", target_sha])
@@ -1044,7 +1044,7 @@ def _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha) -> N
 
         parked = _park_tracked_leftover_for_ff(git_cmd, target_sha)
         if parked == "retry":
-            merge_result = _git_run(git_cmd, ["merge", "--ff-only", target_sha])
+            merge_result = _git_run(git_cmd, ["merge", "--ff-only", "--no-overwrite-ignore", target_sha])
             if merge_result.returncode == 0:
                 return
     if parked == "untouched":
@@ -1200,8 +1200,8 @@ def _switch_branch_at_commit_point(git_cmd, branch, target_ref, *, pre, stash):
     # The -B form names the resolved commit, never the ref (review O2); the local-branch form must
     # name the branch to attach HEAD to it, so its landing is verified against the armed commit.
     local, remote = resolve(f"refs/heads/{branch}"), resolve(f"origin/{branch}")
-    attempts = [(["checkout", "--no-guess", branch], local),
-                (["checkout", "-B", branch, remote or f"origin/{branch}"], remote)]
+    attempts = [(["checkout", "--no-guess", "--no-overwrite-ignore", branch], local),
+                (["checkout", "--no-overwrite-ignore", "-B", branch, remote or f"origin/{branch}"], remote)]
     result = None
     for args, target in attempts:
         if not target:

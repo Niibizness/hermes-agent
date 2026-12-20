@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 import hermes_cli.main as cli_main
-from hermes_cli import update_cmd, update_cmd_git, update_custody
+from hermes_cli import update_cmd, update_cmd_git, update_cmd_stash, update_custody
 
 _TRACKED = "plugin-catalog/board-insights.yaml"
 _QUOTED = "plugin-catalog/böard insights.yaml"  # git quotes it in plain --name-only output
@@ -25,6 +25,35 @@ def _git(cwd, *args):
         ["git", "-c", "user.email=t@t", "-c", "user.name=t", *args],
         cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8",
     ).stdout
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_update_refuses_ignored_file_in_incoming_tree(tmp_path, monkeypatch, release):
+    repo = tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (repo / ".gitignore").write_bytes(b"cache/\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "ignore cache")
+    old = _git(repo, "rev-parse", "HEAD").strip()
+    path = repo / "cache" / "local notes"
+    path.parent.mkdir()
+    path.write_bytes(b"incoming")
+    _git(repo, "add", "-f", "cache/local notes")
+    _git(repo, "commit", "-qm", "track notes")
+    new = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "reset", "--hard", old)
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"private")
+    monkeypatch.setattr(cli_main, "PROJECT_ROOT", repo)
+
+    with pytest.raises(OSError, match="ignored file"):
+        update_cmd_stash._check_ignored_collisions(["git"], repo, new)
+    with pytest.raises((SystemExit, subprocess.CalledProcessError)):
+        update_cmd._move_checkout_to(["git"], "main", new if release else "origin/main", new, old)
+    assert path.read_bytes() == b"private"
+    assert _git(repo, "rev-parse", "HEAD").strip() == old
+    path.rename(path.with_name("unrelated"))
+    update_cmd_stash._check_ignored_collisions(["git"], repo, new)
 
 
 def _checkout(tmp_path, old_bytes: bytes, new_bytes: bytes, tracked_name: str = _TRACKED):

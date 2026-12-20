@@ -1012,12 +1012,15 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def _env_poller_loop(self, session: ProcessSession, env: Any, log_path: str, pid_path: str, exit_path: str):
         """Background thread: poll a sandbox log file for non-local backends.
 
-        One ``execute()`` per tick: the read command also reports the process
-        status (see ``log_delta_command``). Sandboxes rate-limit exec starts."""
+        Poll every two seconds, draining additional pages immediately while behind.
+        Each read also reports status so no separate liveness probe is needed."""
         q = shlex.quote
         prev_output_bytes = 0  # byte offset already read from the log (bytes, not chars: the shell counts bytes)
+        more = False
         while not session.exited:
-            time.sleep(2)
+            if not more:
+                time.sleep(2)
+            more = False
             try:
                 result = env.execute(  # new bytes + status; absolute paths: "/" survives the job deleting its cwd
                     log_delta_command(q(log_path), prev_output_bytes, q(pid_path), q(exit_path)), cwd="/", timeout=10)
@@ -1033,15 +1036,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                             session.output_buffer = ""
                             session._scrubber.flush()  # with any value prefix held back from the old log
                     prev_output_bytes = reply.size
+                    more = reply.more
                 if delta:
-                    # A kill that landed after this fetch already published its output
-                    # snapshot: leave the output as the kill reported it (as the PTY reader does).
-                    with session._lock:
-                        if session.exited:
-                            return
-                        session._append_locked(delta)
-                    self._check_watch_patterns(session, delta)
-                    self._emit_output(session, delta)
+                    self._ingest_output(session, delta, unless_exited=True)
 
                 # Unreadable reply: separate liveness and exit-code reads, as before the combined read.
                 exit_code = reply.exit_code if reply else fallback_exit_code(env, q(pid_path), q(exit_path))

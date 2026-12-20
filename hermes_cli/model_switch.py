@@ -987,7 +987,7 @@ def _configured_provider_identity(slug: str, cfg: dict) -> tuple[str, str, str, 
     entry = _normalize_custom_provider_entry({k: v for k, v in cfg.items() if k != "provider_key"},
                                              provider_key="" if slug.startswith("custom:") else slug) or cfg
     name = (_clean(entry.get("name")).lower() or slug.removeprefix("custom:").lower()).replace(" ", "-")
-    base_url = _clean(entry.get("base_url") or entry.get("url") or entry.get("api")).rstrip("/").lower()
+    base_url = normalize_route_base_url(_clean(entry.get("base_url") or entry.get("url") or entry.get("api")))
     api_key, key_env = _clean(entry.get("api_key")), _clean(entry.get("key_env") or entry.get("api_key_env"))
     if api_key.startswith("${") and api_key.endswith("}"):
         api_key, key_env = "", api_key[2:-1].strip()

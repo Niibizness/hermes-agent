@@ -373,6 +373,24 @@ def _silent_bg_harness(monkeypatch, tmp_path):
     return terminal_tool_module
 
 
+def test_polling_fallback_keeps_requested_completion_length(monkeypatch, registry, tmp_path):
+    from tools import terminal_tool_background as background
+
+    reply = "Reply from @b:\n" + "x" * 4000
+    session = _make_session(output=reply, exited=True, exit_code=0)
+    registry._finished[session.id] = session
+    monkeypatch.setattr(background, "_spawn", lambda *args, **kwargs: session)
+    monkeypatch.setattr("gateway.session_context.async_delivery_supported", lambda: False)
+    monkeypatch.setattr("tools.process_registry_wait_policy.finite_turn_delivers_completions", lambda: False)
+    result = json.loads(background.spawn_background_process(
+        command="reply", env=None, env_type="local", effective_task_id="t1", task_id="t1",
+        session_key="", workdir=None, cwd=str(tmp_path), effective_pty=False,
+        notify_on_complete=True, watch_patterns=None, approval_note=None,
+        completion_output_chars=18000, pty_disabled_reason=None))
+    assert result["notify_unsupported"]
+    assert registry.wait(session.id, timeout=1)["output"] == reply
+
+
 def test_background_without_notify_emits_silent_process_hint(monkeypatch, tmp_path):
     """The footgun case (May 2026 PR #31231): bg=True alone runs silently
     and the agent has no signal it finished. Tool must nudge."""
