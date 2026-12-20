@@ -5,9 +5,20 @@ it probed. The probe itself is ``check_compression_model_feasibility`` in ``agen
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 logger = logging.getLogger("agent.conversation_compression")
+
+
+@runtime_checkable
+class _StructuralBackoff(Protocol):
+    def lift_structural_backoff_if_grown(self, n_messages: int) -> None: ...
+
+
+def lift_structural_backoff(compressor: Any, messages: list) -> None:
+    """Only a larger transcript invalidates a structural no-op, including during overflow recovery."""
+    if isinstance(compressor, _StructuralBackoff):
+        compressor.lift_structural_backoff_if_grown(len(messages))
 
 
 def _probe(agent: Any) -> None:

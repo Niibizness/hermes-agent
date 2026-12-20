@@ -19,6 +19,7 @@ from agent.conversation_compression import (
     IDLE_COMPACTION_STATUS_TEMPLATE, PREFLIGHT_COMPRESSION_STATUS_TEMPLATE,
     compression_skipped_due_to_lock, conversation_history_after_compression,
 )
+from agent.conversation_compression_feasibility import lift_structural_backoff
 from agent.turn_interrupt_exit import is_interrupt_requested
 
 logger = logging.getLogger("agent.turn_context")
@@ -300,9 +301,7 @@ def _preflight_compression(
     _compressor = agent.context_compressor
     # A structural no-op ("nothing eligible among N messages") is a verdict about that transcript;
     # the gateway daemon keeps this compressor across turns, so a grown transcript re-arms it.
-    _lift = getattr(_compressor, "lift_structural_backoff_if_grown", None)
-    if callable(_lift):
-        _lift(len(out.messages))
+    lift_structural_backoff(_compressor, out.messages)
     if _tc._review_fork_first_request_pending(agent) or not _tc._should_run_preflight_estimate(
         out.messages, _compressor.protect_first_n, _compressor.protect_last_n,
         _compressor.threshold_tokens,

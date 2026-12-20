@@ -258,6 +258,12 @@ def test_structural_no_op_is_counted_skipped_with_the_compressors_class(caplog, 
     assert [(f["outcome"], f["failure_class"]) for f in (compression_fields(**kw) for kw in recorded)] == [
         ("skipped", "no_compressible_window")
     ]
+    compressor.lift_structural_backoff_if_grown(len(messages))
+    assert not compressor.should_compress(120_000)
+    with patch.object(compressor, "compress", return_value=messages) as retry:
+        compress_context(agent, [*messages, {"role": "user", "content": "more"}], "system prompt",
+                         approx_tokens=120_000, trigger="overflow", bypass_cooldown=True)
+    retry.assert_called_once()
 
 
 @pytest.mark.parametrize(

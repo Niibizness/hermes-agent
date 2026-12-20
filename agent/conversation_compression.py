@@ -34,6 +34,7 @@ from agent.context_engine.host import (
     PENDING_CONTEXT_ENGINE_NOTIFICATION, CompactionLifecycle, DeferredEngineNotice, start_engine_attempt,
 )
 from agent.conversation_compression_codex import _compress_context_via_codex_app_server
+from agent.conversation_compression_feasibility import lazy_compression_feasibility_check, lift_structural_backoff
 from agent.native_manual_compaction import has_new_native_compaction_checkpoint, wrap_compress_with_native_manual
 from agent.turn_identity_projection import compress_keeping_turn, publish_selected_candidate, record_selection
 from agent.conversation_compression_deadline import (
@@ -188,8 +189,13 @@ def _refresh_agent_tool_definitions(agent) -> bool:
     return bool(added)
 
 
-_COMPRESSOR_ATTEMPT_STATE_FIELDS = (
+_TRANSCRIPT_STATE_FIELDS = (
     "_previous_summary", "_summary_has_user_turn", "compression_count", "_last_compression_savings_pct",
+    "_micro_compact_cursor", "_micro_compact_rolling_summary", "_micro_compact_consecutive_failures",
+    "_micro_compact_last_failure_cursor", "_proactive_prune_rearm_tokens", "_proactive_prune_cold_credit",
+)
+_COMPRESSOR_ATTEMPT_STATE_FIELDS = (
+    *_TRANSCRIPT_STATE_FIELDS,
     "_ineffective_compression_count", "_anti_thrash_recovery_deadline", "_fallback_compression_streak",
     "_verify_compaction_cleared_threshold", "_last_compression_made_progress", "_summary_failure_cooldown_until",
     "_cooldown_persist_failed", "_last_summary_error", "_consecutive_timeout_failures", "_consecutive_truncation_failures",
@@ -200,7 +206,6 @@ _COMPRESSOR_ATTEMPT_STATE_FIELDS = (
     "_last_aux_model_failure_error", "_last_aux_model_failure_model", "_last_aux_resolved_model",
     "_summary_model_fallen_back", "summary_model",
     "_last_compression_telemetry", "_active_compression_telemetry", "_compression_telemetry_seed",
-    "_proactive_prune_rearm_tokens", "_proactive_prune_cold_credit",
 )
 
 _COMPRESSOR_COOLDOWN_STATE_FIELDS = ("_summary_failure_cooldown_until", "_last_summary_error", "_cooldown_persist_failed")
@@ -1314,7 +1319,6 @@ def run_compress_context_with_progress_timeout(
 
 
 from agent.conversation_compression_checkpoint import _checkpoint_blocked, _checkpoint_incapable
-from agent.conversation_compression_feasibility import lazy_compression_feasibility_check
 
 
 def _refresh_persisted_compression_guards(compressor: Any, *, include_cooldown: bool = True) -> None:
@@ -1343,11 +1347,9 @@ def _restore_messages_snapshot(messages: list, snapshot: Optional[list]) -> None
         messages[:] = copy.deepcopy(snapshot)
 
 
-def _restore_prune_rearm_tokens(compressor: Any, snapshot: dict) -> None:
-    """Restore ONLY the prune runway (and its cold credit) from the attempt snapshot.
-    compress() zeroes it in memory while the durable copy only clears on a successful commit; a kept
-    transcript keeps its cached prefix, and 0 would let the next prune break that cache."""
-    for key in (k for k in ("_proactive_prune_rearm_tokens", "_proactive_prune_cold_credit") if k in snapshot):
+def _restore_transcript_state(compressor: Any, snapshot: dict) -> None:
+    """Keep the original transcript's summaries and prune runway, retaining failure diagnostics and strikes."""
+    for key in (k for k in _TRANSCRIPT_STATE_FIELDS if k in snapshot):
         setattr(compressor, key, snapshot[key])
 
 
@@ -3040,7 +3042,7 @@ def _salvage_or_refuse_grown_transcript(
             # compression retries the identical summary request on every turn (#88568). Manual /compress
             # keeps bypassing the latch (force=True skips the guards).
             agent.context_compressor.record_rejected_compaction()
-        _restore_prune_rearm_tokens(agent.context_compressor, attempt.snapshot)
+        _restore_transcript_state(agent.context_compressor, attempt.snapshot)
         return None, _existing_sp
     return compressed, None
 
@@ -3357,7 +3359,7 @@ def _candidate_rejected(
         # auto-compress stops re-firing each turn (success lifts it, force overrides).
         with _swallow('no-progress backoff arm failed', exc_info=True):
             if callable(_recorder := getattr(agent.context_compressor, "_record_structural_no_op", None)):
-                _recorder("compaction returned the transcript unchanged (no_progress)")
+                _recorder("compaction returned the transcript unchanged (no_progress)", len(messages_before_compression))
         _emit_aborted_attempt_telemetry(agent, attempt.started_at, "no_progress", attempt.seed)
         return True
     if not compressed:
@@ -3400,7 +3402,6 @@ class _CommitOutcome:
 
     compressed: list
     commit_started_at: float
-    refused_prompt: Optional[str] = None
     old_session_id: Optional[str] = None
     split_status: str = "not_applicable"
     session_commit_succeeded: bool = False
@@ -3434,17 +3435,11 @@ def _hold_attempt_telemetry(compressor: Any):
 
 def _commit_compaction(
     agent: Any, messages: list, compressed: list, *, in_place: bool, lease: _CompressionLease,
-    new_system_prompt: str, system_message: str, compressed_user_turn_outcome: str,
+    new_system_prompt: str, tail_count: int, compressed_user_turn_outcome: str,
     messages_before_compression: Optional[list], made_progress: bool, attempt: _Attempt,
     verbatim_tail: Optional[list] = None, carried_messages: Optional[list] = None,
 ) -> _CommitOutcome:
-    """Persist the compacted transcript: anti-growth guard, memory extraction, then the
-    in-place archive or the parent->child rotation.
-
-    Failures roll the live list back and arm the split-failure cooldown; a refused (would-grow) candidate returns
-    ``refused_prompt`` so the caller hands back the input unchanged. ``verbatim_tail`` (``/compress here N``) is
-    re-inserted after the compacted head by either commit and stamped once durable.
-    """
+    """Publish memory and persist the admitted transcript, including any verbatim tail."""
     session_commit_succeeded = False
     compacted_in_place = False
     commit_started_at = time.monotonic()
@@ -3453,16 +3448,7 @@ def _commit_compaction(
     if agent._session_db:
         split_status = "pending"
         try:
-            # Pop _compaction_tail tags before the size estimate / rotation: they must not
-            # inflate anti-growth or reach the provider. Track ids: salvage may subset list.
-            _tail_tagged_ids = {id(m) for m in compressed if isinstance(m, dict) and m.pop("_compaction_tail", None)}
             original_messages = messages_before_compression if messages_before_compression is not None else messages
-            salvaged, _refused_sp = _salvage_or_refuse_grown_transcript(
-                agent, original_messages, compressed, system_message=system_message, attempt=attempt,
-            )
-            if salvaged is None:
-                return _CommitOutcome(compressed=messages, refused_prompt=_refused_sp, commit_started_at=commit_started_at)
-            compressed = salvaged
             # Publish memory only after every refusal gate, from the immutable pre-compression snapshot.
             # The engine's session-end reset nulls the in-flight attempt telemetry the success emit
             # still needs (#118580), so hold it across the call.
@@ -3473,9 +3459,6 @@ def _commit_compaction(
             if in_place:
                 # In-place compaction: same session_id; soft-archive old turns (active=0, still
                 # searchable) + insert `compressed` atomically; no pre-flush (tail already in).
-                # Tail rows tagged by compress() are archived as superseded duplicates, not
-                # compacted=1. Count against the FINAL list — salvage may have dropped rows.
-                tail_count = sum(1 for m in compressed if id(m) in _tail_tagged_ids)
                 _tail_held = messages[max(0, len(messages) - tail_count):]
                 # The rewind takes the newest `tail_count` durable rows as the tail's originals, so a tail row
                 # with none (this turn's user row, which the CLI and gateway persist after preflight; unflushed
@@ -3571,7 +3554,7 @@ def _commit_compaction(
             # Rotation: atomic publication failed (including lease loss) — keep the parent live and discard the stale
             # compacted snapshot. In-place: archive_and_compact is atomic so old rows stay active, but marker-swept
             # `compressed` would re-INSERT on top of them (doubling each try); gate on split_status (set right after
-            # commit). Either way the deepcopy keeps markers/identity and only the prune runway rolls back (the full
+            # commit). Either way the deepcopy keeps markers/identity and transcript state rolls back (the full
             # snapshot restore is for pre-commit cancels; telemetry keeps the failed values). _db_flush_scan_prefix is
             # intentionally NOT cleared: the scan is identity-based and the deepcopy replaces every row.
             rotation_rollback = not in_place and old_session_id and agent.session_id == old_session_id
@@ -3600,7 +3583,7 @@ def _commit_compaction(
                 messages[:] = copy.deepcopy(messages_before_compression) if messages_before_compression is not None else messages
                 compressed = messages
                 made_progress = False
-                _restore_prune_rearm_tokens(agent.context_compressor, attempt.snapshot)
+                _restore_transcript_state(agent.context_compressor, attempt.snapshot)
             split_status = "aborted" if old_session_id is None and not in_place else "failed_not_indexed"
             # If rotation rolled back to the parent, agent.session_id is the indexed parent
             # and old_session_id was cleared: recovery, not an un-indexed orphan.
@@ -3914,6 +3897,7 @@ def compress_context(
 
     # All automatic entrypoints honor compressor cooldown/breaker state; hygiene's
     # fresh AIAgent loads the persisted streak via bind_session_state() first.
+    lift_structural_backoff(agent.context_compressor, messages)
     if not force and (block_reason := _automatic_compression_gate_blocks(agent, bypass_cooldown)):
         _emit_blocked_attempt_telemetry(agent, attempt.started_at, approx_tokens, attempt.seed, block_reason)
         return messages, _existing_system_prompt(agent, system_message)
@@ -4061,10 +4045,19 @@ def compress_context(
             )
         _fold_todo_snapshot(agent, compressed)
         compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
+        if agent._session_db:
+            compressed, refused_prompt = _salvage_or_refuse_grown_transcript(
+                agent, messages_before_compression, compressed, system_message=system_message, attempt=attempt,
+            )
+            if compressed is None:
+                _restore_messages_snapshot(messages, messages_before_compression)
+                return messages, refused_prompt
+        # Salvage copies and may drop rows. Count the surviving tags before publishing any side effects.
+        tail_count = sum(1 for m in compressed if isinstance(m, dict) and m.pop("_compaction_tail", None))
         new_system_prompt = _rebuild_system_prompt_at_boundary(agent, system_message)
         commit = _commit_compaction(
             agent, messages, compressed, in_place=in_place, lease=lease, new_system_prompt=new_system_prompt,
-            system_message=system_message, compressed_user_turn_outcome=compressed_user_turn_outcome,
+            tail_count=tail_count, compressed_user_turn_outcome=compressed_user_turn_outcome,
             messages_before_compression=messages_before_compression, made_progress=_compression_made_progress,
             attempt=attempt, verbatim_tail=verbatim_tail,
             # The reinserted copy keeps the original's _row_id/timestamp (production flush stamps
@@ -4073,9 +4066,6 @@ def compress_context(
             # todo fold / user-anchor rows above keep their own class and are not carried.
             carried_messages=reinserted_reply,
         )
-        if commit.refused_prompt is not None:
-            _restore_messages_snapshot(messages, messages_before_compression)
-            return messages, commit.refused_prompt
         compressed = publish_selected_candidate(messages, commit.compressed, attempt.selected_in_place)  # the one write
         split_status = commit.split_status
         _compressed_est = _finish_compaction_boundary(

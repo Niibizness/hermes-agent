@@ -20,6 +20,7 @@ def test_salvage_stubs_old_tools_and_keeps_todo_when_stubbing_suffices():
         {"role": "tool", "tool_call_id": "a", "content": "A" * 4000},
         {"role": "tool", "tool_call_id": "b", "content": "B" * 4000},
         {"role": "tool", "tool_call_id": "c", "content": "keep-latest"},
+        {"role": "assistant", "content": "read all three results"},
     ]
     grown = original + [
         {
@@ -38,6 +39,19 @@ def test_salvage_stubs_old_tools_and_keeps_todo_when_stubbing_suffices():
     tools = [m["content"] for m in out if m.get("role") == "tool"]
     assert tools[-1] == "keep-latest"
     assert any("cleared to save context space" in t for t in tools)
+
+
+def test_salvage_preserves_every_unanswered_result_even_before_a_notice():
+    pending = [{"role": "tool", "tool_call_id": k, "content": k * 4000} for k in "abc"]
+    grown = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": k} for k in "abc"]},
+        *pending, {"role": "user", "content": "follow-up"},
+        {"role": "user", "content": "t" * 8000, "_todo_snapshot_synthetic": True},
+    ]
+    out = salvage_grown_transcript([{"role": "user", "content": "x" * 15000}], grown)
+    assert out is not None
+    assert [m for m in out if m["role"] == "tool"] == pending
 
 
 def test_salvage_drops_todo_only_as_last_resort():

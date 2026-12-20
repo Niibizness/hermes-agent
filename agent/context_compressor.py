@@ -486,7 +486,7 @@ def salvage_grown_transcript(
 
     out = [dict(msg) if isinstance(msg, dict) else msg for msg in candidate]
     tool_indices = [i for i, msg in enumerate(out) if isinstance(msg, dict) and msg.get("role") == "tool"]
-    keep_tools = set(tool_indices[-_SALVAGE_KEEP_RECENT_TOOLS:])
+    keep_tools = set(tool_indices[-_SALVAGE_KEEP_RECENT_TOOLS:]).union(_pending_tool_round(out))
     for index, msg in enumerate(out):
         if not isinstance(msg, dict):
             continue

@@ -11,14 +11,13 @@ exactly as before.
 
 import os
 import tempfile
-from pathlib import Path
 from unittest.mock import patch
 
 from persistence.conversation.messages import NewMessage, TranscriptRead, TranscriptView
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation, session_row, transcript_rows
 from tests.fixtures.storage_seed import seed_messages, seed_session
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from persistence_assembly import open_persistence, profile_scope
 
 
 
@@ -66,8 +65,7 @@ class TestInPlaceCompaction:
         """In-place mode: id unchanged, no child row, no rename, history kept."""
         from agent.conversation_compression import compress_context
 
-        with tempfile.TemporaryDirectory() as tmp:
-            db = storage_handle(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp, open_persistence(profile_scope(home=tmp)) as db:
             sid = "20260619_120000_aaaaaa"
             _seed(db, sid, "my-research")
             agent = _make_agent(db, sid, in_place=True)
@@ -132,8 +130,7 @@ class TestInPlaceCompaction:
         """The compacted list must not introduce consecutive same-role messages."""
         from agent.conversation_compression import compress_context
 
-        with tempfile.TemporaryDirectory() as tmp:
-            db = storage_handle(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp, open_persistence(profile_scope(home=tmp)) as db:
             sid = "20260619_120500_cccccc"
             _seed(db, sid, "alt")
             agent = _make_agent(db, sid, in_place=True)
@@ -150,8 +147,7 @@ class TestInPlaceCompaction:
         preserved old (parent) session before it is ended (#47202)."""
         from agent.conversation_compression import compress_context
 
-        with tempfile.TemporaryDirectory() as tmp:
-            db = storage_handle(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp, open_persistence(profile_scope(home=tmp)) as db:
             _seed(db, "rot_flush", "f")
             agent = _make_agent(db, "rot_flush", in_place=False)
             calls = {"n": 0}
@@ -172,8 +168,7 @@ class TestRotationFallbackWhenFlagOff:
         unchanged — forks a renamed continuation session."""
         from agent.conversation_compression import compress_context
 
-        with tempfile.TemporaryDirectory() as tmp:
-            db = storage_handle(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp, open_persistence(profile_scope(home=tmp)) as db:
             sid = "20260619_130000_bbbbbb"
             _seed(db, sid, "my-research")
             agent = _make_agent(db, sid, in_place=False)
@@ -221,14 +216,16 @@ class TestInPlaceAntiGrowthGuard:
     def test_in_place_refuses_growing_compression(self):
         from agent.conversation_compression import compress_context
 
-        with tempfile.TemporaryDirectory() as tmp:
-            db = storage_handle(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp, open_persistence(profile_scope(home=tmp)) as db:
             sid = "20260619_antigrow"
             _seed(db, sid, "grow")
             agent = _make_agent(db, sid, in_place=True)
             agent._last_flushed_db_idx = 5
 
             def _growing_compress(messages, current_tokens=None, focus_topic=None, force=False):
+                agent.context_compressor._previous_summary = "rejected"
+                agent.context_compressor._summary_has_user_turn = False
+                agent.context_compressor.compression_count += 1
                 # A "summary" bigger than the entire input transcript.
                 return [
                     {"role": "user", "content": "X" * 200_000},
@@ -236,10 +233,18 @@ class TestInPlaceAntiGrowthGuard:
                 ]
 
             agent.context_compressor.compress = _growing_compress
+            agent.context_compressor._previous_summary = "accepted"
+            agent.context_compressor._summary_has_user_turn = True
+            agent._cached_system_prompt = "cached"
             messages = [{"role": "user", "content": f"m{i}"} for i in range(8)]
-            compressed, _sp = compress_context(
-                agent, messages, approx_tokens=100_000, system_message="sys"
-            )
+            with patch("agent.conversation_compression._refresh_agent_tool_definitions") as refresh:
+                compressed, _sp = compress_context(agent, messages, approx_tokens=100_000, system_message="sys")
+            assert agent.context_compressor._previous_summary == "accepted"
+            assert agent.context_compressor._summary_has_user_turn is True
+            assert agent.context_compressor.compression_count == 1
+            assert agent.context_compressor._ineffective_compression_count == 1
+            assert _sp == agent._cached_system_prompt == "cached"
+            refresh.assert_not_called()
 
             # Guard refused: the original transcript is returned untouched.
             assert compressed == messages
@@ -261,8 +266,7 @@ class TestInPlaceAntiGrowthGuard:
         from agent.conversation_compression import compress_context
         from agent.model_metadata import estimate_messages_tokens_rough
 
-        with tempfile.TemporaryDirectory() as tmp:
-            db = storage_handle(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp, open_persistence(profile_scope(home=tmp)) as db:
             sid = "20260819_salvage"
             _seed(db, sid, "salvage")
             agent = _make_agent(db, sid, in_place=True)
@@ -278,6 +282,7 @@ class TestInPlaceAntiGrowthGuard:
                 {"role": "tool", "tool_call_id": "c1", "content": "OLD1 " + ("x" * 8000)},
                 {"role": "tool", "tool_call_id": "c2", "content": "OLD2 " + ("y" * 8000)},
                 {"role": "tool", "tool_call_id": "c3", "content": "keep-me " + ("z" * 100)},
+                {"role": "assistant", "content": "msg 7"},
                 {"role": "user", "content": "thanks"},
             ]
             grown = [
@@ -286,6 +291,7 @@ class TestInPlaceAntiGrowthGuard:
                 {"role": "tool", "tool_call_id": "c1", "content": "OLD1 " + ("x" * 8000)},
                 {"role": "tool", "tool_call_id": "c2", "content": "OLD2 " + ("y" * 8000)},
                 {"role": "tool", "tool_call_id": "c3", "content": "keep-me " + ("z" * 100)},
+                {"role": "assistant", "content": "msg 7", "_compaction_tail": True},
                 {
                     "role": "user",
                     "content": "Current todos:\n- [ ] leftover",
@@ -310,6 +316,10 @@ class TestInPlaceAntiGrowthGuard:
             # Tool stubbing alone got under budget, so the todo snapshot (the
             # only in-transcript todo re-injection) survives the salvage.
             assert any(m.get("_todo_snapshot_synthetic") for m in compressed)
+            assert all("_compaction_tail" not in m for m in compressed)
+            rows = transcript_rows(db, sid, TranscriptRead(view=TranscriptView.ALL))
+            [old] = [m for m in rows if not m.get("active") and m["content"] == "msg 7"]
+            assert not old["compacted"]
 
 
 class TestCompactedTurnsStaySearchable:
@@ -321,8 +331,7 @@ class TestCompactedTurnsStaySearchable:
 
     def test_compacted_turns_found_by_default_search(self):
 
-        with tempfile.TemporaryDirectory() as tmp:
-            db = storage_handle(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp, open_persistence(profile_scope(home=tmp)) as db:
             sid = "20260619_search"
             seed_session(db, sid, "cli", model="test/model")
             for r, c in [
@@ -357,8 +366,7 @@ class TestCompactedTurnsStaySearchable:
         """Rewind/undo (active=0, compacted=0) must NOT leak into default
         search — the distinction the compacted flag preserves."""
 
-        with tempfile.TemporaryDirectory() as tmp:
-            db = storage_handle(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp, open_persistence(profile_scope(home=tmp)) as db:
             sid = "20260619_undo"
             seed_session(db, sid, "cli", model="test/model")
             seed_messages(db, sid, {"role": "user", "content": "ZEBRAWORD remember this"},

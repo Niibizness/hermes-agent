@@ -128,6 +128,39 @@ def test_an_oversize_unread_result_keeps_a_head_and_tail_excerpt():
     assert "excerpt" not in older.lower() and len(older) < 500, older
 
 
+def test_oversized_unread_result_can_shrink_inside_three_row_floor():
+    msgs = [{"role": "user", "content": "read"}, _call(1), _result(1, 200_000)]
+    pruned, count = _compressor()._prune_old_tool_results(msgs, protect_tail_count=3, protect_tail_tokens=5000)
+    assert count == 1
+    assert "excerpt" in pruned[-1]["content"].lower()
+
+
+def test_pressure_ignores_thinking_that_will_not_replay(monkeypatch):
+    comp = _compressor()
+    monkeypatch.setattr(comp, "_stale_thinking_on_wire", lambda: False)
+    msgs = [_call(1) | {"reasoning": "x" * 80_000}, _result(1, 4000), {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "continue"}, {"role": "assistant", "content": "done"}]
+    assert comp._pressure_demote_tail(msgs, 0, 5000, {}, 100, range(0)) == 0
+
+
+def test_pressure_prices_unchanged_rows_once(monkeypatch):
+    from agent import context_compressor as cc
+
+    comp = _compressor()
+    rows = _transcript()
+    estimate = cc._estimate_msg_budget_tokens
+    priced = []
+
+    def price(msg, *args):
+        priced.append(msg)
+        return estimate(msg, *args)
+
+    monkeypatch.setattr(cc, "_estimate_msg_budget_tokens", price)
+    changed = comp._pressure_demote_tail(rows, 0, 1000, {}, 100, range(0))
+    assert changed > 0
+    assert len(priced) <= len(rows) + changed
+
+
 def _wide_round(*results: dict) -> list[dict]:
     """Older answered rounds, then one assistant calling every tool in *results*, none of them read yet."""
     msgs = _transcript()[:-2]
