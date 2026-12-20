@@ -19,6 +19,9 @@ from hermes_cli.auth_constants import (
 
 logger = logging.getLogger("hermes_cli.auth")
 
+# Token-endpoint error bodies are shown to the user and logged; cap them like auth_openrouter does.
+_ERROR_BODY_LIMIT = 2048
+
 QWEN_OAUTH_DISCONTINUED = (
     "Qwen OAuth was discontinued on 2026-04-15 and current Qwen CLI no longer creates "
     "~/.qwen/oauth_creds.json. Pick an API-key provider in `hermes model` instead: "
@@ -76,7 +79,7 @@ def _refresh_qwen_cli_tokens(tokens: dict[str, Any], timeout_seconds: float = 20
         raise _qwen_err(f"Qwen OAuth refresh failed: {exc}", "qwen_refresh_unreachable") from exc
 
     if response.status_code >= 400:
-        body = response.text.strip()
+        body = response.text.strip()[:_ERROR_BODY_LIMIT]
         # A 4xx is the token endpoint refusing the grant; a 5xx, timeout (408) or rate limit (429) is
         # a temporary state of the endpoint, not a verdict on the login.
         temporary = response.status_code >= 500 or response.status_code in (408, 429)

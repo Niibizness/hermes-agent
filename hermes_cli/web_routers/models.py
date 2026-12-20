@@ -8,9 +8,11 @@ import asyncio
 import concurrent.futures
 import contextvars
 import logging
+import threading
+import time
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 
 from hermes_cli.web_deps import LateState, late
 from hermes_cli.web_server_config import (
@@ -23,8 +25,10 @@ from hermes_cli.web_models import ModelAssignment, MoaConfigPayload, MoaModelSlo
 from hermes_cli.config_backend import CONFIG_MUTATION_LOCK
 from hermes_cli.config_worker_save import merge_partial_save
 from hermes_cli.web_routers._common import config_write_allowed_or_409, config_write_scope, http_failure
+from hermes_cli.web_routers.status import _status_caller_verified
+from hermes_constants import get_hermes_home
 
-_log = logging.getLogger("hermes_cli.web_server")
+logger = logging.getLogger("hermes_cli.web_server")
 router = APIRouter()
 
 # Late-bound so a test's monkeypatch on the owning module wins at call time.
@@ -89,43 +93,96 @@ def _context_length_with_endpoint_key(model: str, model_cfg, base_url: str, prov
                                         config_context_length=None)
 
 
+class _ContextProbes:
+    """Single-flight, cached context-length probes on one bounded pool.
+
+    The probe dials ``model.base_url`` with the operator's key and can outlive the route's budget, so
+    a fresh pool per request let a flood of public ``/api/model/info`` calls pile up abandoned
+    threads and credentialed outbound calls. Here one key has at most one probe in flight, the
+    finished value is reused for :data:`_MODEL_INFO_CACHE_TTL_S`, and :meth:`cached` lets a caller
+    that may not start a probe read what is already known.
+    """
+
+    def __init__(self, workers: int = 2):
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers,
+                                                           thread_name_prefix="model-info-probe")
+        self._lock = threading.Lock()
+        self._inflight: dict[tuple, concurrent.futures.Future] = {}
+        self._values: dict[tuple, tuple[float, int]] = {}
+
+    def cached(self, key: tuple) -> int:
+        with self._lock:
+            hit = self._values.get(key)
+        return hit[1] if hit and time.monotonic() - hit[0] < _MODEL_INFO_CACHE_TTL_S else 0
+
+    def _settle(self, key: tuple, future: concurrent.futures.Future) -> None:
+        with self._lock:
+            self._inflight.pop(key, None)
+            if not future.cancelled() and future.exception() is None:
+                self._values[key] = (time.monotonic(), future.result())
+
+    def probe(self, key: tuple, fn, *args) -> concurrent.futures.Future:
+        """The in-flight probe for ``key``, starting ``fn(*args)`` only when none is running."""
+        with self._lock:
+            future = self._inflight.get(key)
+            if future is not None:
+                return future
+            future = self._inflight[key] = self._pool.submit(fn, *args)
+        future.add_done_callback(lambda f: self._settle(key, f))
+        return future
+
+
+# Reuse of a finished probe: a model's context window does not move between page loads.
+_MODEL_INFO_CACHE_TTL_S = 600.0
+_CONTEXT_PROBES = _ContextProbes()
+
+
 def _bounded_context_length_probe(model: str, model_cfg, base_url: str, provider: str,
-                                  profile: Optional[str]) -> int:
+                                  profile: Optional[str], may_probe: bool = True) -> int:
     """:func:`_context_length_with_endpoint_key` with the route's blocking budget.
 
     The key lookup is inside the budget: loading a credential pool can persist ``auth.json``
     and wait up to ``AUTH_LOCK_TIMEOUT_SECONDS`` for its lock, which an OAuth refresh holds
     across its network call.
 
-    On timeout the abandoned probe keeps running in its worker thread (bounded
-    by its own per-request timeouts) while the response degrades to
-    ``auto_context_length = 0`` ("auto-detected: unknown").
+    On timeout the probe keeps running on the shared pool (bounded by its own per-request
+    timeouts) and its value lands in the cache, while this response degrades to
+    ``auto_context_length = 0`` ("auto-detected: unknown"). ``may_probe=False`` (a caller the
+    auth gate has not verified) only reads the cache.
     """
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-info-probe")
+    # An unnamed profile is the request's effective home, which may be a task-local override.
+    key = (profile or str(get_hermes_home()), provider, model, base_url)
+    cached = _CONTEXT_PROBES.cached(key)
+    if cached or not may_probe:
+        return cached
+    # copy_context: the pool's worker thread would not see that task-local home otherwise.
+    future = _CONTEXT_PROBES.probe(key, contextvars.copy_context().run, _context_length_with_endpoint_key,
+                                   model, model_cfg, base_url, provider, profile)
     try:
-        # copy_context: an unnamed profile is the request's effective home, which may be a
-        # task-local override the bare worker thread would not see.
-        return pool.submit(
-            contextvars.copy_context().run, _context_length_with_endpoint_key, model, model_cfg, base_url,
-            provider, profile,
-        ).result(timeout=_MODEL_INFO_PROBE_BUDGET_S)
+        return future.result(timeout=_MODEL_INFO_PROBE_BUDGET_S)
     except concurrent.futures.TimeoutError:
-        _log.warning(
+        logger.warning(
             "GET /api/model/info: context-length probe for %r at %s exceeded %.1fs — returning unknown",
             model, base_url or "<default>", _MODEL_INFO_PROBE_BUDGET_S,
         )
         return 0
-    finally:
-        # wait=False: never block the response (or interpreter exit) on the
-        # abandoned probe.
-        pool.shutdown(wait=False)
 
 
 @router.get("/api/model/info")
-def get_model_info(profile: Optional[str] = None):
+async def get_model_info(profile: Optional[str] = None,
+                         request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
     """Resolved metadata for the model a new session runs on: auto-detected vs configured
     context length (so the UI can show "Auto-detected: 200K" beside the
-    override) plus models.dev capabilities when available."""
+    override) plus models.dev capabilities when available.
+
+    Public (``PUBLIC_API_PATHS``): a caller the auth gate would not accept gets the current
+    profile only (an unknown name's 404 would enumerate profiles, and naming one switches the
+    process to multi-profile hosting) and only an already-cached context length."""
+    verified = await _status_caller_verified(request)
+    return await run_in_threadpool(_model_info, profile if verified else None, verified)
+
+
+def _model_info(profile: Optional[str], may_probe: bool) -> dict:
     try:
         model_cfg = _load_config_scoped(profile).get("model", "")
         model_name, provider = _main_model_fields(model_cfg)
@@ -142,8 +199,10 @@ def get_model_info(profile: Optional[str] = None):
             # config_context_length=None: ignore the override — we want the auto value.
             # Bounded: the resolver's provider probes can hang for tens of seconds
             # when model.base_url is unreachable (#63214).
-            auto_ctx = _bounded_context_length_probe(model_name, model_cfg, base_url, provider, profile)
-        except Exception:
+            auto_ctx = _bounded_context_length_probe(model_name, model_cfg, base_url, provider, profile,
+                                                     may_probe)
+        except Exception:  # the probe runs provider + credential code: any failure is "unknown"
+            logger.debug("GET /api/model/info: context-length probe failed", exc_info=True)
             auto_ctx = 0
 
         config_ctx_int = config_ctx if isinstance(config_ctx, int) and config_ctx > 0 else 0
@@ -154,8 +213,8 @@ def get_model_info(profile: Optional[str] = None):
             mc = get_model_capabilities(provider=provider, model=model_name)
             if mc is not None:
                 caps = {name: getattr(mc, name) for name in _CAPABILITY_FIELDS}
-        except Exception:
-            pass
+        except Exception:  # models.dev catalog fetch/parse: capabilities are optional
+            logger.debug("GET /api/model/info: capability lookup failed", exc_info=True)
 
         return {
             "model": model_name, "provider": provider, "auto_context_length": auto_ctx,
@@ -168,7 +227,7 @@ def get_model_info(profile: Optional[str] = None):
         # 200 with empty model info (which would render as "no model set").
         raise
     except Exception:
-        _log.exception("GET /api/model/info failed")
+        logger.exception("GET /api/model/info failed")
         return dict(_EMPTY_MODEL_INFO)
 
 
@@ -188,7 +247,7 @@ async def get_model_options(
     with http_failure("GET /api/model/options failed", 500, detail="Failed to list model options"):
         skew_msg = _dashboard_code_skew_guard()
         if skew_msg:
-            _log.warning("GET /api/model/options refused: %s", skew_msg)
+            logger.warning("GET /api/model/options refused: %s", skew_msg)
             raise HTTPException(status_code=503, detail=f"Restart required: {skew_msg}")
 
         from hermes_cli.inventory import build_model_options_payload, load_picker_context
@@ -231,7 +290,7 @@ def get_recommended_default_model(provider: str = "", profile: Optional[str] = N
         except HTTPException:
             raise  # an unknown ?profile= is the scope's 404, not an empty recommendation
         except Exception:
-            _log.exception("GET /api/model/recommended-default (nous) failed")
+            logger.exception("GET /api/model/recommended-default (nous) failed")
             return {"provider": "nous", "model": "", "free_tier": None}
 
     try:
@@ -250,7 +309,7 @@ def get_recommended_default_model(provider: str = "", profile: Optional[str] = N
     except HTTPException:
         raise  # an unknown ?profile= is the scope's 404, not an empty recommendation
     except Exception:
-        _log.exception("GET /api/model/recommended-default failed")
+        logger.exception("GET /api/model/recommended-default failed")
         return {"provider": slug, "model": "", "free_tier": None}
 
 
@@ -431,7 +490,7 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
         # invalid-model-serving failure the reporter hit.
         skew_msg = _dashboard_code_skew_guard()
         if skew_msg:
-            _log.warning("POST /api/model/set refused: %s", skew_msg)
+            logger.warning("POST /api/model/set refused: %s", skew_msg)
             raise HTTPException(status_code=503, detail=f"Restart required: {skew_msg}")
 
         # Expensive-model warning runs BEFORE the profile scope is entered: _profile_scope

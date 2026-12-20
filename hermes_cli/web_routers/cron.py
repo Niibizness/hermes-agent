@@ -919,7 +919,9 @@ async def cron_fire_webhook(request: Request):
     JWT). Gateway unreachable -> 503 so NAS retries; deliberately NO
     local-execution fallback.
     """
-    from plugins.cron_providers.chronos.verify import fire_verification_settings, get_fire_verifier
+    from plugins.cron_providers.chronos.verify import (
+        fire_claims_match_request, fire_verification_settings, get_fire_verifier,
+    )
 
     auth = request.headers.get("Authorization", "")
     token = auth[7:].strip() if auth.startswith("Bearer ") else ""
@@ -937,6 +939,8 @@ async def cron_fire_webhook(request: Request):
     job_id = (body or {}).get("job_id") if isinstance(body, dict) else None
     if not job_id:
         return JSONResponse({"error": "missing job_id"}, status_code=400)
+    if not fire_claims_match_request(claims, body):  # a token pinned to another job or slot
+        return JSONResponse({"error": "invalid fire token"}, status_code=401)
 
     # Walks every profile's job list (file I/O) — off the event loop.
     profile = await _run_cron_dashboard_io(_find_cron_job_profile, job_id)

@@ -19,6 +19,7 @@ from typing import Optional
 
 from hermes_cli.home_data_layout import (
     CREDENTIAL_STORE_DIRS, HERMES_PROTECTED_SUBPATHS, HOME_ENV_FILES, PROXY_TOKEN_FILE, SECRET_CACHE_STORES)
+from hermes_cli.profiles_export_scrub import GATEWAY_CONNECTION_STORES
 from hermes_platform.host.facts import os_family
 
 
@@ -326,6 +327,42 @@ HOME_CREDENTIAL_FILES = (".netrc", "_netrc", ".pgpass", ".npmrc", ".pypirc", ".g
 # and hidden by the dashboard Files API.
 HOME_CREDENTIAL_DIRS = (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".codex", ".config/gh", ".config/gcloud")
 
+# OS credential dirs + direnv .envrc (_BLOCKED_PROJECT_ENV_BASENAMES), as stores at a profile home's root.
+OS_CREDENTIAL_STORES = (*HOME_CREDENTIAL_DIRS, ".envrc")
+
+# Credential stores in a profile home, as paths relative to it, plus the directories where Hermes
+# keeps recovery copies of them. Never shipped in a profile export (hermes_cli.profiles), user-owned
+# (never overwritten) on a distribution install, and read-denied to the agent (get_read_block_error).
+# Add a store here when a writer or loader starts using one.
+PROFILE_CREDENTIAL_PATHS = frozenset({
+    "auth.json", "auth/google_oauth.json",
+    *HOME_ENV_FILES,                # .env + the 1Password service-account token (env_loader)
+    "npmrc",                        # npm registry auth (source_build)
+    ".anthropic_oauth.json",        # Anthropic OAuth tokens (credential_sources)
+    *GOOGLE_WORKSPACE_CREDENTIAL_FILES,
+    "google_chat_user_tokens", "google_chat_user_client_secret.json", "google_chat_user_oauth_pending.json",
+    "google_chat_user_token.json", "google_chat_user_oauth_pending",  # legacy single-user layouts
+    "slack_tokens.json",
+    "honcho.json",                  # Honcho apiKey + OAuth grant (oauth.refreshToken)
+    "mem0.json",                    # Mem0 api_key (self-hosted server key) next to its settings
+    "webhook_subscriptions.json",   # per-route HMAC secrets
+    "teams_pipeline_store.json",    # teams-pipeline catalog plugin: Graph subscription client_state (webhook shared secret)
+    *CREDENTIAL_STORE_DIRS,         # MCP OAuth tokens, vault, pairing, messaging sessions (both layouts)
+    "browser-profile", "browser_auth", "bot-desktop", "webapp",  # browser cookies / logins, Webapp sign-in
+    "browser-profiles", "browser_profiles",  # live CDP profiles, Browser Use CLI dir (Cookies, Login Data)
+    "feishu_comment_pairing.json",
+    *SECRET_CACHE_STORES,           # Bitwarden / 1Password value caches, Photon sidecar token
+    "workspace/meetings/node_token.json",  # google-meet catalog plugin: node RPC secret
+    "weixin/accounts",              # WeChat bot tokens + per-peer context tokens
+    ".copilot_jwt.json",            # exchanged Copilot API token
+    "proxy", PROXY_TOKEN_FILE,      # iron-proxy CA key + proxy tokens; `hermes proxy` caller token
+    "chrome-debug",                 # /browser connect Chrome profile (cookies, logins)
+    "home",                         # subprocess HOME: gh, git, ssh, npm and skill-CLI credentials
+    "backups", "state-snapshots", "backend_migration", "backend_migration.json",  # update/migration store copies
+    *GATEWAY_CONNECTION_STORES,     # saved gateways' session tokens + OAuth sign-ins
+    *OS_CREDENTIAL_STORES,
+})
+
 
 # Basename globs (matched case-folded) that name credential material wherever it sits. Outbound uploads
 # refuse or skip them under every root, including operator-allowed ones (agent.outbound_files).
@@ -553,11 +590,16 @@ _READ_DENIED_DIRS = (
      "is the Hermes Webapp sign-in directory and cannot be read directly.",
      "is a Hermes Webapp sign-in file (the browser credential or its sign-in records) and cannot be read directly."),
 )
-# The other credential trees (pairing, messaging-platform sessions) get a generic message.
+# Every other PROFILE_CREDENTIAL_PATHS store (a file, or a tree and everything under it: pairing, slack_tokens.json,
+# proxy/, the state-snapshots/ and backups/ copies of auth.json and .env, ...) gets a generic message, so the read
+# guard and the export scrub share one inventory. ``home`` is not read-denied: in containers and profile home mode it
+# is the terminal's working HOME, where the agent clones and edits its own files.
+_READ_ALLOWED_STORES = frozenset({"home"})
 _READ_DENIED_DIRS += tuple(
-    (store, "is a Hermes credential store directory and cannot be read directly.",
+    (store, "is a Hermes credential store and cannot be read directly.",
      "is inside a Hermes credential store and cannot be read directly.")
-    for store in CREDENTIAL_STORE_DIRS if store not in {entry[0] for entry in _READ_DENIED_DIRS})
+    for store in sorted(PROFILE_CREDENTIAL_PATHS - _READ_ALLOWED_STORES - {entry[0] for entry in _READ_DENIED_DIRS}
+                        - {name.replace(os.sep, "/") for name in _CREDENTIAL_FILE_NAMES}))
 
 
 # Device/fd paths whose reads hang the process. Checked by path only — no I/O.
@@ -604,8 +646,8 @@ def get_read_block_error(path: str) -> Optional[str]:
     Blocked: device/fd/proc files that hang reads or leak process state (``/dev/zero``,
     ``/proc/<pid>/environ``; the literal path and the one it resolves to), internal skill-hub
     caches (prompt-injection carriers), credential stores under HERMES_HOME, every profile home and
-    the global root (exact files, plus anything under ``mcp-tokens/``, ``browser-profile/``,
-    ``vault/`` and ``webapp/``), and project-local ``.env`` files anywhere on disk (``.env.example`` is the documented-shape substitute).
+    the global root (each ``PROFILE_CREDENTIAL_PATHS`` store but ``home/``, and anything under one, so
+    ``state-snapshots/`` and ``backups/`` copies of auth.json are covered too), and project-local ``.env`` files anywhere on disk (``.env.example`` is the documented-shape substitute).
 
     Callers that resolve relative paths against a non-process cwd (e.g.
     ``TERMINAL_CWD``) MUST pass an absolute path: ``resolve()`` here anchors at

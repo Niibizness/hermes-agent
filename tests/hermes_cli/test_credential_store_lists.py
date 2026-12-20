@@ -62,7 +62,8 @@ def test_the_shared_list_names_both_locations(home):
 
 
 def test_profile_credential_paths_list_both_locations(home):
-    from hermes_cli.profiles import PROFILE_CREDENTIAL_PATHS, profile_path_is_private
+    from agent.file_safety import PROFILE_CREDENTIAL_PATHS
+    from hermes_cli.profiles import profile_path_is_private
 
     for rel in _stores(home):
         assert rel in PROFILE_CREDENTIAL_PATHS, rel

@@ -44,7 +44,13 @@ def _subagent_auto_deny(command: str, description: str, **kwargs) -> str:
     return "deny"
 
 def _subagent_auto_approve(command: str, description: str, **kwargs) -> str:
-    """Auto-approve (opt-in YOLO via delegation.subagent_auto_approve): returns 'once'."""
+    """Auto-approve (opt-in via delegation.subagent_auto_approve): returns 'once', except for a prompt the gate
+    reserves for a person. It marks those by offering no session scope (``allow_session=False``: a command the
+    scanners could not read to the end, a manual-only class such as osascript that can discard unsaved work, a
+    protected-file write) or by ``smart_denied`` (overriding the guardian's DENY); YOLO cannot approve them either."""
+    if kwargs.get("smart_denied") or kwargs.get("allow_session") is False:
+        logger.warning("Subagent auto-approve refused a human-only prompt: %s (%s)", command, description)
+        return "deny"
     logger.warning("Subagent auto-approved dangerous command: %s (%s)", command, description)
     return "once"
 

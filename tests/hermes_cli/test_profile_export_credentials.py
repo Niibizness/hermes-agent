@@ -54,7 +54,7 @@ _DOT_DIRS = set(HOME_CREDENTIAL_DIRS)
 
 def _seed_stores(root):
     """Lay every credential store into a profile-shaped tree at *root*; returns their paths."""
-    from hermes_cli.profiles import PROFILE_CREDENTIAL_PATHS
+    from agent.file_safety import PROFILE_CREDENTIAL_PATHS
 
     stores = _EXTRA_STORES | PROFILE_CREDENTIAL_PATHS
     (root / "platforms").mkdir(parents=True)
@@ -131,7 +131,7 @@ class TestCredentialExclusion:
         from hermes_cli.backup import create_pre_update_backup, create_quick_snapshot
         from hermes_cli.config_backups import backup_config
         from hermes_cli.post_update import _backup_existing
-        from hermes_cli.profiles import PROFILE_CREDENTIAL_PATHS
+        from agent.file_safety import PROFILE_CREDENTIAL_PATHS
 
         profiles_root = tmp_path / "profiles"
         profile_dir = profiles_root / "testprofile"

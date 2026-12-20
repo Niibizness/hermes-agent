@@ -409,7 +409,7 @@ Both roles retain `execute_code` (programmatic tool calling) so children can bat
 ### What a worker can inherit and return
 
 - When an integration narrows a child's toolsets, `delegation.inherit_mcp_toolsets` defaults to `true`: the parent's MCP toolsets stay available. Set it to `false` to respect the narrower list without adding MCP back.
-- `delegation.subagent_auto_approve` defaults to `false`. The noninteractive worker approval callback normally denies commands needing approval. Enabling it grants those requests without asking. It is not a way to forward requests to chat; leave it off for untrusted tasks.
+- `delegation.subagent_auto_approve` defaults to `false`. The noninteractive worker approval callback normally denies commands needing approval. Enabling it grants those requests without asking, except prompts reserved for a person (a command too long or complex for the guard to read to the end, a manual-only class such as `osascript` that can discard unsaved work, a protected-file write, or overriding the guardian's DENY), which it refuses. A child routed to another profile is auto-approved only when that profile enables the setting too. It is not a way to forward requests to chat; leave it off for untrusted tasks.
 - `delegation.max_summary_chars` caps the summary returned to the parent at 24,000 characters by default. A smaller context budget can shorten it further. Zero removes only the static cap. Save large results to a file and return its path.
 
 ## Max Iterations

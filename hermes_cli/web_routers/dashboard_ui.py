@@ -16,6 +16,7 @@ from hermes_cli.config_backend import CONFIG_MUTATION_LOCK
 from hermes_cli.web_deps import late
 from hermes_cli.config import cfg_get
 from hermes_cli.web_routers._common import config_scoped_to_thread, config_write_allowed_or_409
+from hermes_cli.web_routers.status import _status_caller_verified
 from hermes_cli.web_server_dashboard import (
     _BUILTIN_DASHBOARD_THEMES, _discover_user_themes, _invalidate_plugins_hub_cache, _merged_plugins_hub,
     _plugin_consent_withheld,
@@ -51,11 +52,21 @@ def _set_dashboard_key(key: str, value, profile: Optional[str] = None) -> None:
         save_config(config)
 
 
+async def _public_route_profile(request: Optional[Request], profile: Optional[str]) -> Optional[str]:
+    """The ``?profile=`` a public route honours: none for a caller the auth gate would not accept,
+    since an unknown name's 404 names which profiles exist and naming one switches the process to
+    multi-profile hosting."""
+    return profile if await _status_caller_verified(request) else None
+
+
 @router.get("/api/dashboard/themes")
-async def get_dashboard_themes(profile: Optional[str] = None):
+async def get_dashboard_themes(profile: Optional[str] = None,
+                               request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
     """Available themes + the active one. Built-ins ship name/label/description only
     (the frontend owns their definitions in `web/src/themes/presets.ts`); user themes
-    from `~/.hermes/dashboard-themes/*.yaml` ship their normalised `definition`."""
+    from `~/.hermes/dashboard-themes/*.yaml` ship their normalised `definition`.
+    Public: an unverified caller's ``?profile=`` is ignored (see :func:`_public_route_profile`)."""
+    profile = await _public_route_profile(request, profile)
     def _run():
         config = load_config()
         active = cfg_get(config, "dashboard", "theme", default="default")
@@ -110,8 +121,11 @@ async def set_dashboard_font(body: FontSetBody, profile: Optional[str] = None):
 
 
 @router.get("/api/dashboard/plugins")
-async def get_dashboard_plugins(profile: Optional[str] = None):
-    """Return discovered dashboard plugins (excludes user-hidden and non-enabled ones)."""
+async def get_dashboard_plugins(profile: Optional[str] = None,
+                                request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
+    """Return discovered dashboard plugins (excludes user-hidden and non-enabled ones).
+    Public: an unverified caller's ``?profile=`` is ignored (see :func:`_public_route_profile`)."""
+    profile = await _public_route_profile(request, profile)
     def _run():
         hidden: list = cfg_get(load_config(), "dashboard", "hidden_plugins", default=[]) or []
         # The consent the asset route and the API gates apply, so no listed tab fails to load.

@@ -30,6 +30,7 @@ from hermes_cli.config import DEFAULT_CONFIG, OPTIONAL_ENV_VARS, read_raw_config
 from hermes_cli.config_providers import (
     _CAMEL_ALIASES, ENDPOINT_ADDRESS_FIELDS, _canonical_api_mode, _custom_provider_entry_to_provider_config,
 )
+from hermes_cli.web_routers.status import _status_caller_verified
 from hermes_cli.web_models import ConfigUpdate, EnvVarUpdate, EnvVarDelete, EnvVarReveal, CustomEndpointUpdate
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -116,7 +117,11 @@ async def get_defaults():
 
 
 @config_router.get("/api/config/schema")
-async def get_schema(profile: Optional[str] = None):
+async def get_schema(profile: Optional[str] = None,
+                     request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
+    # Public route: an unverified caller's ``?profile=`` is ignored (a 404 names which profiles
+    # exist, and naming one switches the process to multi-profile hosting).
+    profile = profile if await _status_caller_verified(request) else None
     # Discovery-driven provider options (voice command providers + memory
     # provider plugins) are merged per-request so providers added after server
     # start still show up, scoped to the requested profile's config. That merge

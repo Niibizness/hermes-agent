@@ -29,7 +29,8 @@ _VERDICT_EXIT = {
 
 def _docker_host_access(env_type: str) -> bool:
     """True when *env_type* is Docker and the configured Docker settings expose host paths (bind
-    mounts, or the cwd mounted at /workspace): the runtime guard then takes the normal flow.
+    mounts, ``docker_extra_args`` host flags, or the cwd mounted at /workspace): the runtime guard
+    then takes the normal flow.
 
     Read from the Docker settings themselves, not from the active backend's resolved config, so
     ``--env-type docker`` answers for Docker even when the configured backend is another one."""
@@ -41,10 +42,11 @@ def _docker_host_access(env_type: str) -> bool:
     _ensure_terminal_env_bridged()
     try:
         volumes = _parse_env_var("TERMINAL_DOCKER_VOLUMES", "[]", json.loads, "valid JSON")
+        extra_args = _parse_env_var("TERMINAL_DOCKER_EXTRA_ARGS", "[]", json.loads, "valid JSON")
     except ValueError:
         return True  # unreadable mounts: never claim isolation the runtime could not confirm
     return _docker_has_host_access({
-        "env_type": "docker", "docker_volumes": volumes,
+        "env_type": "docker", "docker_volumes": volumes, "docker_extra_args": extra_args,
         "docker_mount_cwd_to_workspace": _tenv_bool("TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE", "false"),
     })
 

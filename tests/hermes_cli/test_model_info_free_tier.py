@@ -36,21 +36,21 @@ def _write_model(model: dict) -> None:
 
 
 def test_a_fresh_free_tier_install_reports_the_welcome_model(free_tier_install):
-    from hermes_cli.web_routers.models import get_model_info
+    from hermes_cli.web_routers.models import _model_info
 
     _write_model(_EXAMPLE_MODEL)
 
-    info = get_model_info()
+    info = _model_info(None, True)
 
     assert (info["model"], info["provider"]) == ("nous/welcome", "nous")
 
 
 def test_an_explicit_provider_beside_the_free_tier_keeps_its_model(free_tier_install, monkeypatch):
-    from hermes_cli.web_routers.models import get_model_info
+    from hermes_cli.web_routers.models import _model_info
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
     _write_model(dict(_EXAMPLE_MODEL, provider="openrouter"))
 
-    info = get_model_info()
+    info = _model_info(None, True)
 
     assert (info["model"], info["provider"]) == ("anthropic/claude-opus-4.6", "openrouter")

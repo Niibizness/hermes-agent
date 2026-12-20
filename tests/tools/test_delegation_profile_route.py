@@ -533,3 +533,33 @@ def test_child_routed_back_to_the_launch_profile_uses_the_launch_profiles_contai
             assert terminal_tool._resolve_container_task_id("parent-task") == "profile:coder"
     finally:
         clear_session_vars(tokens)
+
+
+@pytest.mark.parametrize(("coder_opt_in", "expected"), [(False, "_subagent_auto_deny"), (True, "_subagent_auto_approve")])
+def test_parent_auto_approve_covers_a_routed_child_only_when_its_profile_opts_in_too(two_profiles, coder_opt_in, expected):
+    """``delegation.subagent_auto_approve`` on the launching profile does not auto-approve commands for a child
+    routed to a profile that has it off: the stricter of the two settings applies."""
+    from agent.subagents.child_run import _ChildRun
+    from tools.terminal_tool import _get_approval_callback
+
+    launch, coder = two_profiles
+    _set_config(launch, delegation={"subagent_auto_approve": True})
+    _set_config(coder, delegation={"subagent_auto_approve": coder_opt_in})
+    seen = {}
+
+    class _Child:
+        provider, model, _delegate_profile_home = "custom", "coder-model", coder
+
+        def run_conversation(self, user_message, **kw):
+            seen["callback"] = getattr(_get_approval_callback(), "__name__", None)
+            return {"final_response": "ok", "completed": True}
+
+    class _Parent:
+        _current_task_id = None
+
+    run = _ChildRun(_Child(), _Parent(), 0, "clean up", None, None)
+    with patch("agent.subagents.child_run._create_isolated_worktree", return_value=None):
+        run.seed_workspace()
+        result, failure, _ = run.await_child()
+    assert failure is None and result["final_response"] == "ok"
+    assert seen["callback"] == expected

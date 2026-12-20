@@ -18,7 +18,9 @@ from agent.interrupt_compat import request_hard_interrupt
 from agent.session_activity import format_iteration_progress
 from dataclasses import dataclass, field
 from tools.builtin.files import state as file_state
-from agent.subagents.config import _get_child_timeout, _get_subagent_approval_callback, _get_worktree_isolation
+from agent.subagents.config import (
+    _get_child_timeout, _get_subagent_approval_callback, _get_worktree_isolation, _subagent_auto_deny,
+)
 from agent.subagents.progress import _quiet, _resolve_workspace_hint, _safe_progress
 from agent.subagents.registry import (
     _capture_gateway_steer_authority, _close_subagent_steering, _mark_subagent_resumable, _register_subagent,
@@ -1134,6 +1136,10 @@ class _ChildRun:
             with child_profile_scope(child), delegated_child_context(
                 str(getattr(child, "session_id", "") or ""), delegation_id=_kernel_owner_session_id(child),
             ):
+                # The parent's auto-approve opt-in (the initializer's callback) does not cover a child routed to a
+                # profile that has it off: both profiles must allow it, as the stricter approval mode wins.
+                if _get_subagent_approval_callback() is _subagent_auto_deny:
+                    set_approval_callback(_subagent_auto_deny)
                 return child.run_conversation(
                     user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
                 )

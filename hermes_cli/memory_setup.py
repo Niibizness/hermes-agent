@@ -126,15 +126,20 @@ def _schema_of(provider) -> list:
 
 
 def _get_available_providers() -> list:
-    """Discover memory providers from plugins/memory/ as ``(name, setup_hint, provider)`` tuples."""
+    """Discover memory providers from plugins/memory/ as ``(name, setup_hint, provider)`` tuples. A user
+    provider that is not turned on is listed as ``provider=None`` without running its code; it loads
+    once the operator chooses it (:func:`_chosen_provider`)."""
     try:
-        from plugins.memory import discover_memory_providers, load_memory_provider
+        from plugins.memory import discover_memory_providers, listing_may_import, load_memory_provider
         raw = discover_memory_providers()
     except Exception:
         raw = []
 
     results = []
     for name, desc, available in raw:
+        if not listing_may_import(name):
+            results.append((name, "not enabled yet; loads when chosen", None))
+            continue
         try:
             provider = load_memory_provider(name)
             if not provider:
@@ -154,6 +159,17 @@ def _get_available_providers() -> list:
             setup_hint = "local"
         results.append((name, setup_hint, provider))
     return results
+
+
+def _chosen_provider(name: str, provider):
+    """The provider the operator chose, loading one the listing left unloaded; None when it fails to load."""
+    if provider is not None:
+        return provider
+    from plugins.memory import load_memory_provider
+    provider = load_memory_provider(name)
+    if provider is None:
+        print(f"\n  Memory provider '{name}' failed to load.\n")
+    return provider
 
 
 def _find_provider(providers: list, provider_name: str):
@@ -204,6 +220,8 @@ def cmd_setup_provider(provider_name: str) -> None:
             print("  Run 'hermes memory setup' to see available providers.\n")
         return
     name, _, provider = match
+    if (provider := _chosen_provider(name, provider)) is None:
+        return
 
     _clear_interactive_transition()
     dep_status = _install_dependencies(name)
@@ -316,6 +334,8 @@ def cmd_setup(args) -> None:
         return
 
     name, _, provider = providers[selected]
+    if (provider := _chosen_provider(name, provider)) is None:
+        return
     _clear_interactive_transition()
     dep_status = _install_dependencies(name)
     config = load_config()

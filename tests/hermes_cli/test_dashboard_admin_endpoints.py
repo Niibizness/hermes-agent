@@ -275,6 +275,11 @@ class ScopedProvMemoryProvider(MemoryProvider):
         plugin_dir = home / "plugins" / "scopedprov"
         plugin_dir.mkdir(parents=True)
         (plugin_dir / "__init__.py").write_text(self._SCOPEDPROV_INIT, encoding="utf-8")
+        from hermes_cli.config import load_config, save_config
+
+        cfg = load_config()  # a user provider is probed for the hub only once it is turned on
+        cfg.setdefault("plugins", {})["enabled"] = ["scopedprov"]
+        save_config(cfg)
         _invalidate_plugins_hub_cache()
         activate_multi_profile_hosting()  # the conftest resets the latch after the test
 

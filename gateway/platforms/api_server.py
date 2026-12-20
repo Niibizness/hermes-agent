@@ -3343,7 +3343,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         a long turn never trips NAS's timeout; the store CAS claim guards double-fire on retry."""
         # Startup-wait budget starts here so a slow JWKS fetch cannot outlast the forwarder timeout.
         received_at = asyncio.get_running_loop().time()
-        from plugins.cron_providers.chronos.verify import fire_verification_settings, get_fire_verifier
+        from plugins.cron_providers.chronos.verify import fire_claims_match_request, fire_verification_settings, get_fire_verifier
         auth = request.headers.get("Authorization", "")
         token = auth[7:].strip() if auth.startswith("Bearer ") else ""
         verifier = get_fire_verifier()
@@ -3368,11 +3368,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             job_id = (body or {}).get("job_id")
             if not job_id:
                 return web.json_response({"error": "missing job_id"}, status=400)
-            # `hermes pause` ESTOP: refuse the fire, NAS retries. After JWT verify (no leak to unauth callers)
-            # and after the drain check (drain is transient shutdown, ESTOP is
-            # operator override). 503 + Retry-After reschedules the job via NAS
-            # retry or the misfire backstop rather than silently dropping it —
-            # matches _CRON_FIRE_RETRY_AFTER_SECONDS in web_routers/cron.py.
+            if not fire_claims_match_request(claims, body):  # a token pinned to another job or slot
+                return _error_response("invalid fire token", 401, err_type="authentication_error")
+            # `hermes pause` ESTOP: refuse the fire, NAS retries. After JWT verify (no leak to unauth callers) and the drain
+            # check (drain is transient shutdown, ESTOP is operator override). 503 + Retry-After reschedules the job via NAS
+            # retry or the misfire backstop rather than silently dropping it (_CRON_FIRE_RETRY_AFTER_SECONDS, web_routers/cron.py).
             with suppress(ImportError):
                 from agent.estop import check_paused as _estop_check_paused
                 if _estop_check_paused("cron-webhook", logger):

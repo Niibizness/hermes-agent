@@ -11,6 +11,15 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _fresh_probes(monkeypatch):
+    """Probes are single-flight and cached per process; each test starts with none."""
+    from hermes_cli.web_routers import models as router
+    monkeypatch.setattr(router, "_CONTEXT_PROBES", router._ContextProbes())
+
 
 def _config(model: str, provider: str, base_url: str) -> dict:
     return {"model": {"default": model, "provider": provider, "base_url": base_url}}
@@ -34,7 +43,7 @@ def test_model_info_degrades_when_the_context_probe_exceeds_its_budget(monkeypat
     monkeypatch.setattr(metadata, "get_model_context_length", _hanging_probe)
 
     started = time.monotonic()
-    info = router.get_model_info()
+    info = router._model_info(None, True)
     elapsed = time.monotonic() - started
 
     # The response degrades to "auto context unknown" instead of hanging…
@@ -60,7 +69,7 @@ def test_model_info_surfaces_the_context_value_when_the_probe_is_fast(monkeypatc
 
     monkeypatch.setattr(metadata, "get_model_context_length", _fast_probe)
 
-    info = router.get_model_info()
+    info = router._model_info(None, True)
 
     assert info["model"] == "some-model"
     assert info["auto_context_length"] == 131072
@@ -94,7 +103,7 @@ def test_model_info_bounds_the_endpoint_key_lookup_behind_a_held_auth_lock(monke
     assert held.wait(5)
     try:
         started = time.monotonic()
-        info = router.get_model_info()
+        info = router._model_info(None, True)
         elapsed = time.monotonic() - started
     finally:
         release.set()

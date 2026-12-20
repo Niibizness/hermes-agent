@@ -142,21 +142,11 @@ def _container_profile() -> str:
 from approval.context import get_current_session_key
 from gateway.session_context import get_session_env
 from utils import is_truthy_value
+from terminal_backends.docker_host_access import extra_args_grant_host_access, volume_uses_host_path
 from approval.gate import (
     check_all_command_guards as _check_all_guards_impl,
     check_preconfirmed_command_guards as _check_preconfirmed_guards,
 )
-
-
-def _docker_volume_uses_host_path(volume_spec: str) -> bool:
-    """Return True when a docker volume spec bind-mounts a host path."""
-    if not isinstance(volume_spec, str):
-        return False
-    vol = volume_spec.strip()
-    return bool(vol) and (
-        vol.startswith(("/", "~", "./", "../")) or
-        (len(vol) >= 3 and vol[1] == ":" and vol[2] in ("/", "\\"))
-    )
 
 
 def _docker_has_host_access(config: dict[str, Any]) -> bool:
@@ -167,7 +157,9 @@ def _docker_has_host_access(config: dict[str, Any]) -> bool:
     # is not (a backend launched under /root has no config host_cwd): never assume an empty sandbox.
     if config.get("docker_mount_cwd_to_workspace"):
         return True
-    return any(_docker_volume_uses_host_path(vol) for vol in config.get("docker_volumes", []))
+    # docker_extra_args reach `docker run` verbatim: a bind, the socket or --privileged there is host access too.
+    return (any(volume_uses_host_path(vol) for vol in config.get("docker_volumes", []))
+            or extra_args_grant_host_access(config.get("docker_extra_args")))
 
 
 def _check_all_guards(command: str, env_type: str,

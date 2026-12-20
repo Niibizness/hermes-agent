@@ -16,15 +16,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from agent.file_safety import HOME_CREDENTIAL_DIRS
+from agent.file_safety import OS_CREDENTIAL_STORES as _OS_CREDENTIAL_STORES, PROFILE_CREDENTIAL_PATHS
 from hermes_cli.archive_safe import (
     archive_root_dirs, make_targz, normalize_archive_parts, safe_extract_targz, write_staged_archive_file)
 from hermes_cli import config_backend as _config_backend, projects_db
 from hermes_cli.profiles_config import _migrate_profile_config_if_outdated
-from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, SECRET_CACHE_STORES, is_proxy_token_path, provider_plugin_snapshot_dir
+from hermes_cli.home_data_layout import HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, is_proxy_token_path, provider_plugin_snapshot_dir
 from hermes_cli.profiles_remove import _rmtree_make_writable, _rmtree_with_retry, delete_failed_error, delete_incomplete_message, record_delete_finished, wait_profile_unowned
 from hermes_cli.profiles_export_scrub import (
-    GATEWAY_CONNECTION_STORE_RE as _GATEWAY_CONNECTION_STORE_RE, GATEWAY_CONNECTION_STORES as _GATEWAY_CONNECTION_STORES,
+    GATEWAY_CONNECTION_STORE_RE as _GATEWAY_CONNECTION_STORE_RE,
     scrub_export_secrets as _scrub_export_secrets)
 from hermes_cli.profiles_run_elsewhere import own_profile_dir_when_unlistable, without_profiles_run_elsewhere
 from hermes_constants import (
@@ -155,40 +155,6 @@ def _clone_all_copytree_ignore(source_dir: Path):
 
     return _ignore
 
-# OS credential dirs (file_safety.HOME_CREDENTIAL_DIRS) + direnv .envrc (_BLOCKED_PROJECT_ENV_BASENAMES).
-_OS_CREDENTIAL_STORES = (*HOME_CREDENTIAL_DIRS, ".envrc")
-
-# Credential stores in a profile home, as paths relative to it, plus the directories where Hermes
-# keeps recovery copies of them. Never shipped in a profile export, and user-owned (never
-# overwritten) on a distribution install. Add a store here when a writer or loader starts using one.
-PROFILE_CREDENTIAL_PATHS = frozenset({
-    "auth.json", "auth/google_oauth.json",
-    *HOME_ENV_FILES,                # .env + the 1Password service-account token (env_loader)
-    "npmrc",                        # npm registry auth (source_build)
-    ".anthropic_oauth.json",        # Anthropic OAuth tokens (credential_sources)
-    "google_token.json", "google_oauth_pending.json", "google_client_secret.json",
-    "google_chat_user_tokens", "google_chat_user_client_secret.json", "google_chat_user_oauth_pending.json",
-    "google_chat_user_token.json", "google_chat_user_oauth_pending",  # legacy single-user layouts
-    "slack_tokens.json",
-    "honcho.json",                  # Honcho apiKey + OAuth grant (oauth.refreshToken)
-    "mem0.json",                    # Mem0 api_key (self-hosted server key) next to its settings
-    "webhook_subscriptions.json",   # per-route HMAC secrets
-    "teams_pipeline_store.json",    # teams-pipeline catalog plugin: Graph subscription client_state (webhook shared secret)
-    *CREDENTIAL_STORE_DIRS,         # MCP OAuth tokens, vault, pairing, messaging sessions (both layouts)
-    "browser-profile", "browser_auth", "bot-desktop", "webapp",  # browser cookies / logins, Webapp sign-in
-    "browser-profiles", "browser_profiles",  # live CDP profiles, Browser Use CLI dir (Cookies, Login Data)
-    "feishu_comment_pairing.json",
-    *SECRET_CACHE_STORES,           # Bitwarden / 1Password value caches, Photon sidecar token
-    "workspace/meetings/node_token.json",  # google-meet catalog plugin: node RPC secret
-    "weixin/accounts",              # WeChat bot tokens + per-peer context tokens
-    ".copilot_jwt.json",            # exchanged Copilot API token
-    "proxy", "proxy_token",         # iron-proxy CA key + proxy tokens; `hermes proxy` caller token
-    "chrome-debug",                 # /browser connect Chrome profile (cookies, logins)
-    "home",                         # subprocess HOME: gh, git, ssh, npm and skill-CLI credentials
-    "backups", "state-snapshots", "backend_migration", "backend_migration.json",  # update/migration store copies
-    *_GATEWAY_CONNECTION_STORES,    # saved gateways' session tokens + OAuth sign-ins (sidecars: _STORE_COPY_RE)
-    *_OS_CREDENTIAL_STORES,
-})
 _CREDENTIAL_PATH_PARTS = tuple(tuple(p.casefold().split("/")) for p in PROFILE_CREDENTIAL_PATHS)
 
 # Copies Hermes' writers leave beside a store at the profile root, matched case-folded. Any

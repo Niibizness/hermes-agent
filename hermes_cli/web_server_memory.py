@@ -31,6 +31,11 @@ def _load_memory_provider(name: str, *, register_skills: Optional[bool] = None):
         return None
 
 
+def _listing_may_import(name: str) -> bool:
+    from plugins.memory import listing_may_import
+    return listing_may_import(name)
+
+
 def _memory_provider_manifest(name: str) -> dict[str, Any]:
     try:
         from hermes_cli.memory_setup import memory_provider_dependency_inputs
@@ -332,8 +337,11 @@ def _memory_provider_status(row: dict[str, Any], setup: dict[str, Any], configur
     return "ready" if row["available"] else "unavailable"
 
 
-def _discover_memory_provider_statuses() -> list[dict[str, Any]]:
+def _discover_memory_provider_statuses(named: str = "") -> list[dict[str, Any]]:
+    """Every memory provider's status row. A user provider that is not turned on is listed without
+    running its code, except ``named``: the one an operator action is selecting, which loads anyway."""
     from hermes_cli.config import load_config
+    from plugins.plugin_loader import probe_availability
     discovered: dict[str, dict[str, Any]] = {}
     try:
         from plugins.memory import discover_memory_providers
@@ -362,7 +370,10 @@ def _discover_memory_provider_statuses() -> list[dict[str, Any]]:
     for name in sorted(discovered):
         row = discovered[name]
         missing = row["missing"]
-        provider = None if missing else _load_memory_provider(name)
+        listed_only = name != named and not _listing_may_import(name)
+        provider = None if missing or listed_only else _load_memory_provider(name)
+        if name == named and not missing:  # discovery left it unloaded; judge the loaded instance
+            row["available"] = probe_availability(lambda: provider)
         setup = _memory_provider_setup_info(name)
         configured = False if missing else _memory_provider_is_configured(name, provider)
         schema_fields = [] if missing else _normalize_memory_provider_schema(name, provider)
@@ -380,7 +391,7 @@ def _discover_memory_provider_statuses() -> list[dict[str, Any]]:
 def _require_memory_provider_ready(name: str) -> None:
     if not name:
         return
-    row = next((r for r in _discover_memory_provider_statuses() if r["name"] == name), None)
+    row = next((r for r in _discover_memory_provider_statuses(named=name) if r["name"] == name), None)
     if row is None:
         raise HTTPException(status_code=400, detail=f"Unknown memory provider '{name}'.")
     if row["status"] != "ready":

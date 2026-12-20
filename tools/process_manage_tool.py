@@ -2,10 +2,13 @@
 terminal(background=true) processes held by the process registry."""
 
 import json
+import threading
 
+from approval.gate import check_dangerous_command
 from terminal_backends.process_registry import _not_found, _redact_process_result, process_registry
 from terminal_backends.process_registry_wait import process_deadline_floor
 from tools.registry import registry, tool_error
+from tools.terminal_tool import _docker_has_host_access, _get_approval_callback, _get_env_config
 
 PROCESS_SCHEMA = {
     "name": "process_manage",
@@ -83,6 +86,36 @@ _SESSION_ACTIONS = {
 }
 
 
+# Text written to a session's stdin since its last line end: a command split across write calls is
+# judged whole when its line is finished (``write "rm -rf "`` then ``submit "/"``).
+_pending_line: dict[str, str] = {}
+_pending_lock = threading.Lock()
+_PENDING_LINE_CAP = 65536
+
+
+def _stdin_guard(session_id: str, action: str, data: str) -> str | None:
+    """Stdin of a background shell or interpreter runs as commands, so it passes the same guards as a
+    terminal command (hardline floor, ``approvals.deny``, the approval prompt). Returns the refusal
+    JSON, or None when the text may be sent."""
+    with _pending_lock:
+        text = _pending_line.get(session_id, "") + data
+    config = _get_env_config()
+    approval = check_dangerous_command(text, config["env_type"], approval_callback=_get_approval_callback(),
+                                       has_host_access=_docker_has_host_access(config))
+    if not approval["approved"]:
+        body = {key: value for key, value in approval.items() if key != "approved"}
+        body.setdefault("status", "blocked")
+        body["error"] = approval.get("message") or f"Input denied: {approval.get('description', 'flagged')}"
+        return json.dumps(body, ensure_ascii=False)
+    with _pending_lock:
+        tail = "" if action == "submit" else text.replace("\r", "\n").rsplit("\n", 1)[-1]
+        if tail:
+            _pending_line[session_id] = tail[-_PENDING_LINE_CAP:]
+        else:
+            _pending_line.pop(session_id, None)
+    return None
+
+
 def _handle_process(args, **kw):
     action = args.get("action", "")
     # Coerce to string — some models send session_id as an integer
@@ -102,6 +135,9 @@ def _handle_process(args, **kw):
         if not allowed:
             return json.dumps(_not_found(session_id), ensure_ascii=False)
         handler, redact = _SESSION_ACTIONS[action]
+        if action in ("write", "submit") and (
+                refusal := _stdin_guard(session_id, action, str(args.get("data", "")))) is not None:
+            return refusal
         from tools.process_registry_wait_policy import apply_wait_poll_policy
         result = apply_wait_poll_policy(action, session_id, handler(session_id, args), kw.get("task_id"))
         return json.dumps(_redact_process_result(result) if redact else result, ensure_ascii=False)

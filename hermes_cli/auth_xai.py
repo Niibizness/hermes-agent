@@ -28,6 +28,8 @@ if TYPE_CHECKING:  # annotation-only; the runtime import would be a cycle
 logger = logging.getLogger("hermes_cli.auth")
 
 _RELOGIN = "Re-authenticate with `hermes model`."
+# Token-endpoint error bodies are shown to the user and logged; cap them like auth_openrouter does.
+_ERROR_BODY_LIMIT = 2048
 
 
 def _clean(value: Any) -> str:
@@ -434,7 +436,7 @@ def refresh_xai_oauth_pure(
             data={"grant_type": "refresh_token", "client_id": XAI_OAUTH_CLIENT_ID, "refresh_token": refresh_token},
         )
     if response.status_code != 200:
-        detail = response.text.strip()
+        detail = response.text.strip()[:_ERROR_BODY_LIMIT]
         suffix = f" Response: {detail}" if detail else ""
         # 403 is almost always a tier/entitlement gate; re-login won't fix it, so use a separate
         # code and format_auth_error skips the re-authenticate hint.
@@ -628,7 +630,7 @@ def _xai_oauth_request_device_code(client: httpx.Client, *, scope: str = XAI_OAU
     if response.status_code != 200:
         raise _xai_err(
             f"xAI device-code request failed (HTTP {response.status_code})."
-            + (f" Response: {response.text.strip()}" if response.text else ""),
+            + (f" Response: {detail}" if (detail := response.text.strip()[:_ERROR_BODY_LIMIT]) else ""),
             "device_code_request_failed",
         )
     payload = response.json()
@@ -653,7 +655,8 @@ def _xai_oauth_poll_device_token(
                 )
 
     def _error(response, error_payload) -> Exception:
-        description = error_payload.get("error_description") or error_payload.get("error") or response.text
+        description = str(error_payload.get("error_description") or error_payload.get("error") or response.text)
+        description = description.strip()[:_ERROR_BODY_LIMIT]
         err = _xai_err(f"xAI device-code token polling failed: {description}", "xai_device_token_failed")
         err.oauth_error_code = str(error_payload.get("error") or "")  # a declined or expired code is a walk-away
         return err

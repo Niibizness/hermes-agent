@@ -70,6 +70,18 @@ def verify_nas_fire_token(*, token: str, expected_audience: str, jwks_or_key: Op
     return claims
 
 
+# Request-body fields a fire token may pin. NAS's contract (chronos-managed-cron-contract.md) does not
+# mint them yet, so an absent claim admits any body; a present one must match, so once NAS binds its
+# tokens a captured one cannot fire another job or another slot.
+_BOUND_FIRE_FIELDS = ("job_id", "fire_at")
+
+
+def fire_claims_match_request(claims: dict[str, Any], body: dict[str, Any]) -> bool:
+    """False when a verified fire token pins a ``job_id``/``fire_at`` the request body does not carry.
+    Every fire handler calls this after verifying, before touching the job."""
+    return all(claims[field] == body.get(field) for field in _BOUND_FIRE_FIELDS if field in claims)
+
+
 def fire_verification_settings() -> dict[str, Any]:
     """Verifier kwargs (``expected_audience``, ``jwks_or_key``, ``issuer``) read from the ROOT
     config's Chronos keys (``settings.py``), whatever profile scope or launch profile is current.
