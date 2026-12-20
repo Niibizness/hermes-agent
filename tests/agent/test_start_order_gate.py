@@ -130,6 +130,29 @@ def _wedge_first_tool(agent, wedged_name, dispatched, stop):
     agent._invoke_tool = MagicMock(side_effect=_invoke)
 
 
+def test_abandon_during_start_callback_prevents_late_dispatch():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent.tool_executor import _BatchAbandoned, _StartOrderGate, _WorkerStartOnce
+
+    gate = _StartOrderGate(30)
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_start():
+        entered.set()
+        release.wait(30)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        start = workers.submit(_WorkerStartOnce(gate, 0, "write_file").advance, blocked_start)
+        try:
+            assert entered.wait(5)
+            workers.submit(gate.abandon).result(timeout=5)
+        finally:
+            release.set()
+        with pytest.raises(_BatchAbandoned):
+            start.result(timeout=5)
+
+
 def test_wedged_dispatch_does_not_starve_later_tools(monkeypatch):
     """A tool wedged during dispatch must not block the rest of the batch.
 

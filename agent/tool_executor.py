@@ -1285,9 +1285,16 @@ class _StartOrderGate:
         self.abandoned = threading.Event()
 
     def abandon(self) -> None:
-        self.abandoned.set()
         with self._condition:
+            self.abandoned.set()
             self._condition.notify_all()
+
+    def claim_dispatch(self, started: set[int], index: int, tool_name: str) -> None:
+        """Serialize the last check before invocation with abandonment and slot reporting."""
+        with self._condition:
+            if self.abandoned.is_set():
+                raise _BatchAbandoned(tool_name)
+            started.add(index)
 
     def begin_in_order(self, order: int, callback=None, *, tool_name: str = "") -> bool:
         """Wait for ``order``, run ``callback``, advance. Returns False if abandoned."""
@@ -1305,19 +1312,20 @@ class _StartOrderGate:
                     "start-order gate timed out for %s (order=%d next=%d); proceeding out of order",
                     tool_name or "tool", order, self._next_order,
                 )
-            try:
-                if callback is not None:
-                    callback()
-            finally:
+        # Keep this slot until preflight finishes, but never block abandon() on user code.
+        try:
+            if callback is not None:
+                callback()
+        finally:
+            with self._condition:
                 self._next_order = max(self._next_order, order + 1)
                 self._condition.notify_all()
-        return True
+        return not self.abandoned.is_set()
 
 
 class _WorkerStartOnce:
     """One worker's handle on the start-order gate: advances at most once, raising
-    ``_BatchAbandoned`` when the batch was abandoned. A callback means a real dispatch begins.
-    The deadline check records it under the lock ``abandon()`` takes, so an unrecorded slot never ran."""
+    ``_BatchAbandoned`` when the batch was abandoned during or before preflight."""
 
     def __init__(self, gate: _StartOrderGate, order: int, tool_name: str) -> None:
         self._gate, self._order, self.tool_name, self._advanced = gate, order, tool_name, False
@@ -1359,17 +1367,18 @@ class _ConcurrentBatch:
     def _begin_before_deadline(self, index: int, start_gate: _WorkerStartOnce):
         """``start_gate.advance`` that refuses a dispatch once the deadline passed: the turn thread may be
         inside ``on_progress`` then, so a worker freed meanwhile must not start a queued call."""
-        def checked(callback):
-            if self.past_deadline():
-                self.timed_out_indices.add(index)
-                raise _BatchAbandoned(start_gate.tool_name)
-            self.started_indices.add(index)
-            callback()
-
         def begin(callback=None):
             self.admissions[index].set()  # every path reaches here after before_call decided
-            start_gate.advance(None if callback is None else lambda: checked(callback))
+            def checked():
+                self._check_deadline(index)
+                callback()
+            start_gate.advance(None if callback is None else checked)
         return begin
+
+    def _check_deadline(self, index: int) -> None:
+        if self.past_deadline():
+            self.timed_out_indices.add(index)
+            raise _BatchAbandoned(self.parsed_calls[index].name)
 
     def _dispatch_worker(self, index: int, ref: _ToolCallRef, scope_block, start_gate: _WorkerStartOnce) -> Optional[_ToolOutcome]:
         """Run one call through the middleware and synthesize its slot outcome; ``None`` when
@@ -1381,18 +1390,21 @@ class _ConcurrentBatch:
         start = time.time()
         blocked = dispatched = False
         facts = DispatchFacts()
+
+        def invoke(next_args):
+            self._check_deadline(index)
+            self.gate.claim_dispatch(self.started_indices, index, ref.name)
+            return agent._invoke_tool(
+                ref.name, next_args, ref.task_id, ref.call_id, messages=self.messages,
+                pre_tool_block_checked=True, skip_tool_request_middleware=True,
+                skip_tool_execution_middleware=True, tool_request_middleware_trace=list(ref.trace),
+            )
+
         try:
             managed = _run_agent_tool_execution_middleware(
                 agent,
                 **ref.middleware_kwargs(),
-                execute=lambda next_args: agent._invoke_tool(
-                    ref.name, next_args, ref.task_id, ref.call_id,
-                    messages=self.messages,
-                    pre_tool_block_checked=True,
-                    skip_tool_request_middleware=True,
-                    skip_tool_execution_middleware=True,
-                    tool_request_middleware_trace=list(ref.trace),
-                ),
+                execute=invoke,
                 scope_block=scope_block,
                 display_index=index + 1,
                 begin_execution=self._begin_before_deadline(index, start_gate),
