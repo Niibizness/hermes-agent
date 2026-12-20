@@ -1489,6 +1489,7 @@ def _run_no_agent_job(
 
 def _apply_monitor_gate(
     job: dict, job_id: str, job_name: str, extra_prompt: Optional[str], staged: Optional[list] = None,
+    *, cancel_event: Optional[_CancelEventLike] = None,
 ) -> tuple[Optional[tuple], Optional[str], Optional[str]]:
     """Monitor gate (hash-suppressed change detection). Must run BEFORE any agent machinery so an
     unchanged tick costs no LLM/delivery. Returns ``(early_result | None, extra_prompt,
@@ -1499,7 +1500,9 @@ def _apply_monitor_gate(
 
     if not job_has_monitor(job):
         return None, extra_prompt, None
-    _mon = check_monitor(job, commit=staged is None)  # ``staged``: observe only, hand the new state back
+    _mon = check_monitor(job, commit=staged is None, cancel_event=cancel_event)
+    if cancel_event is not None and cancel_event.is_set():
+        return (False, "", "", cancel_reason(cancel_event)), extra_prompt, None
     if staged is not None and _mon.staged is not None:
         staged.append(_mon.staged)
     _mon_now = _hermes_now().strftime("%Y-%m-%d %H:%M:%S")

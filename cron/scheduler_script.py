@@ -250,7 +250,8 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
     """POSIX: TERM the script's process group, then KILL if ANY member survived (a survivor holds
     the pipe write ends open and the caller's communicate() would block on EOF forever)."""
     try:
-        process_group = os.getpgid(proc.pid)
+        # start_new_session makes the leader's PID the group ID. getpgid fails once it exits.
+        process_group = proc.pid
         os.killpg(process_group, signal.SIGTERM)  # windows-footgun: ok — POSIX-only branch
     except (ProcessLookupError, PermissionError, OSError):
         return
@@ -299,12 +300,43 @@ def _drain_script_pipes(proc: subprocess.Popen) -> None:
         return
     with contextlib.suppress(OSError):
         proc.kill()
-    for stream in (proc.stdout, proc.stderr):
-        with contextlib.suppress(OSError):
-            if stream is not None:
-                stream.close()
+    # Windows communicate() reader threads own and close these streams. Closing one here
+    # waits on the reader's lock until every inherited write handle has been released.
+    if sys.platform != "win32":
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError):
+                if stream is not None:
+                    stream.close()
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=5.0)
+
+
+def _resume_in_script_job(proc: subprocess.Popen):
+    """Assign the suspended leader before it can create a child or exit."""
+    import psutil
+    import win32job
+
+    job = win32job.CreateJobObject(None, "")
+    try:
+        win32job.AssignProcessToJobObject(job, int(proc._handle))
+        psutil.Process(proc.pid).resume()
+    except BaseException:
+        job.Close()
+        raise
+    return job
+
+
+def _stop_script(proc: subprocess.Popen, windows_job) -> None:
+    if windows_job is not None:
+        import win32job
+
+        win32job.TerminateJobObject(windows_job, 1)
+    elif sys.platform != "win32" and proc.poll() is not None:
+        # The leader has gone, but the session it started can still hold the pipes.
+        _terminate_process_group(proc)
+    else:
+        _terminate_cron_script_tree(proc)
+    _drain_script_pipes(proc)
 
 
 def _windows_cron_bootstrap_argv(
@@ -471,6 +503,7 @@ def _run_job_script(
     if path is None:
         return False, err or "invalid script path"
     script_timeout = _get_script_timeout()
+    windows_job = None
     try:
         argv, env_overlay, err = _script_argv(path, interpreter)
         if argv is None:
@@ -487,8 +520,10 @@ def _run_job_script(
             "errors": "replace",
         }
         if sys.platform == "win32":
+            from win32process import CREATE_SUSPENDED
+
             popen_kwargs = {
-                "creationflags": windows_hide_flags()
+                "creationflags": windows_hide_flags() | CREATE_SUSPENDED
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
                 # Lossy UTF-8 decode — locale-mismatched bytes from the STT command must not raise in the
                 # reader threads on non-UTF-8 Windows (#45099).
@@ -511,19 +546,24 @@ def _run_job_script(
         proc = subprocess.Popen(
             argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             cwd=workdir or str(path.parent), env=env, **popen_kwargs)
+        if sys.platform == "win32":
+            try:
+                windows_job = _resume_in_script_job(proc)
+            except BaseException:
+                proc.kill()
+                _drain_script_pipes(proc)
+                raise
         deadline = time.monotonic() + script_timeout
         while True:
             # Tree-kill on cancel AND timeout: killpg misses setsid grandchildren (watchdogs,
             # backgrounded shell jobs); kill_process_tree snapshots descendants BEFORE signalling.
             if cancel_event is not None and cancel_event.is_set():
-                _terminate_cron_script_tree(proc)
-                _drain_script_pipes(proc)
+                _stop_script(proc, windows_job)
                 from cron.cancellation import cancel_reason
                 return False, f"Script cancelled: {cancel_reason(cancel_event)}"
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _terminate_cron_script_tree(proc)
-                _drain_script_pipes(proc)
+                _stop_script(proc, windows_job)
                 # Phase 4a (#85125): a script timeout must leave ZERO living descendants. killpg only
                 # reaches the script's own process group — a grandchild that called setsid (backgrounded
                 # shell jobs, watchdogs) escapes it and keeps running after the job reports failure (#71148
@@ -559,6 +599,9 @@ def _run_job_script(
         return True, stdout
     except Exception as exc:
         return False, f"Script execution failed: {exc}"
+    finally:
+        if windows_job is not None:
+            windows_job.Close()
 
 
 def _start_heartbeat_thread(loop_fn, name: str, fail_log) -> Optional[threading.Thread]:

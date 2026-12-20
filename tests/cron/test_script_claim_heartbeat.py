@@ -75,6 +75,27 @@ def test_script_termination_reaps_descendants(tmp_path, monkeypatch, trigger, to
         thread.join(timeout=15)
 
 
+def test_monitor_uses_claim_runner_and_does_not_publish_after_cancel(monkeypatch):
+    from cron import monitor, scheduler_pregate, scheduler_script
+
+    cancel = threading.Event()
+    job = {"id": "monitor", "prompt": "check", "schedule": {"kind": "once"},
+           "monitor_script": "poll.py", "run_claim": {"by": "owner"}}
+    published = []
+
+    def run(current, path, workdir=None, cancel_event=None):
+        assert current["run_claim"]["by"] == "owner" and path == "poll.py"
+        assert cancel_event is cancel
+        cancel.set()
+        return True, "changed"
+
+    monkeypatch.setattr(scheduler_script, "_run_job_script_with_claim_heartbeat", run)
+    monkeypatch.setattr(monitor, "_persist_monitor_state", lambda *args: published.append(args))
+    early, _, _ = scheduler_pregate.run_pre_agent_gates(job, "monitor", "check", None, cancel)
+    assert cancel.is_set() and early is not None
+    assert not published
+
+
 def test_no_agent_forwards_cancel_event_to_script_runner(monkeypatch):
     from cron import scheduler
     from cron import scheduler_script as sched_script

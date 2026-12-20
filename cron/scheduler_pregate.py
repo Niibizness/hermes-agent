@@ -56,13 +56,14 @@ def run_pre_agent_gates(job: dict, job_id: str, job_name: str, extra_prompt: Opt
         # An owner rechecking an edited monitor source stages too: it commits below, under the
         # firer's claim, like a forwarded change.
         restage: Optional[list] = [] if prepared is not None else staged
-        early, _extra, monitor_context = s._apply_monitor_gate(job, job_id, job_name, extra_prompt, restage)
+        early, _extra, monitor_context = s._apply_monitor_gate(
+            job, job_id, job_name, extra_prompt, restage, cancel_event=cancel_event)
         if early is not None:
             return early, None, None
         if prepared is not None and restage:
             to_commit = restage[0]
     if to_commit is not None and prepared is not None:
-        if not commit_staged_monitor_state(job_id, to_commit, prepared["claim_by"]):
+        if not commit_staged_monitor_state(job_id, to_commit, prepared["claim_by"], cancel_event=cancel_event):
             # This fire lost its claim, or a newer run already published (overlap after an expiry).
             s.logger.info("Job '%s': monitor change already published by another run, skipping agent", job_id)
             s.note_cron_skipped(job)
@@ -81,7 +82,8 @@ def run_pre_agent_gates(job: dict, job_id: str, job_name: str, extra_prompt: Opt
             # A definitive script suppression: nothing will be admitted, so the firer itself commits
             # the monitor change it observed (under its claim and baseline), as main stores it.
             claim = job.get("fire_claim")
-            commit_staged_monitor_state(job_id, staged[0], claim.get("by") if isinstance(claim, dict) else None)
+            commit_staged_monitor_state(job_id, staged[0], claim.get("by") if isinstance(claim, dict) else None,
+                                        cancel_event=cancel_event)
         if ran_ok and not s._parse_wake_gate(output):
             s.logger.info("Job '%s' (ID: %s): wakeAgent=false, skipping agent run", job_name, job_id)
             s.note_cron_skipped(job)

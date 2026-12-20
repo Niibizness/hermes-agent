@@ -18,6 +18,8 @@ import logging
 from dataclasses import dataclass
 from typing import Optional
 
+from cron.cancellation import _CancelEventLike, cancel_reason
+
 logger = logging.getLogger(__name__)
 
 # Prompt-injection caps: unified diff, and new-output block (mirrors the 8k context_from truncation
@@ -134,15 +136,15 @@ def _field(job: dict, key: str) -> str:
     return (job.get(key) or "").strip()
 
 
-def _run_monitor_source(job: dict) -> tuple[bool, str]:
+def _run_monitor_source(job: dict, cancel_event: Optional[_CancelEventLike] = None) -> tuple[bool, str]:
     """Run the job's monitor source (script or URL). Returns (ok, output)."""
     monitor_script = _field(job, "monitor_script")
     if monitor_script:
         # Same containment + interpreter rules as the existing `script` field.
-        from cron.scheduler_script import _run_job_script
+        from cron.scheduler_script import _run_job_script_with_claim_heartbeat
 
-        return _run_job_script(monitor_script, workdir=_field(job, "workdir") or None,
-                               interpreter=job.get("interpreter"))
+        return _run_job_script_with_claim_heartbeat(
+            job, monitor_script, workdir=_field(job, "workdir") or None, cancel_event=cancel_event)
     monitor_url = _field(job, "monitor_url")
     if monitor_url:
         return _fetch_monitor_url(monitor_url)
@@ -153,7 +155,7 @@ def job_has_monitor(job: dict) -> bool:
     return bool(_field(job, "monitor_script") or _field(job, "monitor_url"))
 
 
-def check_monitor(job: dict, *, commit: bool = True) -> MonitorOutcome:
+def check_monitor(job: dict, *, commit: bool = True, cancel_event: Optional[_CancelEventLike] = None) -> MonitorOutcome:
     """Run the monitor source and decide whether the agent should run.
 
     On change (or first run) the new hash + snapshot are persisted BEFORE the agent runs — detection
@@ -161,7 +163,9 @@ def check_monitor(job: dict, *, commit: bool = True) -> MonitorOutcome:
     On failure nothing is persisted.
     """
     job_id = str(job.get("id") or "")
-    ok, output = _run_monitor_source(job)
+    if cancel_event is not None and cancel_event.is_set():
+        return MonitorOutcome(ok=False, error=cancel_reason(cancel_event))
+    ok, output = _run_monitor_source(job, cancel_event)
     if not ok:
         return MonitorOutcome(ok=False, error=output)
 
@@ -194,6 +198,8 @@ def check_monitor(job: dict, *, commit: bool = True) -> MonitorOutcome:
             f"### Diff (previous → current)\n\n```diff\n{diff}\n```\n\n" + current
         )
 
+    if cancel_event is not None and cancel_event.is_set():
+        return MonitorOutcome(ok=False, error=cancel_reason(cancel_event))
     if not commit:  # a pure observation: the owner commits it when it accepts the run
         return MonitorOutcome(ok=True, changed=True, first_run=first_run, context_block=context_block,
                               staged={"hash": new_hash, "output": output, "baseline": last_hash})
@@ -201,7 +207,8 @@ def check_monitor(job: dict, *, commit: bool = True) -> MonitorOutcome:
     return MonitorOutcome(ok=True, changed=True, first_run=first_run, context_block=context_block)
 
 
-def commit_staged_monitor_state(job_id: str, staged: dict, claim_by: Optional[str] = None) -> bool:
+def commit_staged_monitor_state(job_id: str, staged: dict, claim_by: Optional[str] = None,
+                                *, cancel_event: Optional[_CancelEventLike] = None) -> bool:
     """Publish an observed change (snapshot and hash) only for the fire that still owns the job's
     claim (``claim_by``, the firer's original ``fire_claim.by``; None: unclaimed) and only over the
     baseline it was diffed against. False: this run is stale and must not alert.
@@ -227,6 +234,8 @@ def commit_staged_monitor_state(job_id: str, staged: dict, claim_by: Optional[st
     published = False
     try:
         with _jobs_lock():
+            if cancel_event is not None and cancel_event.is_set():
+                return False
             job = get_job(job_id) or {}
             claim = job.get("fire_claim")
             owner = claim.get("by") if isinstance(claim, dict) else None

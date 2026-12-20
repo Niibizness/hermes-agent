@@ -348,7 +348,7 @@ def _build_job_prompt(
         if success:
             heading, intro, body = (
                 "Script Output", "The following data was collected by a pre-run script. "
-                                 "Use it as context for your analysis.", script_output)
+                                 "Use it as context for your analysis.", _clip_to_context_budget(script_output))
         else:
             # The model is told to report this and its reply is delivered to chat, so the captured
             # stderr (a traceback carrying the script's own command line, credentials included)

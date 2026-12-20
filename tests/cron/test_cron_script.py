@@ -237,6 +237,7 @@ class TestRunJobScript:
 
         monkeypatch.setattr(sched_mod.sys, "executable", str(venv_python))
         monkeypatch.setattr(sched_script, "windows_hide_flags", lambda: 0x08000000)
+        monkeypatch.setattr(sched_script, "_resume_in_script_job", lambda proc: None)
         monkeypatch.setattr(sched_mod.subprocess, "Popen", fake_run)
 
         success, output = _run_job_script("probe.py")
@@ -252,12 +253,8 @@ class TestRunJobScript:
         assert m is not None
         assert Path(m.group(1)) == site_packages
         assert captured["argv"][3] == str(script.resolve())
-        # The script runner always adds CREATE_NEW_PROCESS_GROUP on win32 so a
-        # cancel can taskkill the whole tree; on POSIX the getattr default is
-        # 0 and the flag set is exactly windows_hide_flags().
-        expected_flags = sched_script.windows_hide_flags() | getattr(
-            sched_mod.subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-        )
+        from win32process import CREATE_SUSPENDED
+        expected_flags = sched_script.windows_hide_flags() | subprocess.CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
         assert captured["kwargs"]["creationflags"] == expected_flags
         env = captured["kwargs"]["env"]
         assert env["VIRTUAL_ENV"] == str(venv)
@@ -691,8 +688,42 @@ class TestRunJobEnvVarCleanup:
         assert os.environ.get("HERMES_SESSION_CHAT_NAME") is None
 
 
+def test_prerun_output_keeps_both_ends_within_context_budget(cron_env):
+    from cron.scheduler_prompt import _build_job_prompt
+
+    report = "head" + "x" * 20000 + "tail"
+    prompt = _build_job_prompt({"id": "report", "prompt": "read", "script": "report.py"},
+                               prerun_script=(True, report))
+    assert "head" in prompt and "tail" in prompt
+    assert "12008 chars omitted" in prompt
+
+
 class TestScriptTimeoutTreeKill:
     """Phase 4a (#85125): a script timeout must leave zero living descendants."""
+
+    @pytest.mark.live_system_guard_bypass
+    def test_leader_exits_but_child_keeps_pipes_open(self, cron_env, monkeypatch):
+        import time
+        from cron import scheduler_script
+        from tests.waiting import kill_if_alive, pid_gone, wait_until
+
+        script = cron_env / "scripts" / "orphan.py"
+        pid_file = cron_env / "child.pid"
+        script.write_text(
+            "import subprocess, sys, pathlib\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'])\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n", encoding="utf-8")
+        monkeypatch.setattr(scheduler_script, "_get_script_timeout", lambda: 2)
+        started = time.monotonic()
+        ok, output = scheduler_script._run_job_script("orphan.py")
+        assert pid_file.exists(), output
+        pid = int(pid_file.read_text(encoding="utf-8-sig"))
+        try:
+            assert not ok and "timed out" in output
+            assert time.monotonic() - started < 10
+            wait_until(lambda: pid_gone(pid), timeout=3)
+        finally:
+            kill_if_alive(pid)
 
     @staticmethod
     def _stub_kills(monkeypatch, tree_kill_result):
@@ -754,13 +785,15 @@ class TestScriptTimeoutTreeKill:
 
         tree_calls = []
 
-        def _record_and_kill(proc):
+        original_stop = sched_script._stop_script
+
+        def _record_and_kill(proc, windows_job):
             # Record the routing, then really kill so _drain_script_pipes
             # reaps instantly instead of waiting out its 5s communicate().
             tree_calls.append(proc.pid)
-            proc.kill()
+            original_stop(proc, windows_job)
 
-        monkeypatch.setattr(sched_script, "_terminate_cron_script_tree", _record_and_kill)
+        monkeypatch.setattr(sched_script, "_stop_script", _record_and_kill)
 
         class _Cancelled:
             def is_set(self):
