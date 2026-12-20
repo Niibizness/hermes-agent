@@ -276,8 +276,8 @@ def _stash_tracked_names(git_cmd, cwd: Path, ref: str) -> Optional[set[str]]:
     """Tracked paths stash commit *ref* changed in its worktree OR its index snapshot, or None
     when git cannot say. ``stash show`` lists only the worktree side, which misses a staged edit
     whose worktree copy matches HEAD."""
-    worktree = _git_paths_z(git_cmd, ["diff", "--name-only", "-z", f"{ref}^1", ref], cwd)
-    index = _git_paths_z(git_cmd, ["diff", "--name-only", "-z", f"{ref}^1", f"{ref}^2"], cwd)
+    worktree = _git_paths_z(git_cmd, ["diff", "--no-renames", "--name-only", "-z", f"{ref}^1", ref], cwd)
+    index = _git_paths_z(git_cmd, ["diff", "--no-renames", "--name-only", "-z", f"{ref}^1", f"{ref}^2"], cwd)
     return None if worktree is None or index is None else worktree | index
 
 
@@ -353,9 +353,9 @@ def _park_tracked_leftover_for_ff(git_cmd, target_sha: str) -> str:
     return "retry"
 
 
-def _holds_checked_out_bytes(git_cmd, cwd: Path, path: str) -> bool:
-    """Whether *path* on disk is byte-for-byte what checking out HEAD writes there."""
-    expected = _git_quiet(git_cmd, ["cat-file", "--filters", f"HEAD:{path}"], cwd)
+def _holds_checked_out_bytes(git_cmd, cwd: Path, path: str, ref: str = "HEAD") -> bool:
+    """Whether *path* on disk is byte-for-byte what checking out *ref* writes there."""
+    expected = _git_quiet(git_cmd, ["cat-file", "--filters", f"{ref}:{path}"], cwd)
     if expected is None or expected.returncode != 0:
         return False
     try:
@@ -654,12 +654,53 @@ def _restore_is_non_runtime(git_cmd: list[str], cwd: Path, stash_ref: str) -> bo
     return True
 
 
+def _undo_restored_paths(git_cmd, cwd: Path, ref: str, preexisting: set[str], *, conflicts=()) -> bool:
+    """Undo only files still matching the stash. Merged or subsequently edited paths stay put."""
+    from hermes_cli.update_cmd import _git_untracked_paths
+
+    def ok(*args: str) -> bool:
+        result = _git_quiet(git_cmd, list(args), cwd)
+        return result is not None and result.returncode == 0
+
+    current = _git_untracked_paths(git_cmd, cwd)
+    tracked = _stash_tracked_names(git_cmd, cwd, ref)
+    if current is None or tracked is None:
+        return False
+    for path in sorted(tracked - current - preexisting):
+        spec = _pathspec([path])
+        # A file turned directory would make even a literal pathspec recursive.
+        if (cwd / path).is_dir():
+            continue
+        if path in conflicts:
+            # ort records the exact conflict markers it wrote. Older Git may lack this tree.
+            matches = ok("diff", "--quiet", "AUTO_MERGE", *spec)
+        else:
+            matches = (ok("diff", "--cached", "--quiet", f"{ref}^2", *spec)
+                       and ok("diff", "--quiet", ref, *spec))
+        if matches:
+            ok("restore", "--source=HEAD", "--staged", "--worktree", *spec)
+
+    added = current - preexisting
+    if added:
+        saved = _git_paths_z(git_cmd, ["ls-tree", "-r", "--name-only", "-z", f"{ref}^3"], cwd)
+        for path in added & (saved or set()):
+            file = cwd / path
+            if file.is_symlink() or not _holds_checked_out_bytes(git_cmd, cwd, path, f"{ref}^3"):
+                continue
+            try:
+                file.unlink()
+            except OSError:
+                return False
+        if _git_untracked_paths(git_cmd, cwd) != preexisting:
+            return False
+    return ok("diff", "--quiet", "HEAD", "--") and ok("diff", "--cached", "--quiet", "HEAD", "--")
+
+
 def _reject_unsafe_stash_restore(
     git_cmd: list[str], cwd: Path, stash_ref: str, preexisting_untracked: set[str], failing_target: str,
     detail: str | None, *, checkout_move=None,
 ) -> None:
     """Restore the clean updated tree, preserve the stash, and abort the update."""
-    from hermes_cli.update_cmd import _git_untracked_paths
     from hermes_cli.update_cmd_git import _no_move
     print()
     print("✗ Restored local changes made the Hermes agent unexecutable.")
@@ -668,22 +709,13 @@ def _reject_unsafe_stash_restore(
         for line in str(detail).splitlines()[:6]:
             print(f"    {line}")
 
-    def _ok(result) -> bool:
-        return result is not None and result.returncode == 0
-
-    current_untracked = _git_untracked_paths(git_cmd, cwd)
-    restored_untracked = current_untracked - preexisting_untracked if current_untracked is not None else set()
     with (checkout_move or _no_move)(revert=True):
-        reset = _git_quiet(git_cmd, ["reset", "--hard", "HEAD"], cwd)
-        clean = _git_quiet(git_cmd, ["clean", "-fd", "--", *sorted(restored_untracked)], cwd) if restored_untracked else None
-    cleanup_ok = current_untracked is not None and _ok(reset) and (not restored_untracked or _ok(clean))
-    if cleanup_ok:
-        cleanup_ok = _ok(_git_quiet(git_cmd, ["diff", "--quiet", "HEAD", "--"], cwd))
+        cleanup_ok = _undo_restored_paths(git_cmd, cwd, stash_ref, preexisting_untracked)
     if cleanup_ok:
         print("  The clean updated tree has been restored; the gateway was not restarted.")
     else:
         print("  ⚠ The clean updated tree could not be fully restored automatically.")
-        print("    Inspect `git status` and run `git reset --hard HEAD` before retrying.")
+        print("    Inspect `git status` and preserve any newer edits before retrying.")
     print("  Platform connectivity alone does not mean the agent can execute turns.")
     print(f"  Your local changes remain preserved in stash: {stash_ref}")
     print(f"  Inspect them with: git stash show --stat {stash_ref}")
@@ -717,7 +749,7 @@ def _confirm_restore(stash_ref: str, input_fn) -> bool:
     return False
 
 
-def _apply_stash(git_cmd: list[str], cwd: Path, stash_ref: str, checkout_move=None) -> list[str] | None:
+def _apply_stash(git_cmd: list[str], cwd: Path, stash_ref: str, preexisting: set[str], checkout_move=None) -> list[str] | None:
     """``git stash apply``; the untracked paths the update replaced (empty on a full restore), or
     None (tree reset, stash kept) on conflicts or any failure other than the already-exists class.
     ``checkout_move`` binds the apply (and a conflict's reset) to the paused gateways' tree gate."""
@@ -729,6 +761,8 @@ def _apply_stash(git_cmd: list[str], cwd: Path, stash_ref: str, checkout_move=No
         # the tree this changed is the restore's result, not a tear.
         step["whole"] = not conflicted_files and (
             restore.returncode == 0 or _stash_apply_failed_only_on_existing_untracked(restore.stderr))
+        if not step["whole"]:
+            cleaned = _undo_restored_paths(git_cmd, cwd, stash_ref, preexisting, conflicts=conflicted_files)
     if step["whole"] and restore.returncode == 0:
         return []
     if step["whole"]:
@@ -744,28 +778,30 @@ def _apply_stash(git_cmd: list[str], cwd: Path, stash_ref: str, checkout_move=No
     _print_nonempty(restore.stderr)
     if conflicted_files:
         print("\nConflicted files:")
-        for f in conflicted_files.splitlines():
+        for f in sorted(conflicted_files):
             print(f"  • {f}")
     print("\nYour stashed changes are preserved — nothing is lost.")
     print(f"  Stash ref: {stash_ref}")
-    print("Working tree reset to clean state.")
-    print(f"Restore your changes later with: git stash apply {stash_ref}")
     _record_stash_disposition("parked", stash_ref, "restore hit conflicts")
+    if not cleaned:
+        print("Some changes could not be safely undone. Inspect `git status` before retrying.")
+        _record_stop("stash_restore_rejected")
+        raise SystemExit(1)
+    print("Working tree reset to clean state.")
+    print(f"Restore your changes later with: git stash apply --index {stash_ref}")
     return None  # code update succeeded; cmd_update continues (deps, skills, gateway)
 
 
 def _apply_stash_step(git_cmd: list[str], cwd: Path, stash_ref: str):
-    """``git stash apply`` and its conflicted paths. Any failure but the already-exists class is
-    reset to the clean tree here, inside the bound step: conflict markers make hermes unrunnable,
-    and the changes stay in the stash."""
+    """Reinstate both snapshots and check for unmerged paths even on exit code zero."""
     from hermes_cli.update_cmd_git import _git_run
-    restore = _git_run(git_cmd, ["stash", "apply", stash_ref], cwd)
-    unmerged = _git_run(git_cmd, ["diff", "--name-only", "--diff-filter=U"], cwd)  # conflicts can exist even on rc 0
-    conflicted_files = unmerged.stdout.strip()
-    if conflicted_files or (restore.returncode != 0
-                            and not _stash_apply_failed_only_on_existing_untracked(restore.stderr)):
-        _reset_hard(git_cmd, cwd)
-    return restore, conflicted_files
+    restore = _git_run(git_cmd, ["stash", "apply", "--index", stash_ref], cwd)
+    unmerged = _git_paths_z(git_cmd, ["diff", "--name-only", "-z", "--diff-filter=U"], cwd)
+    if unmerged is None:
+        print(f"Could not verify the restored index. Inspect `git status`; stash retained: {stash_ref}")
+        _record_stash_disposition("parked", stash_ref, "index verification failed")
+        raise SystemExit(1)
+    return restore, unmerged
 
 
 def _drop_restored_stash(git_cmd: list[str], cwd: Path, stash_ref: str) -> None:
@@ -800,7 +836,7 @@ def _restore_stashed_changes(
         _record_stash_disposition("parked", stash_ref, "untracked baseline unknown")
         return False
     clean_import_failures = _critical_module_import_failures(cwd, report_runtime_errors=True)
-    replaced = _apply_stash(git_cmd, cwd, stash_ref, checkout_move)
+    replaced = _apply_stash(git_cmd, cwd, stash_ref, preexisting_untracked, checkout_move)
     if replaced is None:
         return False  # disposition already recorded inside _apply_stash
 

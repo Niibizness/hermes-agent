@@ -17,6 +17,20 @@ from hermes_cli.update_inventory import RuntimeRecord, UpdatePlan
 import hermes_yaml
 
 
+def test_backup_journal_failure_closes_and_removes_temp(tmp_path, monkeypatch):
+    source = tmp_path / "original"
+    source.write_bytes(b"keep")
+    monkeypatch.setattr(update_cmd_zip, "_hardlink_backup", lambda *_: False)
+
+    def fail_journal(temp):
+        assert Path(temp).stat().st_size == 0
+        raise OSError("journal full")
+
+    with pytest.raises(OSError, match="journal full"):
+        update_cmd_zip._file_backup(str(source), str(tmp_path / "backup"), on_temp=fail_journal)
+    assert not list(tmp_path.glob("backup*"))
+
+
 def _swap_leftovers(root):
     """Staging/backup siblings and the journal; the swap lock is a stable sidecar that stays (one inode)."""
     return [p for p in root.glob("*.hermes-update-*") if p.name != ".hermes-update-zip-swap.lock"]

@@ -48,8 +48,11 @@ def _critical_module_import_failures(
         "        failures.append((name, type(exc).__name__, str(exc)))\n"
         f"sys.stdout.write('\\n{marker}' + json.dumps(failures))\n")
     try:
+        # The probe must not leave untracked bytecode for stash rollback to mistake for user work.
+        command = runtime_command(Path(root), code=probe)
+        command.insert(1, "-B")
         result = subprocess.run(
-            runtime_command(Path(root), code=probe), cwd=str(root), capture_output=True, text=True,
+            command, cwd=str(root), capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=120, check=False)
     except subprocess.TimeoutExpired:
         return _probe_failure("TimeoutExpired", "timed out before reporting import health")

@@ -636,7 +636,7 @@ def test_keep_stash_park_records_parked_step_in_receipt(capsys):
     assert "parked" in disposition[0]["detail"]
 
 
-def _repo_with_stash(tmp_path, local_source):
+def _repo_with_stash(tmp_path, local_source, *, staged=None):
     """A repo whose autostash holds a tracked ``mod.py`` edit and an untracked ``notes.md``."""
     import subprocess
 
@@ -649,11 +649,58 @@ def _repo_with_stash(tmp_path, local_source):
     (tmp_path / "mod.py").write_text("X = 1\n", encoding="utf-8")
     git("add", "-A")
     git("commit", "-qm", "init")
+    if staged:
+        (tmp_path / "mod.py").write_text(staged, encoding="utf-8")
+        git("add", "mod.py")
     (tmp_path / "mod.py").write_text(local_source, encoding="utf-8")
     (tmp_path / "notes.md").write_text("my private notes\n", encoding="utf-8")
     stash_ref = hermes_main._stash_local_changes_if_needed(["git"], tmp_path)
     assert stash_ref
     return git, stash_ref
+
+
+def test_restore_preserves_separate_index_and_worktree(tmp_path, monkeypatch):
+    git, ref = _repo_with_stash(tmp_path, "X = 3\n", staged="X = 2\n")
+    monkeypatch.setattr(update_cmd, "_UPDATE_CRITICAL_MODULES", ())
+    assert hermes_main._restore_stashed_changes(["git"], tmp_path, ref)
+    assert git("show", ":mod.py").stdout == "X = 2\n"
+    assert (tmp_path / "mod.py").read_text(encoding="utf-8-sig") == "X = 3\n"
+    assert not git("stash", "list").stdout
+
+
+@pytest.mark.parametrize("edit", ["mod.py", "notes.md"])
+def test_rejected_restore_keeps_concurrent_edits(tmp_path, monkeypatch, edit):
+    git, ref = _repo_with_stash(tmp_path, "X = (\n")
+    monkeypatch.setattr(update_cmd, "_UPDATE_CRITICAL_MODULES", ())
+
+    def reject(*args):
+        (tmp_path / edit).write_text("new edit\n", encoding="utf-8")
+        (tmp_path / "new.txt").write_text("new file\n", encoding="utf-8")
+        return False, "mod.py", "syntax error"
+
+    monkeypatch.setattr(update_cmd, "_validate_python_files_syntax", reject)
+    with pytest.raises(SystemExit):
+        hermes_main._restore_stashed_changes(["git"], tmp_path, ref)
+    assert (tmp_path / edit).read_text(encoding="utf-8-sig") == "new edit\n"
+    assert (tmp_path / "new.txt").read_text(encoding="utf-8-sig") == "new file\n"
+    assert git("stash", "list").stdout
+    if edit == "mod.py":
+        assert not (tmp_path / "notes.md").exists()
+    else:
+        assert (tmp_path / "mod.py").read_text(encoding="utf-8-sig") == "X = 1\n"
+
+
+def test_index_conflict_keeps_stash_and_unrelated_staged_work(tmp_path, monkeypatch):
+    git, ref = _repo_with_stash(tmp_path, "X = 3\n", staged="X = 2\n")
+    monkeypatch.setattr(update_cmd, "_UPDATE_CRITICAL_MODULES", ())
+    (tmp_path / "mod.py").write_text("X = 4\n", encoding="utf-8")
+    git("commit", "-qam", "upstream")
+    (tmp_path / "other.txt").write_text("concurrent\n", encoding="utf-8")
+    git("add", "other.txt")
+    with pytest.raises(SystemExit):
+        hermes_main._restore_stashed_changes(["git"], tmp_path, ref)
+    assert git("show", ":other.txt").stdout == "concurrent\n"
+    assert git("show", "stash@{0}^2:mod.py").stdout == "X = 2\n"
 
 
 @pytest.mark.parametrize("local_source", ["X = 2\n", "X = (\n"], ids=["healthy", "breaks-hermes"])

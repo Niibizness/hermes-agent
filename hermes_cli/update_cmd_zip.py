@@ -129,9 +129,9 @@ def _copy_file_exclusive(src: str, dst: str, *, sync: bool = False, on_created=N
     st = os.stat(src)
     fd = os.open(dst, flags, 0o600)
     try:
-        if on_created is not None:
-            on_created(dst)
         with os.fdopen(fd, "wb") as out, open(src, "rb") as source:
+            if on_created is not None:
+                on_created(dst)
             shutil.copyfileobj(source, out, 1 << 20)
             out.flush()
             if os.chmod in os.supports_fd:
