@@ -6,7 +6,7 @@ import { applyReaction } from '@/store/reactions'
 import type { MessageReaction } from '@/types/hermes'
 
 /**
- * Reactions the user has set in THIS window, keyed by renderer message id.
+ * User reactions keyed by source, session and renderer message id.
  *
  * The UI owns this outright. A tapback is a direct manipulation — it flips the
  * instant you click it, with no round-trip, no gateway, and no dependency on a
@@ -15,6 +15,7 @@ import type { MessageReaction } from '@/types/hermes'
  * on top of it so the interaction never waits on the backend to feel alive.
  */
 export const $localReactions = atom<Record<string, MessageReaction[]>>({})
+const pending = new Map<string, { confirmed?: MessageReaction[]; version: number; accepted: number }>()
 
 /**
  * Agent reactions announced live (`message.reaction` events), keyed by the
@@ -77,9 +78,7 @@ export function reactionOverlayScope(event: { connectionId?: string; profile?: s
  * $agentReactions is keyed by bare DB row id and row ids are per-database, so
  * after a profile swap or a gateway switch every entry could stamp onto a
  * DIFFERENT message that happens to share the row id in the new backend's
- * state.db. $localReactions is keyed by renderer message id, which is
- * regenerated when the transcript reloads; both maps describe messages that
- * no longer exist, so they go together.
+ * state.db. Retire pending writes too so a late reply cannot restore a wiped overlay.
  *
  * Correctness no longer depends on this wipe — entries are scope-keyed and a
  * different source's read never claims them — but the wipe keeps the maps from
@@ -92,6 +91,7 @@ export function reactionOverlayScope(event: { connectionId?: string; profile?: s
  * keeps the entries: the DB is unchanged and the overlay is still true.
  */
 export function clearLiveReactionOverlays(): void {
+  pending.clear()
   $agentReactions.set({})
   $localReactions.set({})
 }
@@ -132,11 +132,36 @@ export function mergeReactions(
   return [...userSide, ...agentSide]
 }
 
-/** Toggle the user's reaction on a message — instant, local, no round-trip. */
-export function setLocalReaction(messageId: string, emoji: null | string): MessageReaction[] {
-  const next = applyReaction($localReactions.get()[messageId], emoji, 'user')
+/** A rejected click rolls back to the last acknowledged reaction, never another pending click. */
+export function setLocalReaction(key: string, emoji: null | string, persisted?: MessageReaction[]) {
+  const previous = $localReactions.get()[key]
+  const write = pending.get(key) ?? { confirmed: previous, version: 0, accepted: 0 }
+  const version = ++write.version
+  pending.set(key, write)
+  $localReactions.set({ ...$localReactions.get(), [key]: applyReaction(previous ?? persisted, emoji, 'user') })
 
-  $localReactions.set({ ...$localReactions.get(), [messageId]: next })
+  return (reactions?: MessageReaction[]) => {
+    if (pending.get(key) !== write) {
+      return false
+    }
 
-  return next
+    if (reactions && version > write.accepted) {
+      write.confirmed = reactions
+      write.accepted = version
+    }
+    if (version !== write.version) {
+      return false
+    }
+
+    pending.delete(key)
+    const next = { ...$localReactions.get() }
+    if (write.confirmed) {
+      next[key] = write.confirmed
+    } else {
+      delete next[key]
+    }
+    $localReactions.set(next)
+
+    return true
+  }
 }

@@ -1,8 +1,8 @@
 import type { ChatMessage } from '@/lib/chat-messages'
 import { $gateway } from '@/store/gateway'
 import { notifyError } from '@/store/notifications'
-import { $activeSessionId, $messages, $selectedStoredSessionId, setMessages } from '@/store/session'
-import { requestForOwnedSession } from '@/store/session-states'
+import { $activeSessionId, $selectedStoredSessionId, setMessages } from '@/store/session'
+import { $sessionStates, requestForOwnedSession, writeSessionState } from '@/store/session-states'
 import type { MessageReaction } from '@/types/hermes'
 
 /** The six iOS Tapback defaults, in Apple's order. */
@@ -30,31 +30,29 @@ export function applyReaction(
   return [...without, { emoji, author, at: Date.now() / 1000 }]
 }
 
-function writeReactions(messageId: string, reactions: MessageReaction[], rowId?: number) {
-  // A NEW ChatMessage object per change is load-bearing: the runtime
-  // repository caches normalized ThreadMessages in a WeakMap keyed by
-  // ChatMessage identity, so a mutation in place renders stale.
-  // Keyed by the renderer id, not rowId: a live message has no rowId yet.
-  setMessages(messages =>
+export function writeReactions(sessionId: string, messageId: string, result: MessageReactResponse) {
+  const update = (messages: ChatMessage[]) =>
     messages.map(message =>
-      message.id === messageId ? { ...message, reactions, ...(rowId === undefined ? {} : { rowId }) } : message
+      message.rowId === result.row_id || (message.rowId === undefined && message.id === messageId)
+        ? { ...message, reactions: result.reactions, rowId: result.row_id }
+        : message
     )
-  )
+
+  if ($sessionStates.get()[sessionId]) {
+    writeSessionState(sessionId, state => ({ ...state, messages: update(state.messages) }))
+  } else if (($activeSessionId.get() ?? $selectedStoredSessionId.get()) === sessionId) {
+    // During resume the selected transcript can still live in the draft mirror.
+    setMessages(update)
+  }
 }
 
-/**
- * Toggle *author*'s reaction on a persisted message.
- *
- * Optimistic: paints immediately, then lets the backend's returned list win.
- * A failed write rolls back to the snapshot (desktop AGENTS.md — "be optimistic,
- * then honest").
- */
+/** The caller owns the optimistic paint and accepts only its latest response. */
 export async function toggleMessageReaction(
   message: ChatMessage,
   emoji: null | string,
   author: MessageReaction['author'] = 'user',
   sessionIdOverride?: null | string
-): Promise<void> {
+): Promise<MessageReactResponse | null> {
   // A live message hasn't round-tripped through a resume yet, so it carries no
   // rowId. Rather than disable the affordance (which made reactions invisible
   // in any active conversation), let the backend resolve the newest row of
@@ -74,16 +72,12 @@ export async function toggleMessageReaction(
   if (!sessionId || !gateway) {
     notifyError(new Error(!sessionId ? 'No active session' : 'Gateway not connected'), 'Could not react')
 
-    return
+    return null
   }
 
   // Bound (not wrapped) so the ambient fallback keeps the exact call shape
   // gateway.request callers assert on — mirrors approval.respond routing.
   const ambientRequest = gateway.request.bind(gateway)
-
-  const snapshot = $messages.get().find(m => m.id === message.id)?.reactions
-
-  writeReactions(message.id, applyReaction(snapshot, emoji, author))
 
   try {
     // Route through the session's OWNER, not the ambient active gateway: the
@@ -97,19 +91,15 @@ export async function toggleMessageReaction(
     // setups where the owner cannot be named. The selected stored-id fallback
     // above matters here too: owner lookup can resolve the stored id even
     // while the runtime binding is still being rebuilt.
-    const result = await requestForOwnedSession<MessageReactResponse>(sessionId, ambientRequest, 'message.react', {
+    return await requestForOwnedSession<MessageReactResponse>(sessionId, ambientRequest, 'message.react', {
       session_id: sessionId,
       ...(rowId === undefined ? { newest_role: message.role } : { row_id: rowId }),
       emoji,
       author
     })
-
-    // Learn the row id from the response so later toggles address it directly.
-    writeReactions(message.id, result?.reactions ?? [], result?.row_id)
   } catch (err) {
-    // Be optimistic, THEN honest: a rejected write rolls back visibly and says
-    // why, instead of the reaction quietly vanishing (desktop AGENTS.md).
-    writeReactions(message.id, snapshot ?? [])
     notifyError(err, 'Could not react')
+
+    return null
   }
 }

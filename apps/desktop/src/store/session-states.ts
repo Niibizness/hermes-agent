@@ -409,7 +409,7 @@ async function checkLiveTurn(runtimeId: string): Promise<LiveTurnVerdict> {
 
 /** Write through the wiring cache when it holds the runtime, so the cache,
  *  the focused view, and tile mirrors agree (#93059); otherwise the mirror. */
-function writeSessionState(runtimeId: string, updater: (state: ClientSessionState) => ClientSessionState) {
+export function writeSessionState(runtimeId: string, updater: (state: ClientSessionState) => ClientSessionState) {
   if (sessionTileDelegate()?.updateHeldSession?.(runtimeId, updater)) {
     return
   }
