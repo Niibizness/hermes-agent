@@ -73,15 +73,25 @@ class ProcessCheckpointMixin:
         """On-disk worker handoffs this registry never tracked whose log still decides an outcome:
         the process is alive (same start time) or its recorded exit is waiting to be read."""
         from pathlib import Path
-        from terminal_backends.process_registry_output_log import _exit_path, adoptable_log
+        from terminal_backends.process_registry_output_log import _exit_path, adoptable_log, retire_lost_log
         try:
             on_disk = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return []
-        return [entry for entry in on_disk if isinstance(entry, dict) and entry.get("session_id") not in known
-                and (log := adoptable_log(entry.get("output_log"))) and Path(log).exists()
-                and (_exit_path(log).exists() or self._detached_host_fate(
-                    entry.get("pid"), entry.get("host_start_time")) == "running")]
+        handoffs = []
+        for entry in on_disk:
+            if not isinstance(entry, dict) or entry.get("session_id") in known:
+                continue
+            log = adoptable_log(entry.get("output_log"))
+            if not log or not Path(log).exists():
+                continue
+            if _exit_path(log).exists() or self._detached_host_fate(
+                    entry.get("pid"), entry.get("host_start_time")) == "running":
+                handoffs.append(entry)
+            elif entry.get("pid"):
+                # This is the last record tying the markerless log to its dead PID.
+                retire_lost_log(log)
+        return handoffs
 
     def recover_from_checkpoint(self) -> int:
         """On gateway startup, probe PIDs from the checkpoint file; returns how many

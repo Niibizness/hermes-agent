@@ -55,6 +55,30 @@ def _make_session(
 # =========================================================================
 
 class TestCheckWatchPatterns:
+    def test_split_match_is_delivered_once_without_waiting_for_newline(self, registry):
+        session = _make_session(watch_patterns=["ready"])
+        for chunk in ("re\n", "ady\nre", "a", "dy"):
+            registry._check_watch_patterns(session, chunk)
+        assert registry.completion_queue.get_nowait()["pattern"] == "ready"
+        registry._check_watch_patterns(session, " for requests\n")
+        assert not session._watch_suppressed
+
+    def test_startup_match_is_armed_before_the_reader_runs(self, registry, monkeypatch):
+        from tools.terminal_tool_background import spawn_background_process
+        from types import SimpleNamespace
+
+        monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)
+        monkeypatch.setattr("gateway.session_context.async_delivery_supported", lambda: True)
+        env = SimpleNamespace(execute=lambda *a, **k: {"output": "123"})
+        monkeypatch.setattr(registry, "_track_started",
+                            lambda session, *_: registry._ingest_output(session, "ready\n"))
+        started = json.loads(spawn_background_process(
+            command="server", env=env, env_type="ssh", effective_task_id="task", task_id="task",
+            session_key="chat", workdir=None, cwd="/work", effective_pty=False,
+            notify_on_complete=False, watch_patterns=["ready"], approval_note=None, pty_disabled_reason=None))
+        assert not started["error"], started
+        assert registry.completion_queue.get_nowait()["session_id"] == started["session_id"]
+
     def test_no_patterns_no_notification(self, registry):
         """No watch_patterns → no notifications."""
         session = _make_session(watch_patterns=[])

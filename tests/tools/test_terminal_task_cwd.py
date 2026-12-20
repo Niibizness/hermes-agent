@@ -118,6 +118,30 @@ def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
     assert all(cwd != "/one/off/dir" for _, cwd in recorded), recorded
 
 
+def test_background_explicit_workdir_removed_during_approval_never_falls_back(tmp_path, monkeypatch):
+    from terminal_backends.process_registry import ProcessRegistry
+    from tools.terminal_tool_background import spawn_background_process
+
+    registry = ProcessRegistry()
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)
+    attempted = []
+
+    def spawn(*args, **kwargs):
+        attempted.append(kwargs["cwd"])
+        raise AssertionError("spawn should have been refused")
+
+    monkeypatch.setattr(registry, "_spawn_job", spawn)
+    workdir = tmp_path / "removed"
+    workdir.mkdir()
+    workdir.rmdir()
+    result = json.loads(spawn_background_process(
+        command="pwd", env=SimpleNamespace(env={}), env_type="local", effective_task_id="task",
+        task_id="task", session_key="task", workdir=str(workdir), cwd=str(tmp_path), effective_pty=False,
+        notify_on_complete=False, watch_patterns=None, approval_note=None, pty_disabled_reason=None))
+    assert not attempted
+    assert result["error"] and "removed" in result["error"]
+
+
 def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monkeypatch):
     """Background process launches must also use the recorded session cwd."""
 

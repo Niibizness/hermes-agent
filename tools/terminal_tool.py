@@ -1610,14 +1610,17 @@ def _run_foreground(
 _PRE_EXEC_GUARD_MIN_TIMEOUT_S = 30
 
 
-def _refuse_missing_local_workdir(workdir: str, env: Any) -> None:
+def _refuse_missing_local_workdir(workdir: str, env: Any) -> str:
     """An explicit ``workdir`` the model named is never swapped for a parent: a typo would run
     ``rm -f ./*`` one level up. Only a cwd the session inherited falls back (``_usable_cwd``);
     sandbox wrappers refuse it themselves (``execute(allow_cwd_fallback=False)``)."""
-    from terminal_backends.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment, _msys_to_windows_path
     if not isinstance(env, LocalEnvironment):
-        return
-    _, fallback = env._usable_cwd(workdir)
+        return workdir
+    # Pin a relative workdir to the same base the guard checked, before approval
+    # can yield to another command that changes the shared environment's cwd.
+    target = os.path.join(env.cwd, _msys_to_windows_path(os.path.expanduser(workdir)))
+    _, fallback = env._usable_cwd(target)
     if fallback:
         raise _Rejected(_error_json(
             f"workdir {workdir} does not exist or is not accessible; the command did not run. "
@@ -1626,12 +1629,13 @@ def _refuse_missing_local_workdir(workdir: str, env: Any) -> None:
             # compaction stub keys on; exit 126 alone reads as a command that ran and failed.
             exit_code=126, status="error", executed=False,
         ))
+    return target
 
 
 def _pre_exec_block(
     command: str, *, env: Any, env_type: str, cwd: str,
     workdir: Optional[str], session_key: str,
-) -> None:
+) -> Optional[str]:
     """Raise :class:`_Rejected` with the blocked-result JSON when the command must not run.
 
     Order matters: gateway lifecycle first (protects the running gateway),
@@ -1648,12 +1652,13 @@ def _pre_exec_block(
             logger.warning("Blocked dangerous workdir: %s (command: %s)",
                            workdir[:200], _safe_command_preview(command))
             raise _Rejected(_error_json(workdir_error, status="blocked"))
-        _refuse_missing_local_workdir(workdir, env)
+        workdir = _refuse_missing_local_workdir(workdir, env)
     if env_type == "local":
         blocked = (self_repo_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key)
                    or locked_skill_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key))
         if blocked:
             raise _Rejected(blocked)
+    return workdir
 
 
 _PTY_DISABLED_REASON = (
@@ -1788,7 +1793,7 @@ def terminal_tool(
             if background:
                 result = spawn_background_process(
                     command=command, env=env, env_type=env_type, effective_task_id=effective_task_id,
-                    task_id=task_id, session_key=session_key, cwd_key=cwd_key, workdir=workdir, cwd=cwd,
+                    task_id=task_id, session_key=session_key, cwd_key=cwd_key, workdir=bounded_guard.value, cwd=cwd,
                     mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd,
                     effective_pty=pty and not pty_disabled, notify_on_complete=notify_on_complete,
                     watch_patterns=watch_patterns, approval_note=verdict.note,

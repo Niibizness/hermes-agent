@@ -252,7 +252,7 @@ def _cwd_usable(path: str) -> bool:
     return os.path.isdir(path) and os.access(path, os.X_OK)
 
 
-def _resolve_safe_cwd(cwd: str) -> str:
+def _resolve_safe_cwd(cwd: str, *, allow_cwd_fallback: bool = True) -> str:
     """``cwd`` if enterable, else the nearest usable ancestor, else
     ``tempfile.gettempdir()``. MSYS paths are normalized first on Windows so a valid
     ``pwd -P`` result is not rejected. Lets ``_run_bash`` recover from a deleted or
@@ -267,6 +267,8 @@ def _resolve_safe_cwd(cwd: str) -> str:
     cwd = _msys_to_windows_path(cwd)
     if cwd and _cwd_usable(cwd):
         return cwd
+    if not allow_cwd_fallback:
+        raise OSError(f"workdir {cwd} does not exist or is not accessible")
     if cwd and os.path.isdir(cwd):
         logger.warning(
             "Configured terminal cwd %r exists but is not accessible to "

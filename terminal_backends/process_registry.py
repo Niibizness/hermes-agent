@@ -20,6 +20,7 @@ from pathlib import Path
 
 _IS_WINDOWS = platform.system() == "Windows"
 from terminal_backends.hosted_scope import hosted_scope, producer_fields
+from terminal_backends.environment_output import _drain_fd_windows
 from terminal_backends.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
 from hermes_cli._subprocess_compat import windows_hide_flags
 from dataclasses import dataclass, field
@@ -179,6 +180,7 @@ class ProcessSession:
     _heartbeat_total_at_last: int = field(default=0, repr=False)     # total_output_chars at that moment
     _heartbeat_seq: int = field(default=0, repr=False)
     _watch_hits: int = field(default=0, repr=False)          # total matches delivered
+    _watch_tail: str = field(default="", repr=False)
     _watch_suppressed: int = field(default=0, repr=False)    # matches dropped by rate limit
     _watch_disabled: bool = field(default=False, repr=False) # permanently killed after strike limit
     # Rate-limit window state (see WATCH_*). A strike is a WINDOW with drops, not a drop.
@@ -207,6 +209,24 @@ class ProcessSession:
         # ``owner_task_id`` alone instead of repeating an ``or task_id`` fallback at every call site.
         if not self.owner_task_id:
             self.owner_task_id = self.task_id
+
+    def watch_hits(self, text: str) -> list[tuple[str, str]]:
+        """Match across reads without reporting a match wholly in the previous chunk."""
+        tail = self._watch_tail
+        combined = tail + text
+        lines = combined.splitlines()
+        keep = min(4096, max(map(len, self.watch_patterns)) - 1)
+        self._watch_tail = ""
+        if keep > 0 and lines and combined.endswith(lines[-1]):
+            self._watch_tail = lines[-1][-keep:]
+        hits = []
+        for line in lines:
+            for pattern in self.watch_patterns:
+                if line.find(pattern, max(0, len(tail) - len(pattern) + 1)) >= 0:
+                    hits.append((pattern, line.rstrip()))
+                    break
+            tail = ""
+        return hits
 
     def append_output(self, text: str) -> None:
         """Append to the rolling output buffer under the session lock, keeping the tail."""
@@ -403,9 +423,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # avoids stale notifications minutes after the process ended.
         if session.exited:
             return
-        hits = [  # (first matching pattern, line) — one match per line
-            (next(p for p in session.watch_patterns if p in line), line.rstrip())
-            for line in new_text.splitlines() if any(p in line for p in session.watch_patterns)]
+        hits = session.watch_hits(new_text)
         if not hits:
             return
         matched_pattern = hits[0][0]
@@ -681,16 +699,19 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     # ----- Spawn -----
 
     @staticmethod
-    def _new_session(command, task_id, owner_task_id, session_key, cwd, **extra) -> ProcessSession:
+    def _new_session(command, task_id, owner_task_id, session_key, cwd, prepare_watch=None, **extra) -> ProcessSession:
         from gateway.session_context import get_session_env
         from terminal_backends.hosted_scope import current_sandbox_key
 
-        return ProcessSession(
+        session = ProcessSession(
             id=f"proc_{uuid.uuid4().hex[:12]}", command=command, task_id=task_id,
             owner_task_id=owner_task_id, session_key=session_key, cwd=cwd, sandbox_key=current_sandbox_key(),
             parent_session_id=get_session_env("HERMES_SESSION_ID", ""),
             wsl_chain=_is_wsl_launcher_command(command),
             started_at=time.time(), **extra)
+        if prepare_watch:
+            prepare_watch(session)
+        return session
 
     @staticmethod
     def _env_temp_dir(env: Any) -> str:
@@ -740,6 +761,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         reader = threading.Thread(target=copy_context().run, args=(reader_target, session, *extra_args),
                                   daemon=True, name=reader_name)
         session._reader_thread = reader
+        # A very short command may exit before the reader thread even gets scheduled.
+        session._reader_selectable = session.process is not None and session._pty is None
         with self._lock:
             self._prune_if_needed()
             # Completion takes this lock too. Starting here also leaves no
@@ -775,7 +798,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def spawn_local(
         self, command: str, cwd: str | None = None, task_id: str = "", session_key: str = "",
         env_vars: dict | None = None, use_pty: bool = False, owner_task_id: str = "",
-        persist_on_release: bool = False, restore_login_path: bool = False) -> ProcessSession:
+        persist_on_release: bool = False, restore_login_path: bool = False,
+        allow_cwd_fallback: bool = True, prepare_watch=None) -> ProcessSession:
         """Spawn a background process locally (TERMINAL_ENV=local; other backends: spawn_via_env()).
         ``use_pty`` asks ptyprocess/pywinpty for a pseudo-terminal; on failure: pipe + ``pty_fallback``.
         ``persist_on_release``: no agent kill sweeps (#41225); ``restore_login_path``: re-add reset PATH dirs (#56634)."""
@@ -784,8 +808,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         from terminal_backends.sudo import _rewrite_compound_background as _rewrite_bg
 
         safe_command = _append_dropped_path_entries(_rewrite_bg(command), self._spawn_env(env_vars).get("PATH", "") if restore_login_path else "")
-        session = self._new_session(command, task_id, owner_task_id, session_key, _resolve_safe_cwd(cwd or os.getcwd()),
-                                    persist_on_release=persist_on_release)
+        safe_cwd = _resolve_safe_cwd(cwd or os.getcwd(), allow_cwd_fallback=allow_cwd_fallback)
+        session = self._new_session(command, task_id, owner_task_id, session_key, safe_cwd,
+                                    persist_on_release=persist_on_release, prepare_watch=prepare_watch)
         pty_scope_attempted = False
         # A worker's pipe or PTY dies with the worker (the child's next write is SIGPIPE): write to a log.
         log = worker_output_log(session.id)
@@ -867,12 +892,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def spawn_via_env(
         self, env: Any, command: str, cwd: str | None = None, task_id: str = "", session_key: str = "",
         timeout: int = 10, owner_task_id: str = "", persist_on_release: bool = False, allow_cwd_fallback: bool = False,
+        prepare_watch=None,
     ) -> ProcessSession:
         """Spawn a background process inside a non-local backend's sandbox: wrapped to capture its in-sandbox PID
         and log to a file later execute() calls poll (no live pipe/stdin). ``persist_on_release`` keeps it out of
         agent-lifecycle kill sweeps (#41225). ``allow_cwd_fallback`` is ``execute``'s; a fallback sets ``session.cwd``."""
         session = self._new_session(command, task_id, owner_task_id, session_key, cwd, env_ref=env, pid_scope="sandbox",
-                                    persist_on_release=persist_on_release)
+                                    persist_on_release=persist_on_release, prepare_watch=prepare_watch)
         temp_dir = self._env_temp_dir(env)
         log_path, pid_path, exit_path = (f"{temp_dir}/hermes_bg_{session.id}.{ext}" for ext in ("log", "pid", "exit"))
         q = shlex.quote
@@ -936,11 +962,15 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # select() needs a real OS fd; mocked streams (tests, adapters) may lack
             # fileno() and use the blocking read instead.
             try:
-                fd = stdout.fileno() if raw_read is not None and not _IS_WINDOWS else None
+                fd = stdout.fileno() if raw_read is not None else None
             except Exception:
                 fd = None
             if not (isinstance(fd, int) and fd >= 0):
                 fd = None
+            if _IS_WINDOWS and fd is not None:
+                _drain_fd_windows(proc, fd, _append_chunk, decoder,
+                                  finish_requested=session._reader_finish_requested)
+                return
             from terminal_backends.fd_wait import open_fd_waiter
             _waiter = open_fd_waiter(fd) if fd is not None else None
             session._reader_selectable = _waiter is not None
@@ -1031,6 +1061,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                             if session.exited:
                                 return
                             session.output_buffer = ""
+                            session._watch_tail = ""
                             session._scrubber.flush()  # with any value prefix held back from the old log
                     prev_output_bytes = reply.size
                 if delta:
@@ -1451,8 +1482,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             return  # Direct child still running — reader block is legitimate.
         reader = session._reader_thread
         if (
-            not _IS_WINDOWS
-            and session._reader_selectable
+            session._reader_selectable
             and reader is not None
             and reader.is_alive()
         ):

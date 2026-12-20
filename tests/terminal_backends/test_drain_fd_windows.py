@@ -30,7 +30,7 @@ def test_drain_fd_windows_returns_promptly_when_writer_remains_open():
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
         t0 = time.monotonic()
-        _drain_fd_windows(proc, r, output, decoder)
+        _drain_fd_windows(proc, r, output.append, decoder)
         elapsed = time.monotonic() - t0
 
         assert "hello from child process" in output.render()

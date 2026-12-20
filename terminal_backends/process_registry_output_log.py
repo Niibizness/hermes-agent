@@ -8,7 +8,6 @@ env-backend wrapper already uses), so whichever interpreter adopts the checkpoin
 (the session's next worker, the owner at startup) tails the same file and collects the exit.
 """
 import codecs
-from contextlib import suppress
 import logging
 import os
 from pathlib import Path
@@ -40,10 +39,14 @@ def worker_output_log(session_id: str) -> Optional[Path]:
     # Only a recorded exit retires a log: a quiet process can run longer than the retention.
     cutoff = time.time() - RESULT_RETENTION_SECONDS
     for exited in directory.glob("proc_*.exit"):
-        with suppress(FileNotFoundError):
+        try:
             if exited.stat().st_mtime < cutoff:
                 exited.with_suffix(".log").unlink(missing_ok=True)
                 exited.unlink()
+        except FileNotFoundError:
+            continue  # another worker already swept it
+        except OSError as exc:
+            logger.debug("Deferring process log cleanup for %s: %s", exited, exc)
     return directory / f"{session_id}.log"
 
 
@@ -60,6 +63,17 @@ def open_output_log(log: Path) -> int:
 
 def _exit_path(log) -> Path:
     return Path(log).with_suffix(".exit")
+
+
+def retire_lost_log(log) -> None:
+    """A confirmed-dead shell can miss its EXIT trap. Start retention without
+    inventing a status or overwriting a real one. An empty marker still reads as lost."""
+    try:
+        _exit_path(log).touch(exist_ok=False)
+    except FileExistsError:
+        return
+    except OSError as exc:
+        logger.debug("Could not mark lost process log %s for cleanup: %s", log, exc)
 
 
 def record_exit_command(log: Path, command: str) -> str:
@@ -106,30 +120,39 @@ class ProcessOutputLogMixin:
             return self._detached_host_fate(session.pid, session.host_start_time) == "running"
         try:
             with open(session.output_log, "rb") as stream:
-                drained = 0
-                while True:
-                    # Decided BEFORE the read: once the process is gone every byte it wrote is readable.
-                    alive = running()
-                    chunk = stream.read(65536)
-                    if chunk:
+                while running():
+                    if chunk := stream.read(65536):
                         if text := decoder.decode(chunk):
                             ingest(text)
-                        drained += 0 if alive else len(chunk)
-                        if drained < _FINAL_DRAIN_MAX_BYTES:
-                            continue
-                    if not alive:
+                    else:
+                        session._reader_finish_requested.wait(_TAIL_SECONDS)
+                # Freeze EOF once. A late adopter needs the suffix, even if a
+                # surviving descendant keeps appending after the shell exits.
+                end = os.fstat(stream.fileno()).st_size
+                if stream.tell() < end - _FINAL_DRAIN_MAX_BYTES:
+                    stream.seek(end - _FINAL_DRAIN_MAX_BYTES)
+                    decoder.reset()
+                    session._watch_tail = ""
+                while stream.tell() < end:
+                    chunk = stream.read(min(65536, end - stream.tell()))
+                    if not chunk:
                         break
-                    time.sleep(_TAIL_SECONDS)
+                    if text := decoder.decode(chunk):
+                        ingest(text)
         except OSError as exc:
             logger.warning("Process output log %s unreadable: %s", session.output_log, exc)
         if proc is not None:
             self._finish_reader(session, decoder, ingest, "Log", proc.wait, lambda: proc.returncode)
+            if proc.returncode is not None:
+                retire_lost_log(session.output_log)
             return
         if tail := decoder.decode(b"", final=True):
             ingest(tail)
         code = recorded_exit_code(session.output_log)
         if code is None:
             # SIGKILL / exec past the trap: the spawner is gone and no status was recorded.
+            if not running():
+                retire_lost_log(session.output_log)
             self._finish_exited(session, -1, reason="lost", source="backend_lost")
         else:
             self._finish_exited(session, code)

@@ -102,7 +102,8 @@ def _stamp_gateway_routing(proc_session, get_session_env) -> None:
 
 
 def _spawn(process_registry, *, env, env_type, command, cwd, effective_task_id, task_id,
-           session_key, effective_pty, persist_on_release: bool = False, allow_cwd_fallback: bool = False):
+           session_key, effective_pty, persist_on_release: bool = False, allow_cwd_fallback: bool = False,
+           prepare_watch=None):
     from tools.user_device.binding import current_process_owner  # health: allow PLC0415 -- breaks circular import with tools.terminal_tool
     # The device environment is shared by a chat and its children, not the owner of their jobs.
     call = current_call.get() if env_type == "device" else None
@@ -111,12 +112,14 @@ def _spawn(process_registry, *, env, env_type, command, cwd, effective_task_id, 
     owner = current_process_owner() or task_id or effective_task_id
     common = dict(command=command, cwd=cwd, task_id=effective_task_id,
                   owner_task_id=owner, session_key=session_key,
-                  persist_on_release=persist_on_release)
+                  persist_on_release=persist_on_release, allow_cwd_fallback=allow_cwd_fallback)
+    if prepare_watch:
+        common["prepare_watch"] = prepare_watch
     if env_type == "local":
         return process_registry.spawn_local(
             env_vars=env.env if hasattr(env, 'env') else None, use_pty=effective_pty,
             restore_login_path=True, **common)
-    session = process_registry.spawn_via_env(env=env, allow_cwd_fallback=allow_cwd_fallback, **common)
+    session = process_registry.spawn_via_env(env=env, **common)
     if call is not None and call.active:
         call.background_id = session.id
     return session
@@ -208,15 +211,24 @@ def spawn_background_process(
         mounted_host=mounted_host if mounted_host is not None else getattr(env, "host_cwd", None),
         env=env,
     )
+    result_data = {}
+
+    def prepare_watch(session):
+        # A startup match may be the only one. Route it before any reader can run.
+        _, patterns = _apply_async_support(session, result_data, False, watch_patterns)
+        if patterns:
+            session.watch_patterns = list(patterns)
+
     try:
         proc_session = _spawn(
             process_registry, env=env, env_type=env_type, command=command, cwd=effective_cwd,
             effective_task_id=effective_task_id, task_id=task_id, session_key=session_key,
             effective_pty=effective_pty, persist_on_release=persist_on_release,
             allow_cwd_fallback=not workdir,  # a named workdir is refused, never swapped for a parent
+            prepare_watch=prepare_watch if watch_patterns and not notify_on_complete else None,
         )
-        result_data = {"output": "Background process started", "session_id": proc_session.id,
-                       "pid": proc_session.pid, "exit_code": 0, "error": None}
+        result_data.update(output="Background process started", session_id=proc_session.id,
+                           pid=proc_session.pid, exit_code=0, error=None)
         if persist_on_release:
             result_data["persist_on_release"] = True
         if effective_cwd:
@@ -239,8 +251,9 @@ def spawn_background_process(
             result_data["hint"] = (existing + "\n\n" + _HOMEBREW_CI_POLLER_HINT if existing
                                    else _HOMEBREW_CI_POLLER_HINT)
 
-        notify_on_complete, watch_patterns = _apply_async_support(
-            proc_session, result_data, notify_on_complete, watch_patterns)
+        if notify_on_complete:
+            notify_on_complete, watch_patterns = _apply_async_support(
+                proc_session, result_data, notify_on_complete, watch_patterns)
         watch_patterns, conflict_note = _resolve_notification_flag_conflict(
             notify_on_complete=bool(notify_on_complete), watch_patterns=watch_patterns, background=True,
         )
@@ -268,9 +281,8 @@ def spawn_background_process(
                 result_data["heartbeat_seconds"] = process_registry.arm_heartbeat(proc_session, heartbeat_seconds)
         elif heartbeat_seconds:
             result_data["heartbeat_ignored"] = "heartbeat needs notify=true delivery, which this session cannot receive"
-        if watch_patterns:
-            proc_session.watch_patterns = list(watch_patterns)
-            result_data["watch_patterns"] = proc_session.watch_patterns
+        if watch_patterns and "notify_unsupported" not in result_data:
+            result_data["watch_patterns"] = list(watch_patterns)
         return json.dumps(result_data, ensure_ascii=False)
     except Exception as e:
         return json.dumps({

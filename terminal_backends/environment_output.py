@@ -554,7 +554,7 @@ def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: th
                 if piece is not None:
                     output.append(decoder.decode(piece) if isinstance(piece, bytes) else str(piece))
         elif os.name == "nt":
-            _drain_fd_windows(proc, fd, output, decoder, stop)
+            _drain_fd_windows(proc, fd, output.append, decoder, stop)
         else:
             _drain_fd_select(proc, fd, output, decoder, stop)
     except Exception:
@@ -604,7 +604,8 @@ def _drain_fd_waiter(proc, fd: int, waiter, output: _BoundedOutputCollector, dec
                 return
 
 
-def _drain_fd_windows(proc, fd: int, output: _BoundedOutputCollector, decoder, stop=None) -> None:
+def _drain_fd_windows(proc, fd: int, append: Callable[[str], None], decoder, stop=None,
+                      *, finish_requested: threading.Event | None = None) -> None:
     """Windows drain: poll ``PeekNamedPipe`` because ``select`` cannot poll pipes.
 
     ``os.read`` on a Windows pipe blocks until data is available or every writer
@@ -626,23 +627,33 @@ def _drain_fd_windows(proc, fd: int, output: _BoundedOutputCollector, decoder, s
     kernel32 = ctypes.windll.kernel32
     available = ctypes.c_ulong(0)
     idle_after_exit = 0
+    remaining = None
     while True:
         if stop is not None and stop.is_set():
             return
+        finishing = finish_requested is not None and finish_requested.is_set()
         try:
             ok = kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None)
         except OSError:
             return
         if not ok:
             return
+        if finishing and remaining is None:
+            # Only take bytes already queued after direct-child exit. A descendant
+            # can keep the writer open and producing output indefinitely.
+            remaining = available.value
+        if remaining == 0:
+            return
         if available.value:
             try:
-                chunk = os.read(fd, min(int(available.value), 4096))
+                chunk = os.read(fd, min(available.value, 4096, remaining or 4096))
             except (ValueError, OSError):
                 return
             if not chunk:
                 return
-            output.append(decoder.decode(chunk))
+            if remaining is not None:
+                remaining -= len(chunk)
+            append(decoder.decode(chunk))
             idle_after_exit = 0
             continue
         if proc.poll() is not None:
