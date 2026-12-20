@@ -330,7 +330,8 @@ def _unauthorized() -> str:
 
 async def _read_url_image_with_redirect_guard(
     session: Any, url: str, *, timeout: Any, request_kwargs: dict[str, Any],
-) -> tuple[int, bytes, dict[str, str]]:
+    target: Any, max_bytes: int,
+) -> tuple[int, dict[str, str]]:
     """Read an image URL while re-checking every redirect target for SSRF."""
     current_url = url
     for _ in range(_DISCORD_IMAGE_MAX_REDIRECTS + 1):
@@ -345,13 +346,31 @@ async def _read_url_image_with_redirect_guard(
             if status in _DISCORD_IMAGE_REDIRECT_STATUSES:
                 location = headers.get("location")
                 if not location:
-                    return status, b"", headers
+                    return status, headers
                 next_url = urljoin(current_url, str(location))
                 if not is_safe_url(next_url):
                     raise ValueError("Blocked redirect to private/internal address")
                 current_url = next_url
                 continue
-            return status, await resp.read(), headers
+            if status != 200:
+                return status, headers
+            length = str(headers.get("content-length", ""))
+            if length.isdecimal() and int(length) > max_bytes:
+                raise ValueError("Remote media exceeds Discord upload limit")
+            received = 0
+            async for chunk in resp.content.iter_chunked(64 * 1024):
+                received += len(chunk)
+                if received > max_bytes:
+                    raise ValueError("Remote media exceeds Discord upload limit")
+                if received > _REMOTE_SPOOL_BYTES:
+                    await asyncio.to_thread(target.write, chunk)
+                else:
+                    target.write(chunk)
+            if received > _REMOTE_SPOOL_BYTES:
+                await asyncio.to_thread(target.seek, 0)
+            else:
+                target.seek(0)
+            return status, headers
     raise ValueError("Too many image URL redirects")
 
 
@@ -669,7 +688,9 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw in {"true", "1", "yes", "on"}
 
 
-from plugins.platforms.discord.adapter_media import DiscordMediaMixin, files_not_the_senders, replied_files_for_turn
+from plugins.platforms.discord.adapter_media import (
+    DiscordMediaMixin, _REMOTE_SPOOL_BYTES, files_not_the_senders, replied_files_for_turn,
+)
 from plugins.platforms.discord.standalone_rest import (
     ERROR_BODY_LIMIT_BYTES as _DISCORD_STANDALONE_ERROR_BODY_LIMIT_BYTES, api_url as _rest_url,
     attachment_warnings, forum_result, multipart as _multipart, post_paced as _post_paced,

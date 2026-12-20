@@ -417,6 +417,37 @@ def _preflight_adapter(channel):
     return adapter
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [4, 5])
+async def test_remote_batch_stops_reading_at_upload_limit(monkeypatch, size):
+    import aiohttp
+    from plugins.platforms.discord import adapter as module
+
+    send = AsyncMock(return_value=SimpleNamespace(id=7))
+    adapter = _preflight_adapter(SimpleNamespace(id=9, guild=None, send=send))
+    monkeypatch.setattr(adapter, "_discord_upload_limit_bytes", lambda channel: 4)
+    monkeypatch.setattr(module, "is_safe_url", lambda url: True)
+    reads = []
+
+    async def stream(chunk_size):
+        for data in ((b"1234",) if size == 4 else (b"1234", b"5", b"excess")):
+            reads.append(data)
+            yield data
+
+    response = MagicMock(status=200, headers={"content-length": "2"})
+    response.content.iter_chunked = stream
+    response.read = AsyncMock(return_value=b"12345")
+    session = MagicMock(close=AsyncMock())
+    session.get.return_value.__aenter__.return_value = response
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda **kw: session)
+    result = await adapter.send_multiple_images("9", [("https://example.test/large.png", "")])
+    if size == 4:
+        assert result.success and len(send.await_args.kwargs["files"]) == 1
+    else:
+        assert not result.success and reads == [b"1234", b"5"]
+        assert all(not call.kwargs.get("files") for call in send.await_args_list)
+
+
 def _fake_getsize(monkeypatch, oversized: Path, size: int):
     original = os.path.getsize
     monkeypatch.setattr(

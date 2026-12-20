@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,6 +23,7 @@ logger = logging.getLogger("plugins.platforms.discord.adapter")
 # effective limit is never taken below this floor. See issue #50846 and
 # https://docs.discord.com/developers/change-log (Sep 3, 2026).
 _DISCORD_DEFAULT_UPLOAD_LIMIT_BYTES = 20 * 1024 * 1024
+_REMOTE_SPOOL_BYTES = 2 * 1024 * 1024
 # A long reply file stays under the smallest attachment cap Discord has had (8 MiB), so it never trips
 # the per-channel upload preflight; a bigger reply goes out as several files.
 _DISCORD_REPLY_FILE_MAX_BYTES = 7 * 1024 * 1024
@@ -234,7 +236,6 @@ class DiscordMediaMixin:
             return SendResult(success=False, error="no images to send")
         try:
             import discord as _discord_mod
-            import io as _io
             from urllib.parse import unquote as _unquote
         except Exception:  # pragma: no cover
             return await super().send_multiple_images(chat_id, images, metadata, human_delay)
@@ -256,6 +257,7 @@ class DiscordMediaMixin:
             captions: list[str] = []
             skip_notices: list[str] = []
             aiohttp_session = None
+            downloads = contextlib.ExitStack()
             try:
                 for image_url, alt_text in chunk:
                     if alt_text:
@@ -294,7 +296,8 @@ class DiscordMediaMixin:
                         if not is_safe_url(image_url):
                             logger.warning("[%s] Blocked unsafe image URL in batch", self.name)
                             continue
-                        # Download to BytesIO so it renders inline
+                        # Ten remote files share a 20 MiB memory budget. Spool larger
+                        # images to disk so a boosted guild can still accept the whole batch.
                         try:
                             import aiohttp as _aiohttp
                             from gateway.platforms.base import resolve_proxy_url, proxy_kwargs_for_aiohttp
@@ -302,9 +305,11 @@ class DiscordMediaMixin:
                             _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
                             if aiohttp_session is None:
                                 aiohttp_session = _aiohttp.ClientSession(**_sess_kw)
-                            status, data, headers = await _read_url_image_with_redirect_guard(
+                            data = downloads.enter_context(tempfile.SpooledTemporaryFile(max_size=_REMOTE_SPOOL_BYTES))
+                            status, headers = await _read_url_image_with_redirect_guard(
                                 aiohttp_session, image_url,
                                 timeout=_aiohttp.ClientTimeout(total=30), request_kwargs=_req_kw,
+                                target=data, max_bytes=self._discord_upload_limit_bytes(channel),
                             )
                             if status != 200:
                                 logger.warning(
@@ -313,7 +318,9 @@ class DiscordMediaMixin:
                                 )
                                 continue
                             ext = _image_ext_from_content_type(headers.get("content-type", "image/png"))
-                            files.append(_discord_mod.File(_io.BytesIO(data), filename=f"image_{len(files)}.{ext}"))
+                            attachment = _discord_mod.File(data, filename=f"image_{len(files)}.{ext}")
+                            downloads.callback(attachment.close)
+                            files.append(attachment)
                         except Exception as dl_err:
                             logger.warning("[%s] Download failed for %s: %s", self.name, image_url[:80], dl_err)
                             continue
@@ -359,6 +366,7 @@ class DiscordMediaMixin:
                 fallback = await super().send_multiple_images(chat_id, chunk, metadata, human_delay=human_delay)
                 delivered, told = delivered or fallback.success, told or fallback.link_fallback
             finally:
+                downloads.close()
                 if aiohttp_session is not None:
                     try:
                         await aiohttp_session.close()
@@ -517,18 +525,19 @@ class DiscordMediaMixin:
                 return SendResult(success=False, error=f"Channel {chat_id} not found")
             from gateway.platforms.base import resolve_proxy_url, proxy_kwargs_for_aiohttp
             _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(resolve_proxy_url(platform_env_var="DISCORD_PROXY"))
-            async with aiohttp.ClientSession(**_sess_kw) as session:
-                status, data, headers = await _read_url_image_with_redirect_guard(
-                    session, url, timeout=aiohttp.ClientTimeout(total=30), request_kwargs=_req_kw,
-                )
+            with tempfile.SpooledTemporaryFile(max_size=_REMOTE_SPOOL_BYTES) as data:
+                async with aiohttp.ClientSession(**_sess_kw) as session:
+                    status, headers = await _read_url_image_with_redirect_guard(
+                        session, url, timeout=aiohttp.ClientTimeout(total=30), request_kwargs=_req_kw,
+                        target=data, max_bytes=self._discord_upload_limit_bytes(channel),
+                    )
                 if status != 200:
                     raise Exception(f"Failed to download {kind}: HTTP {status}")
-                import io
-                file = discord.File(io.BytesIO(data), filename=filename_for(headers))
-                if self._is_forum_parent(channel):
-                    return await self._forum_post_file(channel, content=(caption or "").strip(), file=file)
-                msg = await channel.send(content=caption if caption else None, file=file)
-                return SendResult(success=True, message_id=str(msg.id))
+                with contextlib.closing(discord.File(data, filename=filename_for(headers))) as file:
+                    if self._is_forum_parent(channel):
+                        return await self._forum_post_file(channel, content=(caption or "").strip(), file=file)
+                    msg = await channel.send(content=caption if caption else None, file=file)
+                    return SendResult(success=True, message_id=str(msg.id))
         except ImportError:
             logger.warning("[%s] aiohttp not installed, falling back to URL. Run: pip install aiohttp", self.name, exc_info=True)
             return await fallback(error_metadata)
