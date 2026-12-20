@@ -90,7 +90,7 @@ def fast_forward_missed_recurring(d: Any, grace: int) -> bool:
     new_next = d.recompute_next()
     if not new_next:
         return False
-    d.scan.persist(d.job["id"], next_run_at=new_next)
+    d.scan.persist(next_run_at=new_next)
     missed = count_missed_slots(d.schedule, d.next_run, d.scan.now, timezone=d.job)
     capped = missed >= _MAX_COUNTED_SLOTS
     if (_instant_after(_ensure_aware(datetime.fromisoformat(new_next)), d.scan.now)
@@ -152,7 +152,7 @@ def retire_expired_oneshot(d: Any) -> bool:
         return False
     if not (claim or d.job.get("fire_claim")):
         write_missed(d.job, d.next_run)
-        d.scan.retire(d.job["id"])
+        d.scan.retire()
         d.scan.on_saved.append(lambda job=d.job: record_cron_missed(job))
         d.scan.on_saved.append(lambda job=d.job, first=d.next_run: _book_missed(
             job, 1, first, "one-shot past its grace window; catch-up off", capped=False))

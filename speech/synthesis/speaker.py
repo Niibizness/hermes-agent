@@ -295,7 +295,7 @@ class _StreamerPlayback:
         self._prefetch_threads.append(thread)
         self._audio_queue.put(chunk_queue)
 
-    def _put_chunk(self, chunks: queue.Queue, chunk: Optional[bytes]) -> bool:
+    def _put_chunk(self, chunks: queue.Queue, chunk: bytes) -> bool:
         deadline = time.monotonic() + 30
         while not self.stop_event.is_set() and time.monotonic() < deadline:
             try:
@@ -303,14 +303,7 @@ class _StreamerPlayback:
                 return True
             except queue.Full:
                 continue
-        if chunk is None:
-            # A stopped sentence may have no reader. Wake a reader still waiting for EOF
-            # without waiting for playback to make room. Each queue has only one producer.
-            if chunks.full():
-                with contextlib.suppress(queue.Empty):
-                    chunks.get_nowait()
-            chunks.put_nowait(None)
-        elif not self.stop_event.is_set():
+        if not self.stop_event.is_set():
             raise queue.Full("TTS playback stopped draining audio")
         return False
 
@@ -325,7 +318,10 @@ class _StreamerPlayback:
             self._failed(exc)
         finally:
             try:
-                self._put_chunk(chunk_queue, None)
+                # This is the sentence's only producer and its last write. Give EOF its
+                # own slot even if playback is busy with an earlier sentence or stopped.
+                chunk_queue.maxsize += 1
+                chunk_queue.put_nowait(None)
             finally:
                 self._prefetch_sem.release()
 

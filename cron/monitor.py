@@ -211,7 +211,7 @@ def commit_staged_monitor_state(job_id: str, staged: dict, claim_by: Optional[st
                                 *, cancel_event: Optional[_CancelEventLike] = None) -> bool:
     """Publish an observed change (snapshot and hash) only for the fire that still owns the job's
     claim (``claim_by``, the firer's original ``fire_claim.by``; None: unclaimed) and only over the
-    baseline it was diffed against. False: this run is stale and must not alert.
+    baseline it was diffed against. False means this run was cancelled or is stale.
 
     The snapshot is written to a temp file beside its destination first; the jobs-store lock is
     held only to validate, rename it into place and record the hash."""
@@ -234,13 +234,13 @@ def commit_staged_monitor_state(job_id: str, staged: dict, claim_by: Optional[st
     published = False
     try:
         with _jobs_lock():
-            if cancel_event is not None and cancel_event.is_set():
-                return False
             job = get_job(job_id) or {}
             claim = job.get("fire_claim")
             owner = claim.get("by") if isinstance(claim, dict) else None
             raw_state = job.get("monitor_state")
             current = raw_state.get("last_output_hash") if isinstance(raw_state, dict) else None
+            if cancel_event is not None and cancel_event.is_set():
+                return False
             if (claim_by is None or owner == claim_by) and current == staged["baseline"]:
                 published = True
                 if temp is not None:

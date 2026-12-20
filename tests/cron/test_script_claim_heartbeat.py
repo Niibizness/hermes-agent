@@ -76,24 +76,67 @@ def test_script_termination_reaps_descendants(tmp_path, monkeypatch, trigger, to
 
 
 def test_monitor_uses_claim_runner_and_does_not_publish_after_cancel(monkeypatch):
-    from cron import monitor, scheduler_pregate, scheduler_script
+    from cron import jobs, monitor, scheduler, scheduler_pregate, scheduler_script
+    from tests.waiting import wait_until
 
     cancel = threading.Event()
-    job = {"id": "monitor", "prompt": "check", "schedule": {"kind": "once"},
-           "monitor_script": "poll.py", "run_claim": {"by": "owner"}}
-    published = []
+    jobs.create_job("check", "in 0m", monitor_script="poll.py")
+    job, = jobs.get_due_jobs()
+    job_id = job["id"]
 
-    def run(current, path, workdir=None, cancel_event=None):
-        assert current["run_claim"]["by"] == "owner" and path == "poll.py"
+    def run(path, *, cancel_event, **kwargs):
+        assert path == "poll.py"
         assert cancel_event is cancel
+        wait_until(lambda: jobs.get_job(job_id)["run_claim"]["at"] != job["run_claim"]["at"], timeout=5)
         cancel.set()
         return True, "changed"
 
-    monkeypatch.setattr(scheduler_script, "_run_job_script_with_claim_heartbeat", run)
-    monkeypatch.setattr(monitor, "_persist_monitor_state", lambda *args: published.append(args))
-    early, _, _ = scheduler_pregate.run_pre_agent_gates(job, "monitor", "check", None, cancel)
-    assert cancel.is_set() and early is not None
-    assert not published
+    monkeypatch.setattr(scheduler, "_RUN_CLAIM_HEARTBEAT_SECONDS", 0.01)
+    monkeypatch.setattr(scheduler_script, "_run_job_script", run)
+    early, _, _ = scheduler_pregate.run_pre_agent_gates(job, job_id, "check", None, cancel)
+    assert cancel.is_set() and early == (False, "", "", scheduler.cancel_reason(cancel))
+    assert not jobs.get_job(job_id).get("monitor_state")
+    assert not monitor._snapshot_path(job_id).exists()
+
+
+@pytest.mark.parametrize("outcome", ["cancel", "stale", "suppressed_cancel"])
+def test_staged_monitor_publication_respects_cancellation_and_claim(monkeypatch, outcome):
+    from cron import jobs, monitor, scheduler, scheduler_pregate, scheduler_script
+
+    cancel = threading.Event()
+    job = jobs.create_job("check", "every 5m", monitor_script="poll.py")
+    job_id = job["id"]
+    assert jobs.claim_job_for_fire(job_id)
+    job = jobs.get_job(job_id)
+    get_job = jobs.get_job
+    snapshot = monitor._snapshot_path(job_id)
+
+    def read_at_commit(jid):
+        current = get_job(jid)
+        if outcome != "stale":
+            cancel.set()
+        return current
+
+    monkeypatch.setattr(jobs, "get_job", read_at_commit)
+    if outcome == "suppressed_cancel":
+        job["script"] = "gate.py"
+        monkeypatch.setattr(scheduler_script, "_run_job_script",
+                            lambda path, **kw: (True, "changed" if path == "poll.py" else ""))
+        kwargs = {"staged": []}
+    else:
+        kwargs = {"prepared": {
+            "monitor_ok": True, "monitor_context": "change", "prerun_script": None,
+            "monitor_state": {"hash": "new", "output": "changed", "baseline": None},
+            "claim_by": "previous-owner" if outcome == "stale" else job["fire_claim"]["by"],
+        }}
+    early, _, _ = scheduler_pregate.run_pre_agent_gates(job, job_id, "check", None, cancel, **kwargs)
+    if outcome == "stale":
+        assert early == (True, "", scheduler.SILENT_MARKER, None)
+    else:
+        assert cancel.is_set() and early == (False, "", "", scheduler.cancel_reason(cancel))
+    assert not get_job(job_id).get("monitor_state")
+    assert not snapshot.exists()
+    assert not list(snapshot.parent.glob(f"{snapshot.name}.*.tmp"))
 
 
 def test_no_agent_forwards_cancel_event_to_script_runner(monkeypatch):

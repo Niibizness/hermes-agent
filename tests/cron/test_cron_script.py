@@ -701,8 +701,43 @@ def test_prerun_output_keeps_both_ends_within_context_budget(cron_env):
 class TestScriptTimeoutTreeKill:
     """Phase 4a (#85125): a script timeout must leave zero living descendants."""
 
+    @staticmethod
+    def _expire_when_ready(monkeypatch, ready):
+        """Slow interpreter startup must not expire the test before a child exists."""
+        import time
+        from cron import scheduler_script
+
+        expired = []
+
+        def clock():
+            now = time.monotonic()
+            if ready():
+                expired.append(now)
+                return now + 60
+            return now
+
+        monkeypatch.setattr(scheduler_script, "_get_script_timeout", lambda: 30)
+        monkeypatch.setattr(scheduler_script, "time", SimpleNamespace(monotonic=clock))
+        return expired
+
     @pytest.mark.live_system_guard_bypass
-    def test_leader_exits_but_child_keeps_pipes_open(self, cron_env, monkeypatch):
+    @pytest.mark.parametrize("detached", [False, pytest.param(True, marks=pytest.mark.platforms("posix"))])
+    def test_leader_exits_but_child_keeps_pipes_open(self, cron_env, monkeypatch, detached):
+        self._check_orphan_cleanup(cron_env, monkeypatch, detached)
+
+    @pytest.mark.live_system_guard_bypass
+    @pytest.mark.platforms("windows")
+    def test_job_termination_failure_closes_job_and_drains(self, cron_env, monkeypatch):
+        import win32job
+        from unittest.mock import Mock
+
+        terminate = Mock(side_effect=OSError("termination failed"))
+        monkeypatch.setattr(win32job, "TerminateJobObject", terminate)
+        self._check_orphan_cleanup(cron_env, monkeypatch, False)
+        terminate.assert_called_once()
+
+    @staticmethod
+    def _check_orphan_cleanup(cron_env, monkeypatch, detached):
         import time
         from cron import scheduler_script
         from tests.waiting import kill_if_alive, pid_gone, wait_until
@@ -710,17 +745,21 @@ class TestScriptTimeoutTreeKill:
         script = cron_env / "scripts" / "orphan.py"
         pid_file = cron_env / "child.pid"
         script.write_text(
-            "import subprocess, sys, pathlib\n"
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'])\n"
-            f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n", encoding="utf-8")
-        monkeypatch.setattr(scheduler_script, "_get_script_timeout", lambda: 2)
-        started = time.monotonic()
+            "import os, subprocess, sys, pathlib\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+            f"start_new_session={detached})\n"
+            f"path = pathlib.Path({str(pid_file)!r})\n"
+            "temp = path.with_suffix('.tmp')\n"
+            "temp.write_text(f'{os.getpid()} {child.pid}', encoding='utf-8')\n"
+            "temp.replace(path)\n", encoding="utf-8")
+        expired = TestScriptTimeoutTreeKill._expire_when_ready(
+            monkeypatch, lambda: pid_file.exists() and pid_gone(int(pid_file.read_text().split()[0])))
         ok, output = scheduler_script._run_job_script("orphan.py")
         assert pid_file.exists(), output
-        pid = int(pid_file.read_text(encoding="utf-8-sig"))
+        pid = int(pid_file.read_text(encoding="utf-8-sig").split()[1])
         try:
             assert not ok and "timed out" in output
-            assert time.monotonic() - started < 10
+            assert expired and time.monotonic() - expired[0] < 10
             wait_until(lambda: pid_gone(pid), timeout=3)
         finally:
             kill_if_alive(pid)
@@ -765,18 +804,20 @@ class TestScriptTimeoutTreeKill:
         assert tree_kill_calls == []
         assert fallback_calls == [proc]
 
-    def test_already_exited_proc_is_left_alone(self, monkeypatch):
-        """A script that finished right at the deadline is already reaped: its
-        pid may be recycled, so neither kill path may signal it."""
+    def test_already_exited_proc_never_signals_recycled_pid(self, monkeypatch):
+        """Only the script group may still be addressed after the leader exits."""
         from cron import scheduler_script as sched_script
 
         proc = SimpleNamespace(pid=12345, poll=lambda: 0)
         tree_kill_calls, fallback_calls = self._stub_kills(monkeypatch, True)
+        groups = []
+        monkeypatch.setattr(sched_script, "_terminate_process_group", groups.append)
 
         sched_script._terminate_cron_script_tree(cast("subprocess.Popen", proc))
 
         assert tree_kill_calls == []
         assert fallback_calls == []
+        assert groups == ([] if sys.platform == "win32" else [proc])
 
     def test_cancel_path_also_tree_kills(self, monkeypatch, cron_env):
         """The ownership-lost/cancel kill site is the timeout site's sibling:
@@ -787,11 +828,11 @@ class TestScriptTimeoutTreeKill:
 
         original_stop = sched_script._stop_script
 
-        def _record_and_kill(proc, windows_job):
+        def _record_and_kill(proc, windows_job, run_id):
             # Record the routing, then really kill so _drain_script_pipes
             # reaps instantly instead of waiting out its 5s communicate().
             tree_calls.append(proc.pid)
-            original_stop(proc, windows_job)
+            original_stop(proc, windows_job, run_id)
 
         monkeypatch.setattr(sched_script, "_stop_script", _record_and_kill)
 
@@ -827,7 +868,6 @@ class TestScriptTimeoutTreeKill:
             reason="kill_process_tree needs psutil to reach own-session descendants",
         )
 
-        from cron import scheduler as sched
         from cron import scheduler_script as sched_script
 
         def is_live(pid):
@@ -854,13 +894,12 @@ class TestScriptTimeoutTreeKill:
             "time.sleep(30)\n",
             encoding="utf-8",
         )
-        monkeypatch.setenv("HERMES_CRON_SCRIPT_TIMEOUT", "2")
-        monkeypatch.setattr(sched, "_SCRIPT_TIMEOUT", sched._DEFAULT_SCRIPT_TIMEOUT)
+        self._expire_when_ready(monkeypatch, lambda: pid_file.exists() and pid_file.stat().st_size > 0)
 
         ok, out = sched_script._run_job_script(
             str(scripts_dir / "spawner.py"), workdir=str(cron_env)
         )
-        assert not ok and out.startswith("Script timed out after 2s:"), (
+        assert not ok and out.startswith("Script timed out after 30s:"), (
             f"expected the timeout path, got success={ok}, output={out!r}"
         )
 

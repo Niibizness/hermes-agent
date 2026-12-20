@@ -29,6 +29,13 @@ _REMOTE_SPOOL_BYTES = 2 * 1024 * 1024
 _DISCORD_REPLY_FILE_MAX_BYTES = 7 * 1024 * 1024
 
 
+class RemoteMediaTooLarge(ValueError):
+    def __init__(self, size: int, limit: int):
+        super().__init__("Remote media exceeds Discord upload limit")
+        self.size = size
+        self.limit = limit
+
+
 def files_not_the_senders(message: Any, replied_to: Any, snapshot_files: list, replied_files: list) -> list:
     """Attachments that are not the sender's text: a file on someone else's replied-to message, or on a
     forwarded one (a snapshot names no author). They are cached with a path note, never inlined."""
@@ -259,9 +266,7 @@ class DiscordMediaMixin:
             aiohttp_session = None
             downloads = contextlib.ExitStack()
             try:
-                for image_url, alt_text in chunk:
-                    if alt_text:
-                        captions.append(alt_text)
+                for index, (image_url, alt_text) in enumerate(chunk):
                     if image_url.startswith("file://"):
                         local_path = _unquote(image_url[7:])
                         if not os.path.exists(local_path):
@@ -318,21 +323,29 @@ class DiscordMediaMixin:
                                 )
                                 continue
                             ext = _image_ext_from_content_type(headers.get("content-type", "image/png"))
-                            attachment = _discord_mod.File(data, filename=f"image_{len(files)}.{ext}")
+                            attachment = _discord_mod.File(data, filename=f"image_{index}.{ext}")
                             downloads.callback(attachment.close)
                             files.append(attachment)
+                        except RemoteMediaTooLarge as exc:
+                            skip_notices.append(t(
+                                "platform.discord.media.image_skipped_too_large",
+                                filename=f"image_{index}", size_mb=f"≥{exc.size / (1024 * 1024):.1f}",
+                                limit_mb=f"{exc.limit / (1024 * 1024):.0f}"))
+                            continue
                         except Exception as dl_err:
                             logger.warning("[%s] Download failed for %s: %s", self.name, image_url[:80], dl_err)
                             continue
+                    captions.append(alt_text)
                 if not files:
                     # Everything in this chunk was skipped. Still surface any
                     # oversized-file notices so the drop is not silent.
                     shown = self.warning_notifications_enabled()
-                    if not shown and captions:
+                    skipped_caption = next((alt for _, alt in chunk if alt), None)
+                    if not shown and skipped_caption:
                         if self._is_forum_parent(channel):
-                            await self._send_to_forum(channel, captions[0])
+                            await self._send_to_forum(channel, skipped_caption)
                         else:
-                            await channel.send(content=captions[0])
+                            await channel.send(content=skipped_caption)
                     if skip_notices and shown and not self._is_forum_parent(channel):
                         try:
                             await channel.send(content="\n".join(skip_notices))
@@ -344,7 +357,7 @@ class DiscordMediaMixin:
                             )
                     continue
                 # Use the first caption if any (Discord only has one message body for the group)
-                content = captions[0] if captions else None
+                content = next(filter(None, captions), None)
                 if skip_notices:
                     content = self.warning_text("\n".join(([content] if content else []) + skip_notices), content)
                 logger.info(

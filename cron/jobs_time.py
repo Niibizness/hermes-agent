@@ -42,6 +42,13 @@ MAX_JITTER_SECONDS = 3600
 _warned: set[str] = set()
 
 
+def schedule_changed(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """A dashboard edit can resend the same schedule with a different display label."""
+    old, new = before.get("schedule") or {}, after.get("schedule") or {}
+    return (before.get("timezone") != after.get("timezone")
+            or any(old.get(key) != new.get(key) for key in ("kind", "minutes", "expr", "run_at")))
+
+
 def reset_warning_state() -> None:
     """Forget which corrupt values were already warned about (tests, config reloads)."""
     _warned.clear()

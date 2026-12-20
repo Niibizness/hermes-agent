@@ -10,6 +10,25 @@ from speech.synthesis.speaker import _StreamerPlayback
 from speech.transcription import chunking, streaming, transcriber
 
 
+def test_full_sentence_keeps_all_audio_while_waiting_for_eof():
+    playback = object.__new__(_StreamerPlayback)
+    playback.stop_event = threading.Event()
+    playback._prefetch_sem = threading.Semaphore(0)
+    audio = [bytes([i]) for i in range(playback._CHUNK_QUEUE_MAX)]
+    chunks = queue.Queue(maxsize=len(audio))
+    worker = threading.Thread(target=playback._consume_to_queue, args=(iter(audio), chunks), daemon=True)
+    worker.start()
+    try:
+        assert playback._prefetch_sem.acquire(timeout=3)
+        assert [chunks.get_nowait() for _ in audio] == audio
+        assert chunks.get_nowait() is None
+    finally:
+        playback.stop_event.set()
+        if chunks.full():
+            chunks.get_nowait()
+        worker.join(timeout=3)
+
+
 def test_full_sentence_queue_releases_prefetch_slot_on_stop():
     playback = object.__new__(_StreamerPlayback)
     playback.stop_event = threading.Event()

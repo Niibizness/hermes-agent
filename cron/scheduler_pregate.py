@@ -64,6 +64,8 @@ def run_pre_agent_gates(job: dict, job_id: str, job_name: str, extra_prompt: Opt
             to_commit = restage[0]
     if to_commit is not None and prepared is not None:
         if not commit_staged_monitor_state(job_id, to_commit, prepared["claim_by"], cancel_event=cancel_event):
+            if cancel_event is not None and cancel_event.is_set():
+                return (False, "", "", s.cancel_reason(cancel_event)), None, None
             # This fire lost its claim, or a newer run already published (overlap after an expiry).
             s.logger.info("Job '%s': monitor change already published by another run, skipping agent", job_id)
             s.note_cron_skipped(job)
@@ -84,6 +86,8 @@ def run_pre_agent_gates(job: dict, job_id: str, job_name: str, extra_prompt: Opt
             claim = job.get("fire_claim")
             commit_staged_monitor_state(job_id, staged[0], claim.get("by") if isinstance(claim, dict) else None,
                                         cancel_event=cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                return (False, "", "", s.cancel_reason(cancel_event)), None, None
         if ran_ok and not s._parse_wake_gate(output):
             s.logger.info("Job '%s' (ID: %s): wakeAgent=false, skipping agent run", job_name, job_id)
             s.note_cron_skipped(job)

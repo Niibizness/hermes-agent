@@ -19,6 +19,9 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
+
+import psutil
 from cron.env_settings import cron_env_setting
 from cron.jobs import _ensure_cron_dir
 from pathlib import Path
@@ -228,10 +231,10 @@ def _windows_cron_python_invocation(python_exe: str) -> tuple[str, dict[str, str
 
 def _terminate_cron_script_process(proc: subprocess.Popen) -> None:
     """Best-effort hard stop of a cron script and every child it spawned."""
-    if proc.poll() is not None:
-        return
     if sys.platform != "win32":
         _terminate_process_group(proc)
+    elif proc.poll() is not None:
+        return
     else:
         try:
             subprocess.run(
@@ -267,9 +270,6 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
 
 def _terminate_cron_script_tree(proc: subprocess.Popen) -> None:
     """Terminate a script tree, then fall back to the local process-group path."""
-    if proc.poll() is not None:
-        # Already reaped: kill_process_tree would log a spurious "no signal" warning.
-        return
     def fallback(reason: str, *args, exc_info: bool = False) -> None:
         logger.warning(
             reason + "; falling back to process-group termination", *args, exc_info=exc_info)
@@ -278,6 +278,11 @@ def _terminate_cron_script_tree(proc: subprocess.Popen) -> None:
     pid = getattr(proc, "pid", None)
     if not isinstance(pid, int) or pid <= 0:
         return fallback("Cron script tree-kill received invalid pid %r", pid)
+    if proc.poll() is not None:
+        # A reaped PID may be reused. Only address the group created by start_new_session.
+        if sys.platform != "win32":
+            _terminate_process_group(proc)
+        return
     try:
         # Function-local (monkeypatchable); separate try so an import problem is not
         # misreported as a kill failure.
@@ -313,12 +318,16 @@ def _drain_script_pipes(proc: subprocess.Popen) -> None:
 
 def _resume_in_script_job(proc: subprocess.Popen):
     """Assign the suspended leader before it can create a child or exit."""
-    import psutil
     import win32job
 
     job = win32job.CreateJobObject(None, "")
     try:
-        win32job.AssignProcessToJobObject(job, int(proc._handle))
+        info_class = win32job.JobObjectExtendedLimitInformation
+        limits = win32job.QueryInformationJobObject(job, info_class)
+        limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(job, info_class, limits)
+        # CPython exposes the handle returned by CreateProcess only on Windows.
+        win32job.AssignProcessToJobObject(job, int(proc._handle))  # ty: ignore[missing-attribute]
         psutil.Process(proc.pid).resume()
     except BaseException:
         job.Close()
@@ -326,17 +335,31 @@ def _resume_in_script_job(proc: subprocess.Popen):
     return job
 
 
-def _stop_script(proc: subprocess.Popen, windows_job) -> None:
-    if windows_job is not None:
-        import win32job
+def _kill_detached_script_children(run_id: str) -> None:
+    """A setsid child reparented before timeout has neither the original group nor ancestry."""
+    uid = psutil.Process().uids().real
+    for child in psutil.process_iter():
+        with contextlib.suppress(psutil.Error, OSError):
+            if child.uids().real == uid and child.environ().get("_HERMES_CRON_SCRIPT_RUN") == run_id:
+                child.kill()
 
-        win32job.TerminateJobObject(windows_job, 1)
-    elif sys.platform != "win32" and proc.poll() is not None:
-        # The leader has gone, but the session it started can still hold the pipes.
-        _terminate_process_group(proc)
-    else:
-        _terminate_cron_script_tree(proc)
-    _drain_script_pipes(proc)
+
+def _stop_script(proc: subprocess.Popen, windows_job, run_id: Optional[str]) -> None:
+    try:
+        if windows_job is not None:
+            import win32job
+
+            try:
+                win32job.TerminateJobObject(windows_job, 1)
+            except (OSError, win32job.error):
+                logger.warning("Cron script termination failed; closing its job handle", exc_info=True)
+                windows_job.Close()
+        else:
+            _terminate_cron_script_tree(proc)
+            if run_id:
+                _kill_detached_script_children(run_id)
+    finally:
+        _drain_script_pipes(proc)
 
 
 def _windows_cron_bootstrap_argv(
@@ -539,6 +562,10 @@ def _run_job_script(
         # env itself — no raw copy at the spawn site (test_subprocess_env_guard).
         env = build_subprocess_env(strip_launch_profile=True)
         env.update(env_overlay)
+        run_id = None
+        if sys.platform != "win32":
+            run_id = uuid.uuid4().hex
+            env["_HERMES_CRON_SCRIPT_RUN"] = run_id
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
         # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent
@@ -558,18 +585,12 @@ def _run_job_script(
             # Tree-kill on cancel AND timeout: killpg misses setsid grandchildren (watchdogs,
             # backgrounded shell jobs); kill_process_tree snapshots descendants BEFORE signalling.
             if cancel_event is not None and cancel_event.is_set():
-                _stop_script(proc, windows_job)
+                _stop_script(proc, windows_job, run_id)
                 from cron.cancellation import cancel_reason
                 return False, f"Script cancelled: {cancel_reason(cancel_event)}"
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _stop_script(proc, windows_job)
-                # Phase 4a (#85125): a script timeout must leave ZERO living descendants. killpg only
-                # reaches the script's own process group — a grandchild that called setsid (backgrounded
-                # shell jobs, watchdogs) escapes it and keeps running after the job reports failure (#71148
-                # / #59549). agent.deadline.kill_process_tree snapshots the descendant set via psutil BEFORE
-                # signalling, so own-session grandchildren are reached too — the unified deadline layer's
-                # tree-kill (#85147, d6a5cb9725).
+                _stop_script(proc, windows_job, run_id)
                 return False, f"Script timed out after {script_timeout}s: {path}"
             try:
                 stdout_raw, stderr_raw = proc.communicate(timeout=min(0.1, remaining))
@@ -600,7 +621,7 @@ def _run_job_script(
     except Exception as exc:
         return False, f"Script execution failed: {exc}"
     finally:
-        if windows_job is not None:
+        if windows_job:
             windows_job.Close()
 
 

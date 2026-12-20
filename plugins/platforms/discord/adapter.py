@@ -356,12 +356,12 @@ async def _read_url_image_with_redirect_guard(
                 return status, headers
             length = str(headers.get("content-length", ""))
             if length.isdecimal() and int(length) > max_bytes:
-                raise ValueError("Remote media exceeds Discord upload limit")
+                raise RemoteMediaTooLarge(int(length), max_bytes)
             received = 0
             async for chunk in resp.content.iter_chunked(64 * 1024):
                 received += len(chunk)
                 if received > max_bytes:
-                    raise ValueError("Remote media exceeds Discord upload limit")
+                    raise RemoteMediaTooLarge(received, max_bytes)
                 if received > _REMOTE_SPOOL_BYTES:
                     await asyncio.to_thread(target.write, chunk)
                 else:
@@ -689,7 +689,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
 
 
 from plugins.platforms.discord.adapter_media import (
-    DiscordMediaMixin, _REMOTE_SPOOL_BYTES, files_not_the_senders, replied_files_for_turn,
+    DiscordMediaMixin, RemoteMediaTooLarge, _REMOTE_SPOOL_BYTES, files_not_the_senders, replied_files_for_turn,
 )
 from plugins.platforms.discord.standalone_rest import (
     ERROR_BODY_LIMIT_BYTES as _DISCORD_STANDALONE_ERROR_BODY_LIMIT_BYTES, api_url as _rest_url,

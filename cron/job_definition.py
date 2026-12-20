@@ -13,7 +13,7 @@ from cron.jobs import (
     _apply_schedule_update, _current_cron_store, _fire_job_lock, _jobs_lock, create_job, is_job_runnable,
     load_jobs, parse_schedule, save_jobs,
 )
-from cron.jobs_time import normalize_timezone, prune_inherited_knobs
+from cron.jobs_time import normalize_timezone, prune_inherited_knobs, schedule_changed
 from cron.quota_hold import clear_state as _clear_quota_hold
 from hermes_time import now as _hermes_now
 from utils import atomic_write_text
@@ -111,8 +111,7 @@ def merge_job_definition(local: dict[str, Any], authored: dict[str, Any]) -> dic
 
     # A zone change moves every wall-clock occurrence exactly like an expr change: the instant on
     # file belongs to the old zone and the next scan would re-anchor past it without firing.
-    if (local.get("schedule") != merged.get("schedule")
-            or local.get("timezone") != merged.get("timezone")):
+    if schedule_changed(local, merged):
         merged.pop("pending_slot", None)
         _clear_quota_hold(merged)
         if is_job_runnable(merged):

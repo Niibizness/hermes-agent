@@ -418,6 +418,54 @@ def _preflight_adapter(channel):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [True, False])
+async def test_remote_batch_reports_rejection_and_uploads_only_surviving_caption(monkeypatch, declared):
+    import aiohttp
+    import discord
+    from plugins.platforms.discord import adapter as module, adapter_media
+
+    uploaded = []
+
+    async def send(*, content, files):
+        attachment, = files
+        uploaded.append((content, attachment.fp, attachment.fp.read(), attachment.fp.name))
+        return SimpleNamespace(id=7)
+
+    adapter = _preflight_adapter(SimpleNamespace(id=9, guild=None, send=send))
+    monkeypatch.setattr(adapter, "_discord_upload_limit_bytes", lambda channel: 4)
+    monkeypatch.setattr(module, "is_safe_url", lambda url: True)
+    monkeypatch.setattr(module, "_REMOTE_SPOOL_BYTES", 2)
+    monkeypatch.setattr(adapter_media, "_REMOTE_SPOOL_BYTES", 2)
+    monkeypatch.setattr(discord, "File", lambda fp, **kw: SimpleNamespace(fp=fp, close=MagicMock()))
+
+    async def stream(chunk_size):
+        yield b"1234"
+
+    async def oversized(chunk_size):
+        if declared:
+            pytest.fail("oversized Content-Length should prevent reading the body")
+        yield b"12345"
+
+    large = MagicMock(status=200, headers={"content-length": "5"} if declared else {})
+    large.content.iter_chunked = oversized
+    small = MagicMock(status=200, headers={})
+    small.content.iter_chunked = stream
+    session = MagicMock(close=AsyncMock())
+    session.get.return_value.__aenter__.side_effect = [large, small]
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda **kw: session)
+    result = await adapter.send_multiple_images("9", [
+        ("https://example.test/large.png", "discarded caption"),
+        ("https://example.test/small.png", "surviving caption"),
+    ])
+    assert result.success
+    (content, fp, payload, disk_name), = uploaded
+    assert "exceeds" in content and "surviving caption" in content and "discarded caption" not in content
+    assert payload == b"1234" and disk_name is not None
+    assert fp.closed
+    session.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("size", [4, 5])
 async def test_remote_batch_stops_reading_at_upload_limit(monkeypatch, size):
     import aiohttp

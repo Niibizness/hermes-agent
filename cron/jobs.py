@@ -268,10 +268,12 @@ def _acquire_flock(lock_fd, timeout: float) -> Optional[bool]:
 
     def _try_flock() -> bool:
         try:
-            if fcntl is not None:
+            if sys.platform != "win32" and fcntl is not None:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            else:
+            elif sys.platform == "win32" and msvcrt is not None:
                 msvcrt.locking(lock_fd.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                return False
             return True
         except OSError:
             return False
@@ -1544,16 +1546,14 @@ def _unmerged_disk_jobs(
 def _merge_unexpected_disk_jobs(
     jobs: list[dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None,
 ) -> list[dict[str, Any]]:
-    """*jobs* plus on-disk jobs absent from the payload (under the degraded flock-timeout path a
-    stale writer would otherwise clobber concurrent creates). Deletes pass ``removed_ids``; never
-    mutates *jobs*."""
+    """Preserve concurrent creates missing from a stale payload. Deletes pass ``removed_ids``.
+    Lock timeouts are read-only and never reach this merge."""
     recovered = _unmerged_disk_jobs(jobs, removed_ids)
     if not recovered:
         return jobs
     logger.warning(
         "Preserved %d cron job(s) present on disk but missing from the "
-        "in-memory save payload (concurrent create under degraded lock "
-        "or stale writer) (#80624): %s",
+        "in-memory save payload (stale writer) (#80624): %s",
         len(recovered), [j.get("id") for j in recovered])
     return jobs + recovered
 
@@ -2042,7 +2042,7 @@ def _rederive_repeat_for_schedule_change(
     ``create_job`` derives it from the schedule kind (once -> 1, recurring -> forever); the update
     path must honour the same contract, otherwise a one-shot turned recurring keeps its ``times=1``
     budget and retires after one fire, while a recurring job turned one-shot never completes. An
-    explicit ``repeat`` in the same update wins; a same-kind schedule edit leaves ``repeat`` alone.
+    explicit limit wins, but a new one-shot never inherits the previous schedule's executions.
     """
     if "schedule" not in updates:
         return
@@ -2058,7 +2058,7 @@ def _rederive_repeat_for_schedule_change(
     if new_kind == "once":
         explicit = updates.get("repeat", 1)
         repeat = dict(explicit) if isinstance(explicit, dict) else {"times": explicit}
-        repeat.setdefault("completed", 0)
+        repeat["completed"] = 0
         updates["repeat"] = repeat
         return
     repeat = dict(job.get("repeat") or {})
@@ -2077,9 +2077,7 @@ def _apply_schedule_update(updated: dict[str, Any], updates: dict[str, Any], job
         raise ValueError("Recurring intervals must be at least one minute")
     updated["schedule_display"] = updates.get(
         "schedule_display", updated_schedule.get("display", updated.get("schedule_display")))
-    if updated.get("state") == "paused":
-        updated["next_run_at"] = None
-    else:
+    if updated.get("state") != "paused":
         updated["next_run_at"] = _next_run_or_reject_past_oneshot(
             updated_schedule, updated.get("name", job_id), updated_schedule, "update ",
             updated.get("timezone"))
@@ -2139,10 +2137,7 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
             # parked. The next fire re-parks (with a fresh notice) if the window is still closed.
             from cron.quota_hold import clear_state as _clear_quota_hold
             _clear_quota_hold(updated)
-        elif "timezone" in updates and updated.get("state") == "paused":
-            if updated.get("timezone") != job.get("timezone"):
-                updated["next_run_at"] = None
-        elif "timezone" in updates:
+        elif "timezone" in updates and updated.get("state") != "paused":
             # The instant on file was computed in the OLD zone; leaving it would make the new
             # zone fire it at the wrong wall clock (or skip it). Only overwrite when the new
             # zone can compute one (a past one-shot keeps its recorded instant).
@@ -2150,6 +2145,8 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
                 updated["schedule"], timezone=updated.get("timezone"))
             if recomputed is not None:
                 updated["next_run_at"] = recomputed
+        if updated.get("state") == "paused" and jobs_time.schedule_changed(job, updated):
+            updated["next_run_at"] = None
         if {"schedule", "next_run_at", "enabled", "state", "timezone"}.intersection(updates):
             # An explicit schedule/lifecycle rewrite supersedes any occurrence the dispatcher
             # left unclaimed — pause/resume/edit must not resurrect a slot from before the edit.
@@ -2900,29 +2897,24 @@ def get_due_jobs() -> list[dict[str, Any]]:
 class _DueScan:
     """Mutable state threaded through one due scan: the raw store records plus what to persist."""
 
-    by_id: dict[str, dict[str, Any]]
     now: datetime
+    raw: dict[str, Any] = field(init=False)
     needs_save: bool = False
     removed: set[str] = field(default_factory=set)
+    retired: set[int] = field(default_factory=set)
     # Miss/catch-up metrics, emitted once the save that persists the scan's repairs lands: an
     # unwritable store re-finds the same miss every tick, so counting before the save over-counts.
     on_saved: list[Callable[[], None]] = field(default_factory=list)
 
-    def find(self, job_id: Any) -> Optional[dict[str, Any]]:
-        return self.by_id.get(str(job_id))
+    def persist(self, **fields: Any) -> None:
+        self.raw.update(fields)
+        self.needs_save = True
 
-    def persist(self, job_id: Any, **fields: Any) -> None:
-        """Write *fields* onto the raw record for *job_id* and flag a save (no-op if missing)."""
-        rj = self.find(job_id)
-        if rj is not None:
-            rj.update(fields)
-            self.needs_save = True
-
-    def retire(self, job_id: Any) -> None:
-        """Drop the raw record for *job_id* as an intentional removal."""
-        if self.by_id.pop(str(job_id), None) is not None:
-            self.removed.add(str(job_id))
-            self.needs_save = True
+    def retire(self) -> None:
+        # The store merge needs IDs, but malformed records can share one. Retire only this row.
+        self.retired.add(id(self.raw))
+        self.removed.add(str(self.raw["id"]))
+        self.needs_save = True
 
 
 def _normalize_due_scan_records(raw_jobs: list[dict[str, Any]]) -> bool:
@@ -2961,9 +2953,7 @@ def _self_disable_half_paused(job: dict[str, Any], scan: _DueScan) -> None:
         "Job '%s' (%s) has pause markers while enabled=true; "
         "self-disabling so it cannot fire (pause must be authoritative).",
         job.get("name", jid), jid)
-    rj = scan.find(jid)
-    if rj is None:
-        return
+    rj = scan.raw
     rj.update(enabled=False, state="paused")
     if not rj.get("paused_at"):
         rj["paused_at"] = scan.now.isoformat()
@@ -2997,7 +2987,7 @@ def _recover_missing_next_run(job: dict[str, Any], scan: _DueScan) -> Optional[s
     if _is_recoverable_error_job(job):
         fields["state"] = "scheduled"
     job.update(fields)
-    scan.persist(job["id"], **fields)
+    scan.persist(**fields)
     return recovered_next
 
 
@@ -3050,7 +3040,7 @@ def _repair_timezone_shifted_cron(d: _DueJob) -> bool:
         "Job '%s' next_run_at offset changed (%s -> %s). "
         "Recomputing cron run to preserve local wall-clock intent: %s",
         d.label, d.raw_next_run_dt.utcoffset(), now.utcoffset(), new_next)
-    d.scan.persist(d.job["id"], next_run_at=new_next)
+    d.scan.persist(next_run_at=new_next)
     return True
 
 
@@ -3089,7 +3079,7 @@ def _rearm_stale_error_recurring(d: _DueJob) -> datetime:
         d.job.get("name", jid), jid, recovered_next)
     _record_persisted_error_recovery(d.job, d.next_run)
     d.job["next_run_at"] = recovered_next
-    d.scan.persist(jid, next_run_at=recovered_next)
+    d.scan.persist(next_run_at=recovered_next)
     return recovered_next_dt
 
 
@@ -3117,7 +3107,7 @@ def _reanchor_stale_cron(d: _DueJob) -> bool:
             "cron expression %r (direct jobs.json edit?); re-anchoring to %s without firing.",
             d.label, d.next_run, d.schedule.get("expr"), new_next)
         if new_next:
-            d.scan.persist(d.job["id"], next_run_at=new_next)
+            d.scan.persist(next_run_at=new_next)
         return True
     if stale_class == STALE_CRON_TIMEZONE_MIGRATION:
         logger.warning(
@@ -3167,7 +3157,7 @@ def _oneshot_dispatch_limit_reached(job: dict[str, Any], scan: _DueScan) -> bool
         logger.info(
             "Job '%s': one-shot dispatch limit reached (%d/%d) — removing stale due entry",
             name, completed, times)
-    scan.retire(job["id"])
+    scan.retire()
     # The claimed run never completed here by definition — leave an operator-visible diagnostic.
     from cron.jobs_oneshot_diagnostics import write_wedged
     write_wedged(job)
@@ -3190,10 +3180,8 @@ def _restore_unclaimed_slot(job: dict[str, Any], scan: _DueScan) -> Optional[str
         job.get("name", job.get("id")), job.get("id"), slot, job.get("next_run_at"))
     job["next_run_at"] = slot
     job.pop("pending_slot", None)
-    rj = scan.find(job["id"])
-    if rj is not None:
-        rj.pop("pending_slot", None)
-    scan.persist(job["id"], next_run_at=slot)
+    scan.raw.pop("pending_slot", None)
+    scan.persist(next_run_at=slot)
     return slot
 
 
@@ -3236,7 +3224,7 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     if not manual_run and completed_occurrence(job, next_run):
         new_next = d.recompute_next() if recurring else None
         if new_next:
-            scan.persist(job["id"], next_run_at=new_next)
+            scan.persist(next_run_at=new_next)
         return False
     # The offset-repair path exists to rescue jobs that FOLLOW the profile zone across a zone
     # change. A pinned job's instant legitimately carries its own offset, so repair can only
@@ -3269,7 +3257,7 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
         if _elapsed_seconds(now, d.next_run_dt) > ONESHOT_GRACE_SECONDS:  # only an outage lets it through
             claim["outage"] = True
         job["run_claim"] = claim
-        scan.persist(job["id"], run_claim=claim)
+        scan.persist(run_claim=claim)
 
     # Missed-run visibility: persist scheduled-vs-actual timing so separate CLI processes can show a
     # late catch-up. Recurring only — expired one-shots were retired above; manual triggers aren't
@@ -3289,7 +3277,7 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
         from cron.occurrences import pending_slot_stamp
 
         scan.persist(
-            job["id"], last_dispatch=dispatch_stamp,
+            last_dispatch=dispatch_stamp,
             pending_slot=pending_slot_stamp(next_run, now))
     return True
 
@@ -3298,18 +3286,18 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
     raw_jobs = load_jobs()
     changed = _normalize_due_scan_records(raw_jobs)
-    scan = _DueScan({}, _hermes_now(), needs_save=changed)
+    scan = _DueScan(_hermes_now(), needs_save=changed)
     # One-shot run-claim TTL, resolved once per scan (see _oneshot_run_claim_ttl_seconds).
     run_claim_ttl = _oneshot_run_claim_ttl_seconds()
 
     # Retention sweep: completed one-shots are kept for inspection but must not accumulate forever.
     if _sweep_completed_oneshots(raw_jobs, scan.now, removed_ids=scan.removed):
         scan.needs_save = True
-    scan.by_id = {str(j["id"]): j for j in reversed(raw_jobs)}
-    jobs = [_apply_skill_fields(j) for j in copy.deepcopy(raw_jobs)]
 
     due = []
-    for job in jobs:
+    for raw in raw_jobs:
+        scan.raw = raw
+        job = _apply_skill_fields(copy.deepcopy(raw))
         # Per-job containment: one malformed record must never abort the whole scan. Normalization
         # above repairs known shapes; this catches FUTURE variants so healthy siblings still
         # run/persist.
@@ -3329,8 +3317,8 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
                 job.get("name") or job.get("id") or "?")
 
     if scan.needs_save:
-        if scan.removed:
-            raw_jobs = [j for j in raw_jobs if str(j["id"]) not in scan.removed]
+        if scan.retired:
+            raw_jobs = [j for j in raw_jobs if id(j) not in scan.retired]
         try:
             save_jobs(raw_jobs, removed_ids=scan.removed or None)
         except OSError as exc:  # repairs live in memory; the next tick retries the persist
