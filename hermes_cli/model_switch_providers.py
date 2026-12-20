@@ -6,12 +6,14 @@ Split out of ``hermes_cli/model_switch.py``; every moved name is re-imported the
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import http.client
 import os
 import time
 import threading as _threading
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, List, Optional
 from agent.command_token_source import build_command_token_provider, materialize_probe_api_key
 from hermes_cli.providers import custom_provider_aliases, custom_provider_slug, get_label
@@ -50,7 +52,7 @@ def _save_discovered_models_to_config(
             entry_url = (entry.get("base_url", "") or entry.get("url", "")).strip()
             if entry_url.rstrip("/").lower() != norm_url or _entry_api_mode(entry) != api_mode:
                 continue
-            if headers is not None and _extra_headers_from_config(entry) != headers:
+            if not _discover_flag(entry) or _extra_headers_from_config(entry) != (headers or {}):
                 continue
             if credential_identity is not None and _entry_credentials(entry, "key_env", "api_key_env")[2] != credential_identity:
                 continue
@@ -295,7 +297,7 @@ def prewarm_picker_cache_async() -> Optional[_threading.Thread]:
         except Exception:
             logger.debug("picker cache prewarm failed", exc_info=True)
 
-    t = _threading.Thread(target=_warm, daemon=True, name="picker-cache-prewarm")
+    t = _threading.Thread(target=contextvars.copy_context().run, args=(_warm,), daemon=True, name="picker-cache-prewarm")
     t.start()
     return t
 
@@ -340,7 +342,8 @@ def _prefetch_provider_models_parallel(provider_slugs: list[str]) -> None:
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=min(8, len(stale_slugs)), thread_name_prefix="model-cache-prefetch",
     ) as executor:
-        list(executor.map(_fetch_one, stale_slugs))
+        for slug in stale_slugs:
+            executor.submit(contextvars.copy_context().run, _fetch_one, slug)
 
 
 def _any_env(env_vars, read_env=os.environ.get) -> bool:
@@ -390,33 +393,32 @@ def _iter_builtin_candidates(models_dev_data: dict, excluded: set, seen: set):
             yield hermes_id, mdev_id, pconfig, env_vars
 
 
-def _auth_store_has_provider(*keys: str) -> bool:
-    """True when ``auth.json`` has a ``providers`` entry under any of *keys*."""
-    try:
+class _PickerAuth:
+    """Share one profile's presence checks across prefetch and row building for this listing."""
+
+    @cached_property
+    def store(self) -> dict:
         from hermes_cli.auth import _load_auth_store
-        store = _load_auth_store()
-        providers_store = store.get("providers", {})
-        return bool(store and any(k in providers_store for k in keys))
-    except Exception as exc:
-        logger.debug("Auth store check failed for %s: %s", keys[0] if keys else "", exc)
-        return False
+        try:
+            return _load_auth_store()
+        except Exception:
+            logger.debug("Cannot read picker auth store", exc_info=True)
+            return {}
+
+    def has_provider(self, *keys: str) -> bool:
+        providers = self.store.get("providers")
+        return isinstance(providers, dict) and any(k in providers for k in keys)
+
+    def raw_pool_usable(self, hermes_id: str, *, for_picker: bool = False) -> bool:
+        pools = self.store.get("credential_pool")
+        if not isinstance(pools, dict) or not pools.get(hermes_id):
+            return False
+        return _pool_usable(hermes_id, for_picker=for_picker, raw_pool_present=True)
 
 
-def _raw_pool_usable(hermes_id: str, *, for_picker: bool = False) -> bool:
-    """Section-1 pool check: only consult the pool when auth.json lists a raw entry."""
+def _pool_usable(slug: str, *, for_picker: bool = False, raw_pool_present: bool = False) -> bool:
     try:
-        from hermes_cli.auth import _load_auth_store
-        store = _load_auth_store()
-        if store and store.get("credential_pool", {}).get(hermes_id):
-            return _credential_pool_is_usable(hermes_id, raw_pool_present=True, for_picker=for_picker)
-    except Exception:
-        pass
-    return False
-
-
-def _pool_usable(slug: str, *, for_picker: bool = False) -> bool:
-    try:
-        return _credential_pool_is_usable(slug, for_picker=for_picker)
+        return _credential_pool_is_usable(slug, for_picker=for_picker, raw_pool_present=raw_pool_present)
     except Exception as exc:
         logger.debug("Credential pool check failed for %s: %s", slug, exc)
         return False
@@ -547,16 +549,16 @@ def _aws_live_or_curated_ids(slug: str, curated: dict, *fallback_keys: str,
         return _first_curated(curated, fallback_keys or (slug,)) or []
 
 
-def _nous_picker_model_ids(curated: dict, force_fresh_nous_tier: bool) -> list:
+def _nous_picker_model_ids(curated: dict, force_fresh_nous_tier: bool, *, non_blocking: bool = False) -> list:
     """Nous serves a huge live catalog; the picker shows ONLY the curated agentic list, augmented
     with the Portal's free/paid recommendations and paid-tier sale models, then narrowed by org
     policy. Mirrors ``_model_flow_nous`` so GUI pickers match the CLI. A failed
     recommendation fetch still yields a policy-filtered curated list."""
     model_ids = curated.get("nous", [])
     try:
-        from hermes_cli.models_pricing import get_pricing_for_provider
+        from hermes_cli.models_pricing import get_pricing_for_provider, nous_policy_allowed_ids
         from hermes_cli.models import (
-            check_nous_free_tier,
+            _spawn_swr_refresh, check_nous_free_tier, fetch_nous_recommended_models, get_cached_nous_free_tier,
             union_with_nous_on_sale_models,
             union_with_portal_free_recommendations,
             union_with_portal_paid_recommendations,
@@ -571,16 +573,27 @@ def _nous_picker_model_ids(curated: dict, force_fresh_nous_tier: bool) -> list:
             portal = (get_provider_auth_state("nous") or {}).get("portal_base_url", "") or ""
         except Exception:
             portal = ""
-        if check_nous_free_tier(force_fresh=force_fresh_nous_tier):
-            model_ids, _ = union_with_portal_free_recommendations(model_ids, pricing, portal)
+        if non_blocking:
+            def warm() -> None:
+                check_nous_free_tier(force_fresh=force_fresh_nous_tier)
+                fetch_nous_recommended_models(portal)
+                nous_policy_allowed_ids()
+
+            _spawn_swr_refresh("nous:picker", warm)
+            free = get_cached_nous_free_tier()
         else:
-            model_ids, _ = union_with_portal_paid_recommendations(model_ids, pricing, portal)
+            free = check_nous_free_tier(force_fresh=force_fresh_nous_tier)
+        if free:
+            model_ids, _ = union_with_portal_free_recommendations(model_ids, pricing, portal, cached_only=non_blocking)
+        elif free is not None:
+            model_ids, _ = union_with_portal_paid_recommendations(model_ids, pricing, portal, cached_only=non_blocking)
             model_ids = union_with_nous_on_sale_models(model_ids, pricing)
     except Exception:
         pass
     try:
         from hermes_cli.models_pricing import nous_policy_allowed_ids, restrict_to_nous_policy
-        model_ids = restrict_to_nous_policy(model_ids, nous_policy_allowed_ids(), rescue_empty=True)
+        allowed = nous_policy_allowed_ids(cached_only=non_blocking)
+        model_ids = restrict_to_nous_policy(model_ids, allowed, rescue_empty=True)
     except Exception:
         logger.debug("Nous model policy filter failed", exc_info=True)
     try:
@@ -757,7 +770,7 @@ def _discover_endpoint_models(
 
 
 def _collect_authed_provider_slugs(
-    models_dev_data: dict, curated: dict[str, list[str]], excluded: list[str]) -> list[str]:
+    models_dev_data: dict, curated: dict[str, list[str]], excluded: list[str], auth: _PickerAuth | None = None) -> list[str]:
     """Quick-scan which providers have credentials, without fetching model lists.
 
     Mirrors the credential checks of sections 1, 2 and 2b of :func:`list_authenticated_providers`
@@ -769,6 +782,7 @@ def _collect_authed_provider_slugs(
     from hermes_cli.auth import PROVIDER_REGISTRY
     from hermes_cli.providers import hermes_overlays
     from hermes_cli.models import CANONICAL_PROVIDERS
+    auth = auth or _PickerAuth()
     excluded_set = {str(p).strip().lower() for p in excluded if p}
     slugs: list[str] = []
     seen: set[str] = set()
@@ -778,7 +792,7 @@ def _collect_authed_provider_slugs(
         seen.update(k.lower() for k in keys)
 
     for hermes_id, _mdev_id, _pconfig, env_vars in _iter_builtin_candidates(models_dev_data, excluded_set, seen):
-        if _any_env(env_vars, _scoped_key_env) or _raw_pool_usable(hermes_id):
+        if _any_env(env_vars, _scoped_key_env) or auth.raw_pool_usable(hermes_id):
             _emit(hermes_id, hermes_id)
 
     mdev_to_hermes = {v: k for k, v in models_dev_provider_map().items()}
@@ -788,7 +802,7 @@ def _collect_authed_provider_slugs(
             continue
         if (
             _overlay_has_env_creds(pid, hermes_slug, overlay, _scoped_key_env)
-            or _auth_store_has_provider(pid, hermes_slug) or _pool_usable(hermes_slug)):
+            or auth.has_provider(pid, hermes_slug) or _pool_usable(hermes_slug)):
             _emit(hermes_slug, pid, hermes_slug)
 
     for cp in CANONICAL_PROVIDERS:
@@ -797,7 +811,7 @@ def _collect_authed_provider_slugs(
         cp_config = PROVIDER_REGISTRY.get(cp.slug)
         has_creds = bool(
             cp_config and cp_config.api_key_env_vars and _any_env(cp_config.api_key_env_vars, _scoped_key_env))
-        if has_creds or _auth_store_has_provider(cp.slug) or _pool_usable(cp.slug):
+        if has_creds or auth.has_provider(cp.slug) or _pool_usable(cp.slug):
             _emit(cp.slug, cp.slug)
 
     # The curated readers never use the generic cache. Prefetch would force a live
@@ -830,6 +844,7 @@ class _PickerBuild:
     non_blocking_catalogs: bool = False
     incomplete_catalogs: set[str] | None = None
     expired: dict[str, OAuthExpiry] = field(default_factory=dict)
+    auth: _PickerAuth = field(default_factory=_PickerAuth)
     results: list = field(default_factory=list)
     seen_slugs: set = field(default_factory=set)  # lowercase-normalized to catch case variants
     # Effective base URLs of every built-in row: section 4 hides ``custom_providers`` duplicates.
@@ -975,7 +990,7 @@ def _lap_builtin_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
             continue
         # Per-profile scope, never raw os.environ: a secondary profile's picker otherwise listed the
         # LAUNCH profile's env-keyed providers and hid its own .env-keyed ones.
-        if not (_any_env(env_vars, _scoped_key_env) or _raw_pool_usable(hermes_id, for_picker=b.for_picker)):
+        if not (_any_env(env_vars, _scoped_key_env) or b.auth.raw_pool_usable(hermes_id, for_picker=b.for_picker)):
             continue
         model_ids = _live_or_curated_ids(hermes_id, b.curated, non_blocking=b.non_blocking_catalogs,
                                          incomplete=b.incomplete_catalogs)
@@ -1012,7 +1027,7 @@ def _overlay_has_creds(b: _PickerBuild, pid: str, hermes_slug: str, overlay) -> 
             logger.debug("External-process check failed for %s: %s", pid, exc)
     # Auth store / credential pool cover OAuth providers AND api_key providers that also support
     # OAuth (anthropic via Claude Code credential files).
-    has_creds = has_creds or _auth_store_has_provider(pid, hermes_slug)
+    has_creds = has_creds or b.auth.has_provider(pid, hermes_slug)
     if not has_creds:
         # Full auto-seeding pool check catches external stores (Codex CLI ~/.codex/auth.json)
         # not yet in auth.json.
@@ -1062,7 +1077,8 @@ def _lap_overlay_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
             # (or drops the row when nous.guest is off), so only a real account fetches.
             tier_row = _free_tier_nous_row({"name": get_label(hermes_slug), "models": []})
             real_account = tier_row is not None and not tier_row["models"]
-            model_ids = _nous_picker_model_ids(b.curated, b.force_fresh_nous_tier) if real_account else []
+            model_ids = _nous_picker_model_ids(
+                b.curated, b.force_fresh_nous_tier, non_blocking=b.non_blocking_catalogs) if real_account else []
         else:
             model_ids = _live_or_curated_ids(hermes_slug, b.curated, hermes_slug, pid,
                                              non_blocking=b.non_blocking_catalogs, incomplete=b.incomplete_catalogs)
@@ -1096,7 +1112,7 @@ def _lap_canonical_rows(b: _PickerBuild) -> None:
             sib_vars = set(sib.api_key_env_vars) if sib else set()
             if lit and lit <= sib_vars < set(cp_config.api_key_env_vars) and cp.slug != b.current_provider:
                 continue
-        has_creds = has_creds or _auth_store_has_provider(cp.slug) or _pool_usable(cp.slug, for_picker=b.for_picker) or (
+        has_creds = has_creds or b.auth.has_provider(cp.slug) or _pool_usable(cp.slug, for_picker=b.for_picker) or (
             _is_aws_sdk(cp_config) and _has_aws_sdk_creds_for_listing(cp.slug, b.current_provider))
         if not has_creds and cp_config is not None and cp_config.auth_type == "external_process":
             # Subprocess-backed providers own their auth; the binary resolving is the credential
@@ -1441,7 +1457,7 @@ def list_authenticated_providers(
     # collects nothing either: every cache-only row read spawns its own deduped background refresh,
     # so no thread pool is joined and no probe can hold up the response.
     prefetch_slugs = ([] if (refresh or non_blocking_catalogs)
-                      else _collect_authed_provider_slugs(data, b.curated, [*b.excluded, *b.expired]))
+                      else _collect_authed_provider_slugs(data, b.curated, [*b.excluded, *b.expired], b.auth))
     if len(prefetch_slugs) > 3:
         try:
             _prefetch_provider_models_parallel(prefetch_slugs)

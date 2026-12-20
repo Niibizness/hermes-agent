@@ -61,6 +61,20 @@ def homes(tmp_path, monkeypatch):
     return a, b
 
 
+def test_parallel_prefetch_uses_requesting_profile(homes, monkeypatch):
+    from hermes_cli import models, model_switch_providers
+
+    _, routed = homes
+    seen = {}
+    monkeypatch.setattr(models, "_credential_fingerprint", lambda slug: "cold")
+    monkeypatch.setattr(models, "cached_provider_model_ids",
+                        lambda slug, **kw: seen.update({slug: get_hermes_home()}))
+    slugs = ["openrouter", "anthropic", "groq", "mistral"]
+    with _Scoped(routed):
+        model_switch_providers._prefetch_provider_models_parallel(slugs)
+    assert seen == dict.fromkeys(slugs, routed)
+
+
 def test_deepinfra_catalog_is_fetched_with_each_profiles_key(homes, monkeypatch):
     a, b = homes
     (a / ".env").write_text("DEEPINFRA_API_KEY=key-A\n", encoding="utf-8")

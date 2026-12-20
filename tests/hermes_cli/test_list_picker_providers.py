@@ -195,6 +195,27 @@ def test_distinct_kimi_china_credential_still_listed(monkeypatch):
     assert "kimi-coding-cn" in slugs    # distinct China endpoint preserved
 
 
+def test_presence_checks_share_one_auth_read_per_listing(monkeypatch):
+    from hermes_cli import auth, models_catalog_static
+
+    picker = model_switch_providers
+    reads = []
+    candidates = [models_catalog_static.ProviderEntry(slug, slug, "") for slug in ("first", "second")]
+    monkeypatch.setattr(models_mod, "CANONICAL_PROVIDERS", candidates)
+    monkeypatch.setattr("agent.models_dev.fetch_models_dev", dict)
+    monkeypatch.setattr("hermes_cli.providers.hermes_overlays", dict)
+    monkeypatch.setattr(picker, "expired_oauth_pools", dict)
+    monkeypatch.setattr(picker, "_build_curated_lists", lambda *a, **kw: {})
+    monkeypatch.setattr(picker, "_iter_builtin_candidates", lambda *a: [("other", "other", None, [])])
+    monkeypatch.setattr(picker, "_pool_usable", lambda *a, **kw: False)
+    monkeypatch.setattr(picker, "_live_or_curated_ids", lambda *a, **kw: ["model"])
+
+    for slug in ("first", "second"):
+        monkeypatch.setattr(auth, "_load_auth_store", lambda: reads.append(slug) or {"providers": {slug: {}}})
+        assert [row["slug"] for row in picker.list_authenticated_providers()] == [slug]
+    assert reads == ["first", "second"]
+
+
 def test_non_blocking_listing_opens_no_socket(monkeypatch, tmp_path):
     """#74003: ``non_blocking_catalogs=True`` must not run a single live catalog probe in the calling
     thread — not the per-provider ``/models`` prefetch and not OpenRouter's curated-catalog GET —

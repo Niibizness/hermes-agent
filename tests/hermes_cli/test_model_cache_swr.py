@@ -248,6 +248,26 @@ class TestProviderModelsSWR:
             mod._spawn_swr_refresh("nous")
         assert started == ["model-cache-swr-openrouter", "model-cache-swr-nous"]
 
+    def test_account_switch_during_refresh_discards_response(self, monkeypatch):
+        import hermes_cli.models as mod
+        from tests.waiting import wait_until
+
+        account = "first"
+        saved = []
+
+        def fetch(*args, **kwargs):
+            nonlocal account
+            account = "second"
+            return ["first-only"]
+
+        monkeypatch.setattr(mod, "_credential_fingerprint", lambda slug: account)
+        monkeypatch.setattr(mod, "provider_model_ids", fetch)
+        monkeypatch.setattr(mod, "_store_cache_entry", lambda slug, entry: saved.append(entry))
+        mod._spawn_swr_refresh("openrouter")
+        wait_until(lambda: not mod._swr_refresh_inflight, what="catalog refresh finished")
+        assert account == "second"
+        assert not saved
+
     def test_swr_refresh_writes_cache_and_clears_inflight(self):
         import hermes_cli.models as mod
 

@@ -229,7 +229,7 @@ def partition_nous_models_by_tier(
 
 def _union_with_portal_recommendations(
     tier_key: str, curated_ids: list[str], pricing: dict[str, dict[str, str]], portal_base_url: str,
-    *, force_refresh: bool, synthesize_free_pricing: bool,
+    *, force_refresh: bool, synthesize_free_pricing: bool, cached_only: bool,
 ) -> tuple[list[str], dict[str, dict[str, str]]]:
     """Append the Portal's ``<tier_key>`` recommendations missing from ``curated_ids``.
 
@@ -237,7 +237,7 @@ def _union_with_portal_recommendations(
     silently return the inputs unchanged — never block the picker on a Portal-side hiccup.
     """
     try:
-        payload = fetch_nous_recommended_models(portal_base_url, force_refresh=force_refresh)
+        payload = fetch_nous_recommended_models(portal_base_url, force_refresh=force_refresh, cached_only=cached_only)
     except Exception:
         payload = None
     block = payload.get(tier_key) if isinstance(payload, dict) else None
@@ -256,21 +256,21 @@ def _union_with_portal_recommendations(
 
 def union_with_portal_free_recommendations(
     curated_ids: list[str], pricing: dict[str, dict[str, str]], portal_base_url: str = "", *,
-    force_refresh: bool = False) -> tuple[list[str], dict[str, dict[str, str]]]:
+    force_refresh: bool = False, cached_only: bool = False) -> tuple[list[str], dict[str, dict[str, str]]]:
     """Curated list + pricing plus the Portal's ``freeRecommendedModels``; Portal-only free picks get a
     synthetic $0 pricing entry so tier partitioning sees them as free."""
     return _union_with_portal_recommendations(
         "freeRecommendedModels", curated_ids, pricing, portal_base_url,
-        force_refresh=force_refresh, synthesize_free_pricing=True)
+        force_refresh=force_refresh, synthesize_free_pricing=True, cached_only=cached_only)
 
 
 def union_with_portal_paid_recommendations(
     curated_ids: list[str], pricing: dict[str, dict[str, str]], portal_base_url: str = "", *,
-    force_refresh: bool = False) -> tuple[list[str], dict[str, dict[str, str]]]:
+    force_refresh: bool = False, cached_only: bool = False) -> tuple[list[str], dict[str, dict[str, str]]]:
     """Curated list plus the Portal's ``paidRecommendedModels``; ``pricing`` is deliberately left untouched."""
     return _union_with_portal_recommendations(
         "paidRecommendedModels", curated_ids, pricing, portal_base_url,
-        force_refresh=force_refresh, synthesize_free_pricing=False)
+        force_refresh=force_refresh, synthesize_free_pricing=False, cached_only=cached_only)
 
 
 def union_with_nous_on_sale_models(curated_ids: list[str], pricing: dict[str, dict[str, Any]]) -> list[str]:
@@ -389,7 +389,7 @@ def _write_nous_recommended_disk(base: str, data: dict[str, Any]) -> None:
 
 
 def fetch_nous_recommended_models(
-    portal_base_url: str = "", timeout: float = 5.0, *, force_refresh: bool = False
+    portal_base_url: str = "", timeout: float = 5.0, *, force_refresh: bool = False, cached_only: bool = False
 ) -> dict[str, Any]:
     """Fetch the Portal's public recommended models (no auth): its R2 mirror, else the Portal itself.
     Results are reused for ``_NOUS_RECOMMENDED_CACHE_TTL`` s across restarts unless ``force_refresh``;
@@ -405,6 +405,8 @@ def fetch_nous_recommended_models(
         data, age = disk
         _nous_recommended_cache[cache_key] = (data, now - age)
         return data
+    if cached_only:
+        return disk[0] if disk is not None else {}
     parts = urllib.parse.urlsplit(base)
     mirror = [] if is_loopback_host(parts.hostname) else [
         (f"{NOUS_RECOMMENDED_MODELS_MIRROR}/{parts.netloc}", min(timeout, _NOUS_MIRROR_TIMEOUT))]
@@ -1801,9 +1803,11 @@ def _spawn_swr_refresh(cache_key: str, refresh_fn=None) -> None:
         _swr_refresh_inflight.add(inflight_key)
 
     def _default_refresh():
+        fp = _credential_fingerprint(cache_key)
         live = provider_model_ids(cache_key, force_refresh=True)
         if live or (cache_key == "ollama" and _ollama_native_probe_reachable()):
-            fp = _credential_fingerprint(cache_key)
+            if fp != _credential_fingerprint(cache_key):
+                return None
             return _live_result_entry(fp, live or [], _load_provider_models_cache().get(cache_key))
         return None
 

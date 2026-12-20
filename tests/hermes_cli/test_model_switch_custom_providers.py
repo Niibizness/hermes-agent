@@ -1697,6 +1697,21 @@ def test_discovered_models_auto_saved_to_cache(monkeypatch):
 
 
 
+def test_headerless_discovery_does_not_overwrite_sibling_catalogs(monkeypatch):
+    url = "https://gateway.example.com/v1"
+    entries = [
+        {"base_url": url},
+        {"base_url": url, "extra_headers": {"X-Tenant": "sibling"}, "models": ["private"]},
+        {"base_url": url, "discover_models": False, "models": ["pinned"]},
+    ]
+    saved = {}
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"custom_providers": entries})
+    monkeypatch.setattr("hermes_cli.config.save_config", saved.update)
+    _save_discovered_models_to_config(url, ["live"], credential_identity="")
+    assert [entry["models"] for entry in saved["custom_providers"]] == [
+        {"live": {}}, ["private"], ["pinned"]]
+
+
 def test_save_discovered_models_preserves_dict_form(monkeypatch):
     """``_save_discovered_models_to_config`` must not replace a dict-form
     ``models`` mapping (per-model metadata like ``context_length``) with

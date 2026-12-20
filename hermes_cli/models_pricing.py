@@ -424,7 +424,7 @@ def _fetch_nous_pricing(api_key: str, base_url: str, *, force_refresh: bool) -> 
     )
 
 
-def nous_policy_allowed_ids(*, force_refresh: bool = False) -> Optional[set[str]]:
+def nous_policy_allowed_ids(*, force_refresh: bool = False, cached_only: bool = False) -> Optional[set[str]]:
     """The Nous model ids the caller's org may reach (keys of an authenticated ``GET /v1/models``,
     which omits policy-blocked rows), or ``None`` to not filter: no policy (or a token too old to
     say), an anonymous read (unfiltered catalog), or an empty read (a fetch failure, not an org
@@ -437,9 +437,20 @@ def nous_policy_allowed_ids(*, force_refresh: bool = False) -> Optional[set[str]
     except Exception:
         return None
 
+    if cached_only:
+        # A policy comes only from the current grant's authenticated catalog. Resolving
+        # runtime credentials here could itself refresh the login over the network.
+        from hermes_cli.auth import get_provider_auth_state
+        from hermes_cli.models import _pricing_profile_key
+        key = (get_provider_auth_state("nous") or {}).get("agent_key")
+        cache_key = _pricing_provider_cache_keys.get((_pricing_profile_key(), "nous"))
+        if not key or not cache_key or not cache_key.endswith(_pricing_auth_fingerprint(key)):
+            return None
+        return set(_cached_catalog(cache_key) or {}) or None
     api_key, base_url = _resolve_nous_pricing_credentials()
     if not api_key or not base_url:
         return None
+    _remember_provider_cache_key("nous", base_url.rstrip("/") + _pricing_auth_fingerprint(api_key))
     return set(_fetch_nous_pricing(api_key, base_url, force_refresh=force_refresh)) or None
 
 
