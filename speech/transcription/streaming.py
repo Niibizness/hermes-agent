@@ -198,11 +198,16 @@ class _WebSocketSession(StreamingSession):
 
     def _loop(self, ws: Any) -> dict[str, Any]:
         self._open(ws)
+        ready_by = time.monotonic() + _CONNECT_TIMEOUT_S
         ending_since: Optional[float] = None
         while True:
             if self._cancelled.is_set():
                 return self._error("cancelled")
-            if ending_since is None:
+            # Leave both audio and the end marker in FIFO order until the provider accepts them.
+            if not self._ready():
+                if time.monotonic() >= ready_by:
+                    return self._error("provider never became ready for audio")
+            elif ending_since is None:
                 ending_since = self._drain_audio(ws)
             elif time.monotonic() - ending_since > _FINALIZE_TIMEOUT_S:
                 return self._error("provider never finalized the transcript")
@@ -216,8 +221,6 @@ class _WebSocketSession(StreamingSession):
             if result is not None:
                 self._finish(result)
                 return result
-            if self._backlog and self._ready():
-                self._flush_backlog(ws)
 
     def _drain_audio(self, ws: Any) -> Optional[float]:
         """Send queued audio; on end-of-audio send the provider's flush and return its time."""
@@ -230,23 +233,13 @@ class _WebSocketSession(StreamingSession):
                 if self._audio.empty():
                     return None
                 continue
-            if self._ready():
-                self._send_audio(ws, chunk)
-            else:
-                self._backlog.append(chunk)
-
-    _backlog: list[bytes]
+            self._send_audio(ws, chunk)
 
     def _ready(self) -> bool:
         return True
 
-    def _flush_backlog(self, ws: Any) -> None:
-        backlog, self._backlog = self._backlog, []
-        for chunk in backlog:
-            self._send_audio(ws, chunk)
-
     def _open(self, ws: Any) -> None:
-        self._backlog = []
+        """Send any provider-specific session setup before accepting audio."""
 
     def _send_audio(self, ws: Any, chunk: bytes) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
@@ -274,7 +267,6 @@ class OpenAIRealtimeSession(_WebSocketSession):
         self._sent_audio = False
 
     def _open(self, ws: Any) -> None:
-        super()._open(ws)
         transcription: dict[str, Any] = {"model": self.model}
         if self.language:
             # gpt-live-transcribe takes a ``languages`` list and rejects the singular field.
@@ -343,8 +335,6 @@ class XAIStreamingSession(_WebSocketSession):
         ws.send(chunk)
 
     def _end(self, ws: Any) -> None:
-        if not self._created:
-            self._backlog.clear()
         ws.send(json.dumps({"type": "audio.done"}))
 
     def _text(self) -> str:

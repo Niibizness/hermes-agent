@@ -68,6 +68,7 @@ _HAS_FASTER_WHISPER, _HAS_OPENAI, _HAS_MISTRAL, _HAS_PILK = map(
 # Local model singleton; the lock guards check-then-load against concurrent voice messages.
 _local_model: Optional[object] = None
 _local_model_name: Optional[str] = None
+_local_model_settings = ("auto", "auto")
 # See #24767.
 _local_model_lock = threading.Lock()
 
@@ -317,12 +318,13 @@ def auto_stt_provider(stt_config: dict) -> Optional[str]:
 # ---- Provider: local (faster-whisper) -----------------------------------
 def _unload_local_model() -> None:
     """Release the cached local whisper model. Thread-safe via the model lock."""
-    global _local_model, _local_model_name
+    global _local_model, _local_model_name, _local_model_settings
     with _local_model_lock:
         if _local_model is not None:
             logger.info("Unloading local whisper model '%s' after idle timeout", _local_model_name or "unknown")
             _local_model = None
             _local_model_name = None
+            _local_model_settings = ("auto", "auto")
 
 
 def _configured_idle_unload_seconds() -> int:
@@ -373,33 +375,25 @@ def _touch_transcription_time() -> None:
 
 
 def _get_or_load_local_model(model_name: str, local_cfg: dict[str, Any]):
-    """Cached faster-whisper model, (re)loaded under a double-checked lock when needed. The returned
-    strong reference stays valid even if the idle watcher nulls the global mid-transcription."""
-    global _local_model, _local_model_name
-    model = _local_model
-    # Lazy-load the model (downloads on first use, ~150 MB for 'base'). Double-checked lock: concurrent
-    # voice messages must not both download/load the model (#24767). ``model`` is a strong local reference
-    # bound under the lock: the idle watcher may null the module global at any time, but this transcription
-    # keeps using the instance it grabbed.
-    if model is None or _local_model_name != model_name:
-        with _local_model_lock:
-            if _local_model is None or _local_model_name != model_name:
-                logger.info("Loading faster-whisper model '%s' (first load downloads the model)...", model_name)
-                # stt.local.device / compute_type pin a configuration where ``auto`` mis-detects.
-                _local_model = _load_local_whisper_model(model_name, device=local_cfg.get("device", "auto"),
-                                                         compute_type=local_cfg.get("compute_type", "auto"))
-                _local_model_name = model_name
-            model = _local_model
-    return model
-
-
-def _replace_cached_model_on_cpu(model_name: str):
-    """Load *model_name* on CPU/int8 and make it the cached singleton."""
-    global _local_model, _local_model_name
-    model = _load_local_whisper_model(model_name, device="cpu", compute_type="int8")
+    """Read the model and its requested settings together, even on a cache hit."""
+    global _local_model, _local_model_name, _local_model_settings
+    settings = local_cfg.get("device", "auto"), local_cfg.get("compute_type", "auto")
     with _local_model_lock:
-        _local_model, _local_model_name = model, model_name
-    return model
+        if _local_model is None or _local_model_name != model_name or _local_model_settings != settings:
+            logger.info("Loading faster-whisper model '%s' (first load downloads the model)...", model_name)
+            _local_model = _load_local_whisper_model(model_name, device=settings[0], compute_type=settings[1])
+            _local_model_name, _local_model_settings = model_name, settings
+        return _local_model
+
+
+def _replace_cached_model_on_cpu(model_name: str, failed_model: object):
+    """Keep the request's cache key for fallback, unless another profile already replaced it."""
+    global _local_model
+    with _local_model_lock:
+        model = _load_local_whisper_model(model_name, device="cpu", compute_type="int8")
+        if _local_model is failed_model:
+            _local_model = model
+        return model
 
 
 def _transcribe_local(
@@ -441,7 +435,7 @@ def _transcribe_local(
             if not _looks_like_cuda_lib_error(exc):
                 raise
             mark_cuda_unusable(exc)
-            model = _replace_cached_model_on_cpu(model_name)
+            model = _replace_cached_model_on_cpu(model_name, model)
             segments, info = model.transcribe(file_path, **transcribe_kwargs)
             segments = list(segments)
         transcript = _join_confident_segments(segments, local_cfg)

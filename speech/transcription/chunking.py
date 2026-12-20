@@ -111,7 +111,9 @@ def _split(ffmpeg: str, path: str, work_dir: str, cuts: list[float]) -> list[str
     _run_quiet([ffmpeg, "-y", "-loglevel", "error", "-i", path, "-vn", "-c", "copy", "-f", "segment",
                 "-segment_times", ",".join(f"{c:.3f}" for c in cuts), "-reset_timestamps", "1", pattern],
                timeout=300)
-    return sorted(os.path.join(work_dir, name) for name in os.listdir(work_dir) if name.startswith("part"))
+    parts = [(int(match[1]), name) for name in os.listdir(work_dir)
+             if (match := re.fullmatch(r"part([0-9]+)\.m4a", name))]
+    return [os.path.join(work_dir, name) for _, name in sorted(parts)]
 
 
 def transcribe_oversized(

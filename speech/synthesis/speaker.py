@@ -19,6 +19,7 @@ import platform
 import queue
 import tempfile
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Callable, Iterable, Iterator, List, Optional
 
@@ -267,33 +268,66 @@ class _StreamerPlayback:
 
     def speak(self, text: str) -> None:
         """Start ``streamer.stream(text)`` and prefetch its chunks immediately."""
+        deadline = time.monotonic() + 30
+        while not self.stop_event.is_set():
+            if self._prefetch_sem.acquire(timeout=0.1):
+                if self.stop_event.is_set():
+                    self._prefetch_sem.release()
+                    return
+                break
+            if time.monotonic() >= deadline:
+                self._failed(TimeoutError("Timed out waiting for TTS prefetch"))
+                return
+        else:
+            return
         try:
             audio_iter = self.streamer.stream(text)
+            chunk_queue: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=self._CHUNK_QUEUE_MAX)
+            # The generator resolves its credentials on the first next(), in this thread.
+            thread = spawn_context_thread(
+                self._consume_to_queue, name="tts-prefetch", args=(audio_iter, chunk_queue))
+            thread.start()
         except Exception as exc:
+            self._prefetch_sem.release()
             logger.warning("Streaming TTS synthesis failed: %s", exc)
             self._failed(exc)
             return
-        self._prefetch_sem.acquire()
-        chunk_queue: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=self._CHUNK_QUEUE_MAX)
+        self._prefetch_threads.append(thread)
         self._audio_queue.put(chunk_queue)
-        # The provider's generator resolves its credentials on the first next(), in this thread.
-        self._prefetch_threads.append(spawn_context_thread(
-            self._consume_to_queue, name="tts-prefetch", args=(audio_iter, chunk_queue)))
-        self._prefetch_threads[-1].start()
+
+    def _put_chunk(self, chunks: queue.Queue, chunk: Optional[bytes]) -> bool:
+        deadline = time.monotonic() + 30
+        while not self.stop_event.is_set() and time.monotonic() < deadline:
+            try:
+                chunks.put(chunk, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        if chunk is None:
+            # A stopped sentence may have no reader. Wake a reader still waiting for EOF
+            # without waiting for playback to make room. Each queue has only one producer.
+            if chunks.full():
+                with contextlib.suppress(queue.Empty):
+                    chunks.get_nowait()
+            chunks.put_nowait(None)
+        elif not self.stop_event.is_set():
+            raise queue.Full("TTS playback stopped draining audio")
+        return False
 
     def _consume_to_queue(self, audio_iter: Iterator[bytes], chunk_queue: queue.Queue[Optional[bytes]]) -> None:
         try:
             for chunk in audio_iter:
-                if self.stop_event.is_set():
+                if not self._put_chunk(chunk_queue, chunk):
                     logger.info("TTS CUT: prefetch cancelled (stop_event set mid-sentence) — partial audio only")
                     break
-                chunk_queue.put(chunk, timeout=30.0)
         except Exception as exc:
             logger.warning("TTS CUT: streaming TTS prefetch failed mid-sentence (partial audio only): %s", exc)
             self._failed(exc)
         finally:
-            chunk_queue.put(None)  # sentinel: no more chunks
-            self._prefetch_sem.release()
+            try:
+                self._put_chunk(chunk_queue, None)
+            finally:
+                self._prefetch_sem.release()
 
     def _play_sentence_via_tempfile(self, chunk_queue) -> None:
         chunks = _drain_chunks(chunk_queue)  # drained first: the rate is final once chunks exist
