@@ -62,7 +62,7 @@ def _load_json_dict(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _apply_channel_aliases(platforms: dict[str, Any]) -> None:
+def _apply_channel_aliases(platforms: dict[str, Any], *, cache: bool = False) -> None:
     """Overlay friendly names onto directory entries by chat_id, in place.
 
     An aliased id not yet discovered gets a placeholder entry so a freshly-created
@@ -80,10 +80,14 @@ def _apply_channel_aliases(platforms: dict[str, Any]) -> None:
             chat_id, friendly = str(chat_id), friendly.strip()
             matches = [e for e in entries if isinstance(e, dict) and e.get("id") == chat_id]
             for e in matches:
+                if cache:
+                    e["_discovered_name"] = e["name"]
                 e["name"] = friendly
             if not matches:
                 entries.append({"id": chat_id, "name": friendly, "thread_id": None,
                                 "type": "group" if chat_id.endswith("@g.us") else "dm"})
+                if cache:
+                    entries[-1]["_discovered_name"] = None
 
 
 def _normalize_channel_query(value: str) -> str:
@@ -164,7 +168,7 @@ async def build_channel_directory(adapters: dict[Any, Any]) -> dict[str, Any]:
         for entry in platform_registry.loaded_entries():
             await _discover(entry.name)
     _merge_configured_channels(adapters, platforms)
-    _apply_channel_aliases(platforms)
+    _apply_channel_aliases(platforms, cache=True)
     directory = {"updated_at": datetime.now().isoformat(), "platforms": platforms}
     try:
         await asyncio.to_thread(atomic_json_write, _directory_path(), directory)
@@ -424,8 +428,14 @@ def load_directory() -> dict[str, Any]:
     if directory_path.exists():
         with contextlib.suppress(Exception):
             data = _read_json(directory_path)
-            # Aliases apply on read too, so new names take effect between timed rebuilds.
-            _apply_channel_aliases(data.setdefault("platforms", {}))
+            # Undo the last overlay, including alias-only placeholders, before applying edits.
+            platforms = data.setdefault("platforms", {})
+            for entries in platforms.values():
+                entries[:] = [e for e in entries if e.get("_discovered_name", "") is not None]
+                for entry in entries:
+                    if "_discovered_name" in entry:
+                        entry["name"] = entry.pop("_discovered_name")
+            _apply_channel_aliases(platforms)
             return data
     base = {"updated_at": None, "platforms": {}}
     _apply_channel_aliases(base["platforms"])
@@ -440,7 +450,7 @@ def lookup_channel_type(platform_name: str, chat_id: str) -> Optional[str]:
 
 def resolve_channel_name(platform_name: str, name: str) -> Optional[str]:
     """Resolve a friendly channel name (e.g. "bot-home", "#bot-home", "GuildName/bot-home",
-    Slack "#engineering") to an ID; case-insensitive, first match wins."""
+    Slack "#engineering") to an ID; case-insensitive, unique matches only."""
     channels = load_directory().get("platforms", {}).get(platform_name, [])
     if not channels:
         return None
@@ -452,16 +462,17 @@ def resolve_channel_name(platform_name: str, name: str) -> Optional[str]:
             return ch["id"]
     query = _normalize_channel_query(name)
     # 1. Exact name match, including the display labels shown by `hermes send --list`
-    for ch in channels:
-        if query in (_normalize_channel_query(ch["name"]), _normalize_channel_query(_channel_target_name(platform_name, ch))):
-            return ch["id"]
+    exact = {ch["id"] for ch in channels if query in (
+        _normalize_channel_query(ch["name"]), _normalize_channel_query(_channel_target_name(platform_name, ch)))}
+    if exact:
+        return exact.pop() if len(exact) == 1 else None
     # 2. Guild-qualified match for Discord ("GuildName/channel")
     if "/" in query:
         guild_part, ch_part = query.rsplit("/", 1)
-        for ch in channels:
-            guild = ch.get("guild", "").strip().lower()
-            if guild == guild_part and _normalize_channel_query(ch["name"]) == ch_part:
-                return ch["id"]
+        qualified = {ch["id"] for ch in channels if ch.get("guild", "").strip().lower() == guild_part
+                     and _normalize_channel_query(ch["name"]) == ch_part}
+        if qualified:
+            return qualified.pop() if len(qualified) == 1 else None
     # 3. Partial prefix match (only if unambiguous)
     matches = [ch for ch in channels if _normalize_channel_query(ch["name"]).startswith(query)]
     return matches[0]["id"] if len(matches) == 1 else None

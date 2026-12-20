@@ -379,6 +379,24 @@ class TestChannelAliases:
             assert injected and injected[0]["type"] == "group"
 
 
+    def test_alias_reassignment_restores_discovery_and_removes_placeholders(self, tmp_path):
+        adapter = SimpleNamespace(list_channels=AsyncMock(return_value=[
+            {"id": "a", "name": "First"}, {"id": "b", "name": "Second"}]))
+        with patch("gateway.channel_directory.DIRECTORY_PATH", tmp_path / "cache.json"):
+            with self._setup_aliases(tmp_path, {"telegram": {"a": "Team", "x": "Temp"}}):
+                asyncio.run(build_channel_directory({Platform.TELEGRAM: adapter}))
+            with self._setup_aliases(tmp_path, {"telegram": {"b": "Team"}}):
+                assert resolve_channel_name("telegram", "team") == "b"
+                assert resolve_channel_name("telegram", "First") == "a"
+                assert resolve_channel_name("telegram", "Temp") is None
+
+    def test_ambiguous_exact_name_requires_an_id(self, tmp_path):
+        cache = _write_directory(tmp_path, {"telegram": [
+            {"id": "a", "name": "Team"}, {"id": "b", "name": "team"}]})
+        with patch("gateway.channel_directory.DIRECTORY_PATH", cache):
+            assert resolve_channel_name("telegram", "team") is None
+            assert resolve_channel_name("telegram", "b") == "b"
+
     def test_alias_persists_through_rebuild(self, tmp_path, monkeypatch):
         """build_channel_directory must bake aliases into the written file so
         they survive the periodic regeneration, not just live reads."""
