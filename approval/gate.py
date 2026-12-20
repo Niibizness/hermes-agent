@@ -1479,6 +1479,28 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
     )
 
 
+def check_process_stdin_guard(process_label: str, env_type: str, has_host_access: bool = False,
+                              approval_callback=None) -> dict:
+    """Approve, once per process, sending input to a background shell, interpreter or remote session
+    (``process_manage`` write/submit). What it reads runs as code the per-line command scan cannot judge
+    (``import shutil; shutil.rmtree(...)`` in a Python REPL, or a ``python3`` started from a shell), the same
+    reach as an ``execute_code`` script, so a person approves the process as a whole. The caller remembers the
+    answer for that process; a session/always answer covers every process (key ``process_stdin``). An isolated
+    container skips it as it skips the command prompts; a local session with no approval surface auto-approves
+    (the terminal contract); cron and other unattended contexts apply their configured mode. Same dict
+    contract as :func:`check_all_command_guards`. The caller still runs each line through the command guards."""
+    if _should_skip_container_guards(env_type, has_host_access=has_host_access):
+        return _approved()
+    description = ("input to a background shell or interpreter: it runs as code the command scan cannot "
+                   "read, so approval covers this whole process")
+    return _run_approval_gate(
+        pattern_key="process_stdin", description=description,
+        display_target=f"<process_manage stdin> {process_label}", approval_callback=approval_callback,
+        subject=f"Sending input to background process {process_label} requires approval", noun="code",
+        autoapprove_log_prefix="process_manage stdin to a shell or interpreter in a non-interactive non-gateway context",
+    )
+
+
 # --- Combined pre-exec guard (floors + dangerous command detection) ------------------------------------------------
 
 def _floor_verdict(command: str, env_type: str, has_host_access: bool) -> dict | None:

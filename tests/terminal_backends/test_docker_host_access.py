@@ -20,6 +20,15 @@ from tools import terminal_tool
     ["--device=/dev/sda"],
     ["--volumes-from", "other"],
     ["-v", "C:\\Users\\u:/work"],
+    ["-v=/home/u:/work"],
+    ["-itv", "/home/u:/work"],
+    ["-itv/home/u:/work"],
+    ["-it", "-v=/home/u:/work"],
+    ["--network=host"],
+    ["--net", "host"],
+    ["--security-opt", "apparmor=unconfined"],
+    ["--security-opt=seccomp=unconfined"],
+    ["--group-add", "docker"],
 ])
 def test_host_reaching_extra_args_turn_off_the_container_fast_path(extra_args):
     config = {"env_type": "docker", "docker_volumes": [], "docker_extra_args": extra_args}
@@ -30,6 +39,8 @@ def test_host_reaching_extra_args_turn_off_the_container_fast_path(extra_args):
 @pytest.mark.parametrize("extra_args", [
     [], None, ["--cpus", "2"], ["-v", "named:/data"], ["--mount", "type=volume,src=named,dst=/d"],
     ["--pid", "container:abc"], ["--network", "none"], ["--privileged=false"], ["--tmpfs", "/tmp"],
+    ["-it", "--rm"], ["-e", "-v=/home/u:/work"], ["-ivnamed:/data"], ["--network=bridge"],
+    ["--security-opt", "no-new-privileges"],
 ])
 def test_isolating_extra_args_stay_isolated(extra_args):
     assert extra_args_grant_host_access(extra_args) is False

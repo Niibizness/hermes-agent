@@ -47,3 +47,16 @@ def test_a_token_pinned_to_another_job_or_slot_fires_nothing(fire, claims):
 @pytest.mark.parametrize("claims", [{}, {"job_id": "j1"}, {"job_id": "j1", "fire_at": _SLOT}])
 def test_a_token_for_this_job_or_without_a_binding_is_forwarded(fire, claims):
     assert fire(claims) == (202, ["j1"])
+
+
+@pytest.mark.parametrize("fire_at", ["2026-12-01T09:00:00Z", "2026-12-01T09:00:00", 1796115600, "1796115600"])
+def test_a_slot_pinned_in_another_format_still_matches(fire, fire_at):
+    """NAS may mint ``fire_at`` as epoch seconds or with ``Z``: the same instant is the same slot."""
+    assert fire({"job_id": "j1", "fire_at": fire_at}) == (202, ["j1"])
+
+
+def test_fire_at_is_compared_as_an_instant():
+    from plugins.cron_providers.chronos.verify import fire_claims_match_request
+    body = {"job_id": "j1", "fire_at": _SLOT}
+    assert fire_claims_match_request({"fire_at": "2026-12-01T10:00:00+01:00"}, body)
+    assert not fire_claims_match_request({"fire_at": 1796115601}, body)

@@ -3,16 +3,24 @@
 The approval gate skips its prompts and the hardline floor for an isolated Docker sandbox, so every
 route to host files or host namespaces has to count: a bind in ``docker_volumes``, and the flags
 ``docker_extra_args`` passes verbatim to ``docker run`` (``-v``/``--mount`` binds, the Docker socket,
-``--privileged``, host namespaces, added capabilities, devices, another container's volumes).
+``--privileged``, host namespaces and network, added capabilities and groups, devices, unconfined
+security profiles, another container's volumes).
 """
 
 # Flags that reach the host whatever their value.
-_HOST_FLAGS = frozenset({"--privileged", "--cap-add", "--device", "--volumes-from"})
-# Namespace flags that reach the host when their value is ``host``.
-_NAMESPACE_FLAGS = frozenset({"--pid", "--userns", "--ipc", "--uts", "--cgroupns"})
+_HOST_FLAGS = frozenset({"--privileged", "--cap-add", "--device", "--volumes-from", "--group-add"})
+# Namespace flags that reach the host when their value is ``host`` (``--network=host`` reaches loopback
+# services such as Hermes' own dashboard and gateway).
+_NAMESPACE_FLAGS = frozenset({"--pid", "--userns", "--ipc", "--uts", "--cgroupns", "--network", "--net"})
 _VOLUME_FLAGS = frozenset({"-v", "--volume"})
 # Flags that take a value: their next argv entry is that value, never a flag of its own.
-_VALUE_FLAGS = _VOLUME_FLAGS | _NAMESPACE_FLAGS | (_HOST_FLAGS - {"--privileged"}) | {"--mount"}
+_VALUE_FLAGS = (_VOLUME_FLAGS | _NAMESPACE_FLAGS | (_HOST_FLAGS - {"--privileged"})
+                | {"--mount", "--security-opt"})
+# ``docker run`` short flags that take a value (pflag: the rest of a group, or the next argv entry).
+_SHORT_VALUE_FLAGS = frozenset("acehlmpuvw")
+# ``--security-opt`` values that lift the sandbox's confinement.
+_UNCONFINED = ("apparmor=unconfined", "apparmor:unconfined", "seccomp=unconfined", "seccomp:unconfined",
+               "label=disable", "label:disable", "systempaths=unconfined")
 
 
 def volume_uses_host_path(volume_spec: str) -> bool:
@@ -42,11 +50,26 @@ def _flag_grants_host(flag: str, value: str | None) -> bool:
         return value is None or volume_uses_host_path(value)
     if flag == "--mount":
         return value is None or _mount_uses_host(value)
+    if flag == "--security-opt":
+        return value is None or value.strip().lower() in _UNCONFINED
     return False
 
 
+def _short_group(arg: str, items: list[str], i: int) -> tuple[list[tuple[str, str | None]], int]:
+    """A short-flag group (``-itv /h:/w``, ``-v=/h:/w``, ``-itv/h:/w``): booleans until a value flag, which
+    takes the rest of the group (minus a leading ``=``) or the next argv entry. Returns pairs and next index."""
+    for pos, char in enumerate(arg[1:], start=2):
+        if char in _SHORT_VALUE_FLAGS:
+            value: str | None = arg[pos:].removeprefix("=")
+            if not value:
+                value, i = (items[i] if i < len(items) else None), i + 1
+            return [(f"-{char}", value)], i
+    return [(arg, None)], i
+
+
 def _split_flags(args: list) -> list[tuple[str, str | None]]:
-    """``(flag, value)`` pairs from argv: ``--flag=value``, ``--flag value``, ``-vVALUE`` and ``-v VALUE``."""
+    """``(flag, value)`` pairs from argv: ``--flag=value``, ``--flag value``, and short-flag groups
+    (``-v VALUE``, ``-vVALUE``, ``-v=VALUE``, ``-itv VALUE``)."""
     pairs: list[tuple[str, str | None]] = []
     items = [arg for arg in args if isinstance(arg, str)]
     i = 0
@@ -56,11 +79,12 @@ def _split_flags(args: list) -> list[tuple[str, str | None]]:
         if arg.startswith("--") and "=" in arg:
             flag, value = arg.split("=", 1)
             pairs.append((flag, value))
-        elif arg.startswith("-v") and not arg.startswith("--") and len(arg) > 2:
-            pairs.append(("-v", arg[2:]))
         elif arg in _VALUE_FLAGS:
             pairs.append((arg, items[i] if i < len(items) else None))
             i += 1
+        elif arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            group, i = _short_group(arg, items, i)
+            pairs.extend(group)
         else:
             pairs.append((arg, None))
     return pairs

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
 logger = logging.getLogger("cron.chronos.verify")
@@ -79,7 +80,29 @@ _BOUND_FIRE_FIELDS = ("job_id", "fire_at")
 def fire_claims_match_request(claims: dict[str, Any], body: dict[str, Any]) -> bool:
     """False when a verified fire token pins a ``job_id``/``fire_at`` the request body does not carry.
     Every fire handler calls this after verifying, before touching the job."""
-    return all(claims[field] == body.get(field) for field in _BOUND_FIRE_FIELDS if field in claims)
+    return all(_bound_value(field, claims[field]) == _bound_value(field, body.get(field))
+               for field in _BOUND_FIRE_FIELDS if field in claims)
+
+
+def _bound_value(field: str, value: Any) -> Any:
+    """``fire_at`` compared as an instant, so epoch seconds, ``Z`` and ``+00:00`` forms of one slot match
+    (a naive ISO time is read as UTC); anything unparseable is compared as given."""
+    if field != "fire_at" or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        instant = datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        return value
+    return (instant if instant.tzinfo else instant.replace(tzinfo=timezone.utc)).timestamp()
 
 
 def fire_verification_settings() -> dict[str, Any]:
