@@ -308,6 +308,7 @@ export function useComposerSubmit({
           submission_id: submissionId,
           ...(attachments ? { attachments } : {}),
           composerScope: submittedScope,
+          ...(!sessionId && surfaceId ? { composerScrollSurface: surfaceId } : {}),
           ...assignment,
           ...(isSlashCommandText(text)
             ? {
