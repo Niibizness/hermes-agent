@@ -1,6 +1,7 @@
 import {
   capabilityScoped,
   hermesApiAs,
+  hermesApiFresh,
   type OwnerScope,
   type ProfileScope,
   profileScoped,
@@ -151,6 +152,8 @@ export interface VoiceLiveStatus {
   voice: string
   /** `voice.greeting`: the voice greets on connect. */
   greeting: boolean
+  /** Available engines in Auto order. Older gateways omit this list. */
+  autoCandidates?: LiveEngineMode[]
   /** Every engine the backend knows, under the talked-to profile's keys. */
   engines: Partial<Record<LiveEngineMode, LiveEngineStatus>>
 }
@@ -322,6 +325,9 @@ export function parseVoiceLiveStatus(response: Record<string, unknown>): VoiceLi
 
   return {
     ...top,
+    autoCandidates: Array.isArray(response.auto_candidates)
+      ? response.auto_candidates.filter(isLiveEngineMode)
+      : undefined,
     engines,
     greeting: response.greeting === true,
     mode,
@@ -330,9 +336,12 @@ export function parseVoiceLiveStatus(response: Record<string, unknown>): VoiceLi
 }
 
 /** The talked-to profile's status, or `scope`'s (a Settings page editing another agent). */
-export async function fetchVoiceLiveStatus(scope?: ProfileScope): Promise<null | VoiceLiveStatus> {
+export async function fetchVoiceLiveStatus(
+  scope?: ProfileScope,
+  { fresh = false }: { fresh?: boolean } = {}
+): Promise<null | VoiceLiveStatus> {
   try {
-    const response = await hermesApi<{ ok: boolean } & Record<string, unknown>>({
+    const response = await (fresh ? hermesApiFresh : hermesApi)<{ ok: boolean } & Record<string, unknown>>({
       ...(scope === undefined ? profileScoped() : capabilityScoped(scope)),
       path: '/api/audio/voice-live/status'
     })
@@ -454,7 +463,11 @@ export function chunkForCommentary(text: string, limit = APPEND_CHAR_LIMIT): str
   return chunks
 }
 
-/** Seed history for a new Live session from the chat transcript (text turns only). */
+/** Seed history for a new Live session from the chat transcript (text turns only):
+ *  the newest turns that fit the budget. A turn too long for what is left is
+ *  skipped, not the end of the seed, so older turns still fill the rest. */
+export const HISTORY_GAP_NOTE = '[a longer turn after this one is left out]'
+
 export function toLiveHistory(
   turns: Array<{ role: 'assistant' | 'user'; text: string }>,
   maxMessages = 24,
@@ -462,18 +475,29 @@ export function toLiveHistory(
 ): LiveHistoryMessage[] {
   const out: LiveHistoryMessage[] = []
   let budget = maxChars
+  // A turn too long for the remaining budget is skipped so older turns still fit; the
+  // older turn kept next says so, so the voice never reads the two as consecutive.
+  let skipped = false
 
   for (const turn of [...turns].reverse()) {
-    const text = turn.text.replace(/\s+/g, ' ').trim().slice(0, 1_200)
+    const clipped = turn.text.replace(/\s+/g, ' ').trim().slice(0, 1_200)
 
-    if (!text) {
-      continue
-    }
-
-    if (out.length >= maxMessages || budget - text.length < 0) {
+    if (out.length >= maxMessages) {
       break
     }
 
+    if (!clipped) {
+      continue
+    }
+
+    const text = skipped ? `${clipped} ${HISTORY_GAP_NOTE}` : clipped
+
+    if (text.length > budget) {
+      skipped = out.length > 0
+      continue
+    }
+
+    skipped = false
     budget -= text.length
     out.unshift({
       content: [{ text, type: turn.role === 'assistant' ? 'output_text' : 'input_text' }],
