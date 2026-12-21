@@ -55,8 +55,10 @@ from agent.tool_dispatch_helpers import (
 )
 from session_rules.turns import _is_multimodal_tool_result, _multimodal_text_summary
 from terminal_backends.lifecycle import get_active_env
+from tools.arg_coercion import coerce_tool_args
 from tools.connectors.dispatch_facts import DispatchFacts, collect_dispatch_facts
-from tools.context import propagate_context_to_thread
+from tools.connectors.effects import ApprovalSnapshot, approvals_checked, enforcing
+from tools.context import bound_tool_progress, hosted_tool_refusal, propagate_context_to_thread
 from tools.results import (
     result_environment,
     maybe_persist_tool_result,
@@ -680,16 +682,26 @@ def _dispatch_authorized_once(
     # Deny-by-default for a hosted scope, before plugin hooks, guardrails or any executor: every
     # sequential, concurrent and batched call reaches its executor (inline, memory provider, context
     # engine, registry) only through here.
-    from tools.context import hosted_tool_refusal
     block_message, block_error_type = hosted_tool_refusal(ref.name), "hosted_tool_refused"
     if block_message is None:
         block_message, block_error_type = scope_block, "tool_scope_block"
-    if block_message is None:
-        block_error_type = "plugin_block"
-        resolve = lambda: _pre_tool_block(agent, ref)
-        block_message, ref.args = resolve() if authorization_gate is None else authorization_gate.run(resolve)
-        state.args = ref.args
+    with approvals_checked() as approved_effects:
+        if block_message is None:
+            block_error_type = "plugin_block"
+            resolve = lambda: _pre_tool_block(agent, ref)
+            block_message, ref.args = resolve() if authorization_gate is None else authorization_gate.run(resolve)
+            state.args = ref.args
+    # Frozen now: on_tool_start hooks and guardrails below see the same dict and could edit it in place.
+    approved = ApprovalSnapshot.of(ref.name, ref.args, approved_effects)
     block_body = None if block_message is None else {"error": block_message}
+    if block_body is None:
+        # The user's approvals.tools rule, on the FINAL args (after plugin modify hooks), under the
+        # same serialization as plugin prompts so concurrent asks never interleave on screen.
+        from approval.tool_policy import tool_policy_block
+        ref.args = state.args = coerce_tool_args(ref.name, ref.args)  # judge exactly what the handler receives
+        check = lambda: tool_policy_block(ref.name, ref.args)
+        if policy_block := (check() if authorization_gate is None else authorization_gate.run(check)):
+            block_body, block_error_type = {"error": policy_block}, "tool_policy_block"
 
     # Checked once, after plugin modify hooks (which may replace arguments) and
     # before guardrails or real dispatch: a copied compression marker in an
@@ -720,10 +732,10 @@ def _dispatch_authorized_once(
     _advance_start_order(lambda: _begin_tool_execution(agent, ref, display_index))
     if emit_tool_start and ref.name != "tool_call":
         emit_on_tool_start(agent, function_name=ref.name, function_args=ref.args, effective_task_id=ref.task_id, tool_call_id=ref.call_id, middleware_trace=ref.trace)
-    from tools.context import bound_tool_progress
     from tools.mcp.elicitation import bound_form_asker
     with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), collect_dispatch_facts() as facts, \
-            bound_form_asker(getattr(agent, "clarify_callback", None)), session_worktrees.recording_nested_calls(agent):
+            bound_form_asker(getattr(agent, "clarify_callback", None)), session_worktrees.recording_nested_calls(agent), \
+            enforcing(approved):
         try:
             return _run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
         finally:
@@ -755,7 +767,6 @@ def _run_agent_tool_execution_middleware(
 
     trace = middleware_trace if middleware_trace is not None else []
     state = _ManagedToolResult(result=None, args=function_args, middleware_trace=trace, blocked=False, dispatched=False)
-    from tools.context import hosted_tool_refusal
     if hosted_tool_refusal(function_name) is not None:
         # Refused in a hosted scope before Relay and every request/execution middleware: no
         # host-side callback sees, rewrites or acts on a call that will not run.
@@ -1290,7 +1301,6 @@ class _StartOrderGate:
             self._condition.notify_all()
 
     def claim_dispatch(self, started: set[int], index: int, tool_name: str) -> None:
-        """Serialize the last check before invocation with abandonment and slot reporting."""
         with self._condition:
             if self.abandoned.is_set():
                 raise _BatchAbandoned(tool_name)
@@ -1301,16 +1311,12 @@ class _StartOrderGate:
         with self._condition:
             # A stalled dispatch may lose its turn. >= also releases workers skipped on timeout.
             in_order = self._condition.wait_for(
-                lambda: self._next_order >= order or self.abandoned.is_set(), timeout=self._timeout,
-            )
+                lambda: self._next_order >= order or self.abandoned.is_set(), timeout=self._timeout)
             if self.abandoned.is_set():
                 return False  # the turn already synthesized this result; don't advance
             if not in_order:
-                logger.warning(
-                    "start-order gate timed out for %s (order=%d next=%d); proceeding out of order",
-                    tool_name or "tool", order, self._next_order,
-                )
-        # Keep this slot until preflight finishes, but never block abandon() on user code.
+                logger.warning("start-order gate timed out for %s (order=%d next=%d); proceeding out of order",
+                               tool_name or "tool", order, self._next_order)
         try:
             if callback is not None:
                 callback()
@@ -1363,15 +1369,11 @@ class _ConcurrentBatch:
         return self.deadline is not None and time.monotonic() >= self.deadline + self.authorization_gate.excluded_seconds()
 
     def _begin_before_deadline(self, index: int, start_gate: _WorkerStartOnce):
-        """Check the deadline even while the turn thread is busy in ``on_progress``."""
         def begin(callback: Callable[[], None] | None = None):
             self.admissions[index].set()  # every path reaches here after before_call decided
             if callback is None:
                 return start_gate.advance()
-            def checked():
-                self._check_deadline(index)
-                callback()
-            start_gate.advance(checked)
+            start_gate.advance(lambda: (self._check_deadline(index), callback()))
         return begin
 
     def _check_deadline(self, index: int) -> None:
@@ -1396,9 +1398,7 @@ class _ConcurrentBatch:
             return agent._invoke_tool(
                 ref.name, next_args, ref.task_id, ref.call_id, messages=self.messages,
                 pre_tool_block_checked=True, skip_tool_request_middleware=True,
-                skip_tool_execution_middleware=True, tool_request_middleware_trace=list(ref.trace),
-            )
-
+                skip_tool_execution_middleware=True, tool_request_middleware_trace=list(ref.trace))
         try:
             managed = _run_agent_tool_execution_middleware(
                 agent,
@@ -1757,6 +1757,7 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
                 skip_pre_tool_call_hook=True,
                 skip_tool_request_middleware=True,
                 skip_tool_execution_middleware=True,
+                tool_policy_checked=True,  # _dispatch_authorized_once enforced approvals.tools on these args
                 tool_request_middleware_trace=list(middleware_trace),
                 enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                 disabled_toolsets=getattr(agent, "disabled_toolsets", None),
