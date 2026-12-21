@@ -634,8 +634,10 @@ class SessionTranscriptMixin(SessionStoreHost):
             # — the same probe failure mode #80216's /retry fix (gateway/slash_commands.py) deliberately
             # avoids.
             with self.transcript_edit(session_id) as commit:
+                from session_rules.recovery import without_projected_orphans
+                durable = without_projected_orphans(messages)
                 replaced = store.messages.replace_transcript(
-                    session_id, [NewMessage.from_live(message) for message in messages],
+                    session_id, [NewMessage.from_live(message) for message in durable],
                     ReplaceMode.PRESERVE_EXISTING_ARCHIVE if active_only else ReplaceMode.DESTRUCTIVE,
                     reject_active_turn_lease=reject_active_turn_lease)
                 commit()
@@ -643,7 +645,7 @@ class SessionTranscriptMixin(SessionStoreHost):
             logger.debug("Failed to rewrite transcript in DB: %s", e)
             return False
         # Each written row's identity goes back onto its message dict, as a stored insert stamps it.
-        for message, row in zip(messages, replaced.rows):
+        for message, row in zip(durable, replaced.rows):
             message["message_uid"] = row.message_uid
             if row.tool_call_uids:
                 message["_tool_call_uids"] = dict(row.tool_call_uids)

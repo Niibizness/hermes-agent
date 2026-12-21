@@ -173,6 +173,7 @@ def check_api_response(
         agent, response, messages=messages, api_call_count=api_call_count,
         api_duration=api_duration, compression_attempts=compression_attempts,
         max_compression_attempts=max_compression_attempts,
+        accepted=finish_reason not in ("content_filter", "length"),
     )
     compression_attempts = _usage_outcome.compression_attempts
     if _usage_outcome.rearmed:

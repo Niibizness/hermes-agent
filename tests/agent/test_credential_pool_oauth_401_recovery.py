@@ -315,6 +315,7 @@ def test_a_truncated_reply_ends_the_episode_before_its_continuation(endpoint, fa
     child = _DelegatedChild(CredentialPool("anthropic", [_row("claude-3")]), "claude-3")
     child.quiet_mode, child.verbose_logging = True, False
     child.context_compressor, child.session_api_calls = types.SimpleNamespace(), 0
+    child._session_db = None
     assert _on_401(child) == (True, False)
     assert _on_401(child) == (True, False)
     unused = dict.fromkeys((
