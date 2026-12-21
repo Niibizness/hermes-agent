@@ -69,18 +69,23 @@ async def ledger_attempted(adapter: Any, event: Any, session_key: str, text: str
     return bool(saved)
 
 
-async def mark_delivery_turn(store: Any, session_key: str, event: Any, adapter: Any,
+async def mark_delivery_turn(runner: Any, session_key: str, event: Any, adapter: Any,
                              **marker: Any) -> Optional[str]:
-    """Bind the relay destination to the crash marker. A shared lane's origin may name another author."""
+    """Bind the relay destination to the crash marker. A shared lane's origin may name another author.
+    The store call goes through ``run_store_setup`` so a turn's marker write runs on the setup pool,
+    not the default executor (see ``gateway/turn_setup_io.py``)."""
+    from gateway.turn_setup_io import run_store_setup
+
+    store = runner.async_session_store
     source = getattr(event, "source", None)
     # Restoring a source drops its live relay flag, but the delivery resolver still
     # knows which transport fronts the logical platform.
     if (getattr(adapter, "platform", None) is not Platform.RELAY
             and getattr(source, "delivered_via_upstream_relay", False) is not True):
-        return await store.mark_turn_active(session_key, **marker)
+        return await run_store_setup(runner, store.mark_turn_active, session_key, **marker)
     routing = {key: value for key in ("scope_id", "user_id", "profile")
                if isinstance(value := getattr(source, key, None), str) and value.strip()}
-    return await store.mark_turn_active(session_key, routing=routing, **marker)
+    return await run_store_setup(runner, store.mark_turn_active, session_key, routing=routing, **marker)
 
 
 def reply_is_private(adapter: Any, event: Any) -> bool:

@@ -276,7 +276,7 @@ async def mark_durable_active_turn(
     token = None
     try:
         token = await mark_delivery_turn(
-            runner.async_session_store, session_key, event, adapter,
+            runner, session_key, event, adapter,
             token=pending, expected_session_id=expected_session_id, cancel_event=cancel,
         )
     except Exception as exc:
