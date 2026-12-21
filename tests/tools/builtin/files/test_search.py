@@ -569,3 +569,12 @@ def test_remote_msys_shaped_executable_is_not_rewritten_as_controller_path():
     assert result.files
     assert "'/c/remote-tools/rg' --files" in rg_commands[0]
     assert "C:/remote-tools/rg" not in rg_commands[0]
+
+
+def test_dash_named_directory_root_is_searched_not_parsed_as_find_expression(tmp_path):
+    """``find -H -empty`` would list every empty entry under the cwd; the root must stay an operand."""
+    (tmp_path / "-empty" / "subdir").mkdir(parents=True)
+    (tmp_path / "subdir-elsewhere").mkdir()
+    ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path))
+    dirs, _reason = ops.searcher._search_directories_with_find("subdir*", "-empty", 50)
+    assert dirs and all("-empty" in d for d in dirs), dirs

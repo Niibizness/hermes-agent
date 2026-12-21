@@ -179,7 +179,7 @@ def listen_address(extra: dict[str, Any]) -> tuple[str, int]:
     Shared with the CLI restart path, which must wait on the SAME address the replacement will
     bind — an env-only reading missed every config.yaml port (#91547).
     """
-    host = extra.get("host", os.getenv("API_SERVER_HOST", DEFAULT_HOST))
+    host = extra.get("host") or os.getenv("API_SERVER_HOST") or DEFAULT_HOST  # null/"" would bind every interface
     raw_port = extra.get("port")
     if raw_port is None:
         raw_port = os.getenv("API_SERVER_PORT", str(DEFAULT_PORT))

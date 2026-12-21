@@ -43,14 +43,33 @@ def _event_source(platform):
 
 
 def test_trusted_inbound_platform_bypasses_allowlists(plugin_platform, monkeypatch):
+    from gateway.config import GatewayConfig, PlatformConfig
+
     for key in ("GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS"):
         monkeypatch.delenv(key, raising=False)
     trusted = plugin_platform("seamtrusted", trusted_inbound=True)
     plain = plugin_platform("seamplain")
     runner = _runner()
+    # The operator confirms the plugin's claim with ``platforms.<name>.trusted_inbound: true``.
+    runner.config = GatewayConfig(platforms={trusted: PlatformConfig.from_dict({"trusted_inbound": True})})
     assert runner._is_user_authorized(_event_source(trusted)) is True
     # Control: the default stays default-deny for an unknown sender.
     assert runner._is_user_authorized(_event_source(plain)) is False
+
+
+@pytest.mark.parametrize("platform_config", [None, {}, {"trusted_inbound": "true"}, {"trusted_inbound": False}])
+def test_trusted_inbound_without_operator_confirmation_is_still_denied(plugin_platform, monkeypatch, platform_config):
+    """The plugin's own ``trusted_inbound=True`` is a claim, not a grant: without the operator's
+    ``platforms.<name>.trusted_inbound: true`` its events face the ordinary default-deny."""
+    from gateway.config import GatewayConfig, PlatformConfig
+
+    for key in ("GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS"):
+        monkeypatch.delenv(key, raising=False)
+    trusted = plugin_platform("seamunconfirmed", trusted_inbound=True)
+    runner = _runner()
+    if platform_config is not None:
+        runner.config = GatewayConfig(platforms={trusted: PlatformConfig.from_dict(platform_config)})
+    assert runner._is_user_authorized(_event_source(trusted)) is False
 
 
 def test_display_tier_supplies_builtin_defaults_below_user_overrides(plugin_platform):

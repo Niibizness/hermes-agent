@@ -28,6 +28,8 @@ _GROUP_FORUM_TYPES = frozenset({"group", "forum"})
 _TRUTHY = frozenset({"true", "1", "yes"})
 _BOT_LOOP_GUARD_INIT_LOCK = threading.Lock()
 logger = logging.getLogger(__name__)
+# Platforms already told (once per process) that their trusted_inbound claim lacks operator confirmation.
+_UNCONFIRMED_TRUSTED_INBOUND_WARNED: set[str] = set()
 
 # ``<PLATFORM>_ALLOWED_USERS`` / ``<PLATFORM>_ALLOW_ALL_USERS``, the group-chat allowlist env and
 # whether an allowlist suppresses pairing come from each platform's ``PlatformEntry``
@@ -938,6 +940,27 @@ class GatewayAuthorizationMixin:
         # The guard judges the final verdict: a chat allowlist admits a bot before the ALLOW_BOTS block runs.
         return not self._bot_loop_guard_instance().blocked(self._bot_loop_guard_conversation(source))
 
+    def _trusted_inbound_confirmed(self, source: SessionSource) -> bool:
+        """A plugin's ``trusted_inbound`` declaration waives allowlists and pairing only after the
+        operator confirms it with ``platforms.<name>.trusted_inbound: true`` in config.yaml: the flag
+        is the plugin's own claim, and a chat platform that sets it would let anyone drive the agent.
+        The owning profile's adapter config is read first (multiplex), then the runner's."""
+        if getattr(_registry_entry(source.platform), "trusted_inbound", False) is not True:
+            return False
+        adapter = self._authorization_adapter(source.platform, self._adapter_profile_for_source(source))
+        extra = getattr(getattr(adapter, "config", None), "extra", None)
+        if not isinstance(extra, dict):
+            extra = self._config_extra(source.platform)
+        if extra.get("trusted_inbound") is True:
+            return True
+        if source.platform.value not in _UNCONFIRMED_TRUSTED_INBOUND_WARNED:
+            _UNCONFIRMED_TRUSTED_INBOUND_WARNED.add(source.platform.value)
+            logger.warning(
+                "%s declares trusted_inbound, but its events still go through user allowlists and "
+                "pairing until the operator sets platforms.%s.trusted_inbound: true in config.yaml",
+                source.platform.value, source.platform.value)
+        return False
+
     def _principal_authorized(self, source: SessionSource, *, allow_adapter_delegation: bool) -> bool:
         """The allowlist verdict alone, before the bot loop guard."""
         from gateway.session_local import authorize_local_source
@@ -946,8 +969,8 @@ class GatewayAuthorizationMixin:
             return local_verdict
 
         # Webhook events are HMAC-verified; a ``trusted_inbound`` platform's events come from the
-        # service its adapter authenticated to (no human sender to allowlist).
-        if source.platform == Platform.WEBHOOK or getattr(_registry_entry(source.platform), "trusted_inbound", False) is True:
+        # service its adapter authenticated to (no human sender to allowlist) — once the operator agrees.
+        if source.platform == Platform.WEBHOOK or self._trusted_inbound_confirmed(source):
             return True
 
         adapter_profile = self._adapter_profile_for_source(source)

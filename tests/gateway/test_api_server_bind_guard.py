@@ -33,6 +33,19 @@ class TestIsNetworkAccessible:
     # -- Network-accessible (should return True) --
 
 
+    @pytest.mark.parametrize("host", [None, ""])
+    def test_falsy_host_is_the_wildcard(self, host):
+        # asyncio/aiohttp bind every interface for a None/"" host.
+        assert is_network_accessible(host) is True
+
+    @pytest.mark.parametrize("host", [None, ""])
+    def test_null_configured_host_binds_loopback(self, host, monkeypatch):
+        """``host: null`` in config.yaml must not reach the bind as the all-interfaces wildcard."""
+        monkeypatch.delenv("API_SERVER_HOST", raising=False)
+        adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"host": host}))
+        assert adapter._host == "127.0.0.1"
+        assert is_network_accessible(adapter._host) is False
+
     def test_ipv6_wildcard(self):
         # This is the bypass vector that the string-based check missed.
         assert is_network_accessible("::") is True

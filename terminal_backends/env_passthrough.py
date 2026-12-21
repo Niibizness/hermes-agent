@@ -1,4 +1,4 @@
-"""Environment variable passthrough registry: the session-scoped allowlist of vars a
+"""Environment variable passthrough registry: the process-wide allowlist of vars a
 skill's ``required_environment_variables`` (registered by ``skill_view``) or
 ``terminal.env_passthrough`` in config.yaml may forward into sandboxed children
 (execute_code, terminal), which strip secrets by default. Under profile multiplexing,
@@ -7,10 +7,13 @@ forwarded values resolve through the profile's secret scope, not the process env
 from __future__ import annotations
 
 import logging
+import os
 from typing import Iterable
 from agent import secret_scope
 from hermes_cli.config import cfg_get
 from hermes_cli.profile_env import is_global_env
+from hermes_constants import get_hermes_home
+from utils.files import file_signature
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +44,17 @@ def _get_allowed() -> set[str]:
 
 # Config-based allowlist, keyed by Hermes home: under gateway.multiplex_profiles one process serves
 # many profiles, and a single slot would let the first profile's operator allowlist decide which env
-# vars tunnel into every other profile's sandbox children.
-_config_passthrough: dict[str, frozenset[str]] = {}
+# vars tunnel into every other profile's sandbox children. Each entry carries the config file's
+# signature, so removing a name from config.yaml takes effect without a restart.
+_config_passthrough: dict[str, tuple[object, frozenset[str]]] = {}
+
+
+def _config_signature() -> object:
+    """Change key of the active profile's config.yaml; ``None`` when it is missing or unreadable."""
+    try:
+        return file_signature(os.stat(get_hermes_home() / "config.yaml"))
+    except (OSError, RuntimeError):
+        return None
 
 
 def _is_hermes_provider_credential(name: str) -> bool:
@@ -99,7 +111,7 @@ def _accepted(names, refusal_msg: str):
 
 
 def _load_config_passthrough() -> frozenset[str]:
-    """Load ``terminal_backends.env_passthrough`` from config.yaml (cached). Same credential
+    """Load ``terminal.env_passthrough`` from config.yaml (cached until the file changes). Same credential
     filter as register_env_passthrough: operator config must not tunnel provider
     credentials into sandbox children either (GHSA-rhgp-j443-p4rf)."""
     from hermes_constants import hermes_home_key
@@ -109,9 +121,10 @@ def _load_config_passthrough() -> frozenset[str]:
     except (RuntimeError, OSError):
         # No resolvable home (stripped environ in a sandbox child): nothing to scope by.
         home_key = ""
+    signature = _config_signature()
     cached = _config_passthrough.get(home_key)
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0] == signature:
+        return cached[1]
     result: set[str] = set()
     try:
         # Effective user config: operator policy may come from the managed scope
@@ -130,8 +143,8 @@ def _load_config_passthrough() -> frozenset[str]:
         )))
     except Exception as e:
         logger.debug("Could not read tools.env_passthrough from config: %s", e)
-    _config_passthrough[home_key] = frozenset(result)
-    return _config_passthrough[home_key]
+    _config_passthrough[home_key] = (signature, frozenset(result))
+    return _config_passthrough[home_key][1]
 
 
 def is_env_passthrough(var_name: str) -> bool:

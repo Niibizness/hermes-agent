@@ -323,7 +323,10 @@ async def gated_auth_middleware(
     if not getattr(request.app.state, "auth_required", False):
         return await call_next(request)
     from hermes_cli.dashboard_auth.plugin_activation import has_plugin_activation_token
-    if has_plugin_activation_token(request):
+    from hermes_cli.web_server_boundary import is_direct_loopback_request
+    # Gated mode never lets a leaked _SESSION_TOKEN in from off the machine: the local CLI's
+    # activation POST (dialled over loopback) is the only caller that may use it here.
+    if has_plugin_activation_token(request) and is_direct_loopback_request(request):
         return await call_next(request)
     # Already authenticated by the token-auth seam (service caller on a registered token
     # route): not a cookie session, must not bounce to /login.

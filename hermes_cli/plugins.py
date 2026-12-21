@@ -97,9 +97,12 @@ def _install_plugin_debug_handler(force: bool = False) -> None:
         _PLUGINS_DEBUG = env_var_enabled("HERMES_PLUGINS_DEBUG")
     if not _PLUGINS_DEBUG or _DEBUG_HANDLER_INSTALLED:
         return
+    # Lazy: the redactor is only needed once the debug tee is on. Discovery logs carry plugin
+    # config and load errors, which can quote secrets; stderr gets the same masking as agent.log.
+    from agent.redact import RedactingFormatter
     handler = logging.StreamHandler(sys.stderr)
     handler.setLevel(logging.DEBUG)
-    handler.setFormatter(logging.Formatter("[plugins] %(levelname)s %(message)s"))
+    handler.setFormatter(RedactingFormatter("[plugins] %(levelname)s %(message)s"))
     logger.addHandler(handler)
     logger.setLevel(logging.DEBUG)
     logger.propagate = True

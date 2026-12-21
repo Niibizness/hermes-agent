@@ -145,6 +145,18 @@ class TestStartupGuard:
             assert adapter.has_fatal_error is False
             await adapter.disconnect()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("host", ["0.0.0.0", "::", "10.0.0.5"])
+    async def test_insecure_flag_refused_off_loopback(self, host):
+        """Unsigned Twilio webhooks are a local-testing mode: a non-loopback bind must not start."""
+        with patch.dict(os.environ, {"SMS_INSECURE_NO_SIGNATURE": "true"}), \
+             patch("aiohttp.web.TCPSite") as mock_site_cls:
+            adapter = self._make_adapter({"SMS_WEBHOOK_HOST": host})
+            assert await adapter.connect() is False
+        mock_site_cls.assert_not_called()
+        assert adapter.fatal_error_code == "sms_insecure_non_loopback"
+        assert adapter.fatal_error_retryable is False
+
 
 # ── Twilio signature validation ────────────────────────────────────
 

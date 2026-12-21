@@ -254,17 +254,17 @@ def _prefix_within_utf16_limit(s: str, limit: int) -> str:
 
 
 def is_network_accessible(host: str) -> bool:
-    """True if *host* would expose the server beyond loopback (incl. IPv4-mapped
-    ::ffff:127.0.0.1); hostnames are resolved and DNS failure fails closed (True)."""
+    """True if *host* would expose the server beyond loopback (incl. IPv4-mapped ::ffff:127.0.0.1 and a
+    falsy host, which binds every interface); hostnames are resolved and DNS failure fails closed (True)."""
     with contextlib.suppress(ValueError):  # ValueError: hostname — resolve below
         addr = ipaddress.ip_address(host)
         # ::ffff:127.0.0.1 reports is_loopback=False; check the mapped IPv4 explicitly.
         mapped = getattr(addr, "ipv4_mapped", None)
         return not (addr.is_loopback or (mapped and mapped.is_loopback))
     try:
-        resolved = _socket.getaddrinfo(host, None, _socket.AF_UNSPEC, _socket.SOCK_STREAM)
+        resolved = _socket.getaddrinfo(host, None, _socket.AF_UNSPEC, _socket.SOCK_STREAM) if host else ()
         # Network-accessible if any resolved address is non-loopback.
-        return any(not ipaddress.ip_address(sockaddr[0]).is_loopback for *_, sockaddr in resolved)
+        return not resolved or any(not ipaddress.ip_address(sockaddr[0]).is_loopback for *_, sockaddr in resolved)
     except (_socket.gaierror, OSError):
         return True
 

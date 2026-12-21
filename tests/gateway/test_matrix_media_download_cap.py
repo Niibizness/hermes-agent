@@ -175,20 +175,13 @@ async def test_under_cap_inbound_media_is_cached_and_dispatched(monkeypatch):
     assert adapter.handle_message.await_args.args[0].media_urls == ["/cache/small.bin"]
 
 
-class _HttpSession:
-    """aiohttp.ClientSession stand-in serving one 200 response to the outbound image fetch."""
+def _guarded_client_serving(monkeypatch, handler):
+    """Serve the outbound image fetch from ``handler`` through the client factory the adapter calls."""
+    import httpx
+    from utils import url_safety
 
-    def __init__(self, response):
-        self.response = response
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *_exc):
-        return None
-
-    def get(self, *_args, **_kwargs):
-        return self.response
+    monkeypatch.setattr(url_safety, "create_ssrf_safe_async_client",
+                        lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler), **kw))
 
 
 @pytest.mark.asyncio
@@ -196,15 +189,53 @@ class _HttpSession:
                          ids=["streamed", "declared"])
 async def test_outbound_image_fetch_uses_the_same_cap(monkeypatch, headers, yielded):
     """send_image's external fetch shares read_body_capped with the inbound mxc read."""
-    import aiohttp
+    import httpx
     from utils import url_safety
 
-    response = _Response([b"x" * 8] * 4, headers=headers)
-    response.content_type = "image/png"
-    monkeypatch.setattr(aiohttp, "ClientSession", lambda **_kw: _HttpSession(response))
+    produced = []
+
+    class _Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for chunk in [b"x" * 8] * 4:
+                produced.append(chunk)
+                yield chunk
+
+    _guarded_client_serving(monkeypatch, lambda request: httpx.Response(
+        200, headers={"content-type": "image/png", **headers}, stream=_Body()))
     monkeypatch.setattr(url_safety, "is_safe_url", lambda *_a, **_k: True)
-    adapter = _adapter(monkeypatch, _Client(response), max_bytes=16)
+    adapter = _adapter(monkeypatch, _Client(_Response([])), max_bytes=16)
 
     with pytest.raises(ValueError, match="exceeds Matrix limit"):
         await adapter._download_external_media_with_cap("https://cdn.example.com/huge.png")
-    assert response.content.yielded == yielded
+    assert len(produced) == yielded
+
+
+@pytest.mark.asyncio
+async def test_outbound_image_fetch_refuses_a_host_that_rebinds_after_the_preflight(monkeypatch):
+    """The preflight sees a public address and the connect-time lookup 127.0.0.1: the guarded client
+    refuses at connect, so the fetch never reaches loopback."""
+    import socket as _socket
+    from utils import url_safety
+
+    preflight_done = []
+    real_is_safe = url_safety.is_safe_url
+
+    def preflight(url, *a, **k):
+        ok = real_is_safe(url, *a, **k)
+        preflight_done.append(ok)
+        return ok
+
+    def flipping_getaddrinfo(host, *args, **kwargs):
+        ip = "127.0.0.1" if preflight_done else "93.184.216.34"
+        return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", (ip, 0))]
+
+    monkeypatch.setattr(url_safety, "is_safe_url", preflight)
+    monkeypatch.setattr(url_safety.socket, "getaddrinfo", flipping_getaddrinfo)
+    monkeypatch.delenv("HERMES_ALLOW_PRIVATE_URLS", raising=False)
+    url_safety._reset_allow_private_cache()
+    adapter = _adapter(monkeypatch, _Client(_Response([])), max_bytes=16)
+    adapter._proxy_url = None
+
+    with pytest.raises(url_safety.SSRFConnectionBlocked):
+        await adapter._download_external_media_with_cap("http://rebind.example.com/cat.png")
+    assert preflight_done == [True]

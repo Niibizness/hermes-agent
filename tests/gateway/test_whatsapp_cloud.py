@@ -557,14 +557,17 @@ class TestWebhookDispatch:
 class TestHealth:
 
     @pytest.mark.asyncio
-    async def test_health_flags_missing_secrets(self):
-        adapter = _make_adapter(verify_token="", app_secret="")
-        request = MagicMock()
-
-        response = await adapter._handle_health(request)
+    @pytest.mark.parametrize("secrets", [{}, {"verify_token": "", "app_secret": ""}])
+    async def test_health_discloses_no_ids_or_configuration(self, secrets):
+        """/health is unauthenticated on the public webhook listener: it must not name the phone
+        number id, the webhook path, or which credentials are (un)configured."""
+        adapter = _make_adapter(**secrets)
+        response = await adapter._handle_health(MagicMock())
         body = json.loads(response.text)
-        assert body["verify_token_configured"] is False
-        assert body["app_secret_configured"] is False
+        assert body["status"] == "ok"
+        assert adapter._phone_number_id not in response.text
+        assert not {"phone_number_id", "webhook_path", "verify_token_configured",
+                    "app_secret_configured", "ffmpeg_present"} & body.keys()
 
 
 # ---------------------------------------------------------------------------
@@ -1562,3 +1565,20 @@ async def test_media_cache_skips_a_deleted_or_renamed_profile_home(tmp_path, mov
     with _patch.object(wac, "_INBOUND_MEDIA_CACHE", home / "platforms" / "whatsapp_cloud" / "media"):
         assert await adapter._download_media_to_cache("media_dead") == (None, None)
     assert not home.exists()
+
+
+@pytest.mark.parametrize("policy_env", ["WHATSAPP_CLOUD_DM_POLICY", "WHATSAPP_CLOUD_GROUP_POLICY"])
+def test_open_policy_without_allow_all_refuses_startup(monkeypatch, policy_env):
+    """The "open policy without allow-all" startup refusal covers WhatsApp Cloud like Baileys."""
+    from gateway.config import GatewayConfig, PlatformConfig
+    from gateway.run import _own_policy_open_startup_violation
+
+    for var in ("WHATSAPP_CLOUD_DM_POLICY", "WHATSAPP_CLOUD_GROUP_POLICY", "WHATSAPP_CLOUD_ALLOW_ALL_USERS",
+                "GATEWAY_ALLOW_ALL_USERS"):
+        monkeypatch.delenv(var, raising=False)
+    cfg = GatewayConfig(platforms={Platform.WHATSAPP_CLOUD: PlatformConfig(enabled=True)})
+    assert _own_policy_open_startup_violation(cfg) is None
+    monkeypatch.setenv(policy_env, "open")
+    assert _own_policy_open_startup_violation(cfg) == "whatsapp_cloud: open policy without allow-all opt-in"
+    monkeypatch.setenv("WHATSAPP_CLOUD_ALLOW_ALL_USERS", "true")
+    assert _own_policy_open_startup_violation(cfg) is None

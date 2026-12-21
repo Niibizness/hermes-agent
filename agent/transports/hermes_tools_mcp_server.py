@@ -83,6 +83,7 @@ def _build_server() -> Any:
     except ImportError as exc:  # pragma: no cover - install hint
         raise ImportError(f"hermes-tools MCP server requires the 'mcp' package: {exc}") from exc
 
+    from agent.redact import redact_sensitive_text
     from agent.skill_utils import parse_config_string_list
     from hermes_cli.config import load_config_readonly
     from tools.schemas import get_tool_definitions
@@ -118,8 +119,8 @@ def _build_server() -> Any:
                 # Drop None so unset optionals aren't forwarded to the handler.
                 return handle_function_call(tool_name, {k: v for k, v in kwargs.items() if v is not None})
             except Exception as exc:
-                logger.exception("tool %s raised", tool_name)
-                return json.dumps({"error": str(exc), "tool": tool_name})
+                logger.exception("tool %s raised", tool_name)  # main()'s stderr handler redacts
+                return json.dumps({"error": redact_sensitive_text(str(exc)), "tool": tool_name})
 
         _dispatch.__name__ = tool_name
         _dispatch.__doc__ = description
@@ -150,13 +151,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     """Entry point for `python -m agent.transports.hermes_tools_mcp_server`."""
     argv = argv or sys.argv[1:]
     verbose = "--verbose" in argv or "-v" in argv
-    from hermes_logging import DisplayNameFormatter
-    stderr_handler = logging.StreamHandler(sys.stderr)  # MCP uses stdio for protocol — logs MUST go to stderr
-    stderr_handler.setFormatter(DisplayNameFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-    logging.basicConfig(level=logging.INFO if verbose else logging.WARNING, handlers=[stderr_handler])
+    from agent.redact import RedactingFormatter, redact_sensitive_text
     # Keep Hermes' own banners off stdout (the MCP wire).
     os.environ.setdefault("HERMES_QUIET", "1")
     os.environ.setdefault("HERMES_REDACT_SECRETS", "true")
+    stderr_handler = logging.StreamHandler(sys.stderr)  # MCP uses stdio for protocol — logs MUST go to stderr
+    # Tool exceptions and their tracebacks can quote credentials: mask them as agent.log does.
+    stderr_handler.setFormatter(RedactingFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    logging.basicConfig(level=logging.INFO if verbose else logging.WARNING, handlers=[stderr_handler])
 
     try:
         server = _build_server()
@@ -169,7 +171,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         pass
     except Exception as exc:
         logger.exception("hermes-tools MCP server crashed")
-        sys.stderr.write(f"hermes-tools MCP server error: {exc}\n")
+        sys.stderr.write(f"hermes-tools MCP server error: {redact_sensitive_text(str(exc))}\n")
         return 1
     return 0
 

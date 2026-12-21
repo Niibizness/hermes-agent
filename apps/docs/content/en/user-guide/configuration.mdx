@@ -3377,7 +3377,9 @@ Domain rules support:
 - Wildcard subdomains: `*.internal.company.com` (blocks all subdomains)
 - TLD wildcards: `*.local`
 
-Shared files contain one domain rule per line (blank lines and `#` comments are ignored). Missing or unreadable files log a warning but don't disable other web tools.
+Rules and URLs are compared in their IDNA form, so a rule written `bücher.de` also blocks `xn--bcher-kva.de`, and fullwidth or uppercase spellings of a host match its rule.
+
+Shared files contain one domain rule per line (blank lines and `#` comments are ignored). Missing or unreadable files log a warning but don't disable other web tools. A `website_blocklist` section that cannot be loaded (a wrong type such as `enabled: "yes"` or a `domains` value that is not a list) blocks every URL those tools fetch, with an error that names the problem, until it is fixed.
 
 The policy is cached for 30 seconds, so config changes take effect quickly without restart.
 

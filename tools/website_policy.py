@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 
 from hermes_cli.managed_scope import apply_managed_overlay
 from hermes_constants import get_hermes_home
-from utils.url_safety import _normalize_hostname as _normalize_host
+from utils.url_safety import idna_hostname
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +54,14 @@ def _normalize_rule(rule: Any) -> Optional[str]:
     if "://" in value:
         parsed = urlparse(value)
         value = parsed.netloc or parsed.path
-    return value.split("/", 1)[0].strip().rstrip(".").removeprefix("www.") or None
+    return _idna_rule(value.split("/", 1)[0].strip().rstrip(".").removeprefix("www.")) or None
+
+
+def _idna_rule(host: str) -> str:
+    """A rule host in the form ``_extract_host_from_urlish`` gives URLs (IDNA, fullwidth folded), so a
+    rule written ``bücher.de`` blocks ``xn--bcher-kva.de`` and the reverse; a ``*.`` glob keeps its prefix."""
+    prefix = "*." if host.startswith("*.") else ""
+    return prefix + idna_hostname(host[len(prefix):]) if host else ""
 
 
 def _iter_blocklist_file_rules(path: Path) -> list[str]:
@@ -154,18 +161,27 @@ def _match_host_against_rule(host: str, pattern: str) -> bool:
 def _extract_host_from_urlish(url: str) -> str:
     """Host of ``url``; schemeless inputs (``example.com/x``) are retried as ``//url``."""
     parsed = urlparse(url)
-    host = _normalize_host(parsed.hostname or parsed.netloc)
+    host = idna_hostname(parsed.hostname or parsed.netloc)
     if not host and "://" not in url:
         parsed = urlparse(f"//{url}")
-        host = _normalize_host(parsed.hostname or parsed.netloc)
+        host = idna_hostname(parsed.hostname or parsed.netloc)
     return host
+
+
+def _policy_error_block(url: str, host: str, exc: Exception) -> dict[str, str]:
+    return {
+        "url": url, "host": host, "rule": "", "source": "config error",
+        "message": (f"Blocked by website policy: the website blocklist could not be loaded ({exc}). "
+                    "Fix security.website_blocklist in config.yaml (or its shared_files) to restore web access."),
+    }
 
 
 def check_website_access(url: str, config_path: Optional[Path] = None) -> Optional[dict[str, str]]:
     """``None`` if the URL is allowed by the blocklist policy, else block metadata (host/rule/source/message).
 
-    Fails open on policy errors (warn + ``None``) so a config typo can't break all web tools — except with
-    an explicit ``config_path`` (tests), where errors propagate.
+    Fails CLOSED on policy errors: a blocklist that cannot be read blocks every URL (with a message naming
+    the error) rather than silently allowing the hosts it was written to stop. With an explicit
+    ``config_path`` (tests) errors propagate.
     """
     # Fast path: only a fresh disabled policy for THIS profile may skip loading/host parsing.
     if config_path is None:
@@ -181,11 +197,11 @@ def check_website_access(url: str, config_path: Optional[Path] = None) -> Option
     except WebsitePolicyError as exc:
         if config_path is not None:
             raise
-        logger.warning("Website policy config error (failing open): %s", exc)
-        return None
+        logger.warning("Website policy config error (blocking): %s", exc)
+        return _policy_error_block(url, host, exc)
     except Exception as exc:
-        logger.warning("Unexpected error loading website policy (failing open): %s", exc)
-        return None
+        logger.warning("Unexpected error loading website policy (blocking): %s", exc)
+        return _policy_error_block(url, host, exc)
     if not policy.get("enabled"):
         return None
     for rule in policy.get("rules", []):

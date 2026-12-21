@@ -303,7 +303,10 @@ async def _download_media(
                 tmp_destination = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
                 bytes_written = 0
                 try:
-                    with tmp_destination.open("wb") as f:
+                    # Owner-only and exclusive from the first byte: the temp file may sit in a shared
+                    # /tmp, and ``atomic_replace`` carries its mode onto the destination.
+                    fd = os.open(str(tmp_destination), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+                    with os.fdopen(fd, "wb") as f:
                         async for chunk in response.aiter_bytes():
                             if not chunk:
                                 continue

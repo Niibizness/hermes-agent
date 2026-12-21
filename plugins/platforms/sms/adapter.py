@@ -21,7 +21,7 @@ import urllib.parse
 from typing import Any, Dict, Optional
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.base import gateway_trust_env, BasePlatformAdapter, SendResult
+from gateway.platforms.base import gateway_trust_env, is_network_accessible, BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import MessageDeduplicator, redact_phone, send_chunks, strip_markdown
 from gateway.platforms._shared import (
@@ -122,6 +122,12 @@ class SmsAdapter(BasePlatformAdapter):
                 "Twilio console (e.g. https://example.com/webhooks/twilio). "
                 "For local development without validation, set "
                 "SMS_INSECURE_NO_SIGNATURE=true (NOT recommended for production).")
+        elif not self._webhook_url and is_network_accessible(self._webhook_host):
+            fatal = "sms_insecure_non_loopback", (
+                f"[sms] Refusing to start: SMS_INSECURE_NO_SIGNATURE=true disables Twilio "
+                f"signature validation and is for local testing only, but SMS_WEBHOOK_HOST "
+                f"'{self._webhook_host}' is not loopback. Set SMS_WEBHOOK_URL to validate "
+                f"signatures, or bind SMS_WEBHOOK_HOST to 127.0.0.1.")
         if fatal:
             logger.error(fatal[1])
             self._set_fatal_error(fatal[0], fatal[1], retryable=False)

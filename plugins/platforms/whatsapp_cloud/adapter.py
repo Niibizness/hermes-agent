@@ -725,10 +725,10 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
 
     # ------------------------------------------------------------------ inbound
     async def _handle_health(self, request: web.Request) -> web.Response:
+        # Unauthenticated on the public webhook listener: liveness and traffic counters only — no
+        # phone number id, webhook path or which credentials are configured.
         return web.json_response({
-            "status": "ok", "platform": self.platform.value, "phone_number_id": self._phone_number_id,
-            "webhook_path": self._webhook_path, "verify_token_configured": bool(self._verify_token),
-            "app_secret_configured": bool(self._app_secret), "ffmpeg_present": _FFMPEG_PATH is not None,
+            "status": "ok", "platform": self.platform.value,
             "accepted": self._accepted_count, "duplicates": self._duplicate_count,
             "rejected_signature": self._rejected_signature_count,
         })

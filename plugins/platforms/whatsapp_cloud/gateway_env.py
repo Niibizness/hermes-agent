@@ -24,5 +24,7 @@ ENV_OVERRIDES = (
 AUTHZ = {
     "allowed_users_env": "WHATSAPP_CLOUD_ALLOWED_USERS",
     "allow_all_env": "WHATSAPP_CLOUD_ALLOW_ALL_USERS",
+    # The startup refusal for an "open" policy without an allow-all opt-in covers this platform too.
+    "own_policy_env": ("WHATSAPP_CLOUD_DM_POLICY", "WHATSAPP_CLOUD_GROUP_POLICY"),
     "allowlist_suppresses_pairing": True,
 }

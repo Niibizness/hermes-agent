@@ -86,7 +86,57 @@ def test_token_listener_serves_a_caller_running_as_another_user(monkeypatch):
     assert len(seen) == 1
 
 
-@pytest.mark.parametrize("value", ["", "[::1", "127.0.0.1:notaport", "user@127.0.0.1", "127.0.0.1, rebound.example"])
+def _post_no_token(monkeypatch):
+    """POST a task to a live no-token listener; ``(http_status, response, dispatched_events)``."""
+    for name in ("A2A_BEARER_TOKEN", "A2A_PEER_TOKENS"):
+        monkeypatch.delenv(name, raising=False)
+    seen = []
+    adapter, base = _make_live_adapter(monkeypatch, reply_fn=lambda event: seen.append(event) or "ok")
+
+    def post():
+        try:
+            return 200, _post_json(base + "/", _send_body("hello"))
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read().decode())
+
+    async def run():
+        assert await adapter.connect() is True
+        try:
+            return await asyncio.to_thread(post)
+        finally:
+            await adapter.disconnect()
+
+    status, resp = asyncio.run(run())
+    return status, resp, seen
+
+
+@pytest.mark.platforms("windows", "macos")
+def test_no_token_listener_serves_its_own_user_off_linux(monkeypatch):
+    """The real socket-owner lookup ties this test process's own connection to its own user."""
+    status, resp, seen = _post_no_token(monkeypatch)
+    assert status == 200
+    assert resp["result"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert len(seen) == 1
+
+
+@pytest.mark.platforms("windows", "macos")
+def test_no_token_listener_refuses_a_caller_of_another_user_off_linux(monkeypatch):
+    lookups = []
+    monkeypatch.setattr(security, "_loopback_peer_is_own_user",
+                        lambda client, server: lookups.append((client, server)) or False)
+    status, resp, seen = _post_no_token(monkeypatch)
+    assert status == 403
+    assert "A2A_BEARER_TOKEN" in resp["error"]["message"]
+    assert seen == []
+    assert lookups and lookups[0][0][0] == "127.0.0.1"
+
+
+@pytest.mark.platforms("windows", "macos")
+def test_socket_owner_lookup_refuses_a_connection_it_cannot_find():
+    assert security.other_user_refusal(("127.0.0.1", 1), ("127.0.0.1", 2)) is not None
+
+
+@pytest.mark.parametrize("value", ["", "[::1","127.0.0.1:notaport", "user@127.0.0.1", "127.0.0.1, rebound.example"])
 def test_no_token_host_check_fails_closed_on_malformed_values(value):
     assert security.is_loopback_host_header(value, "https://agent.example.test/") is False
 

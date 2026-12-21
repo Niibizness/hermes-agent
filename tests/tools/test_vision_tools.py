@@ -503,6 +503,51 @@ class TestVisionSafetyGuards:
 
         assert dest.read_bytes() == body
 
+    @pytest.mark.platforms("posix")
+    @pytest.mark.asyncio
+    async def test_downloaded_image_is_owner_only(self, tmp_path):
+        """The streamed temp file (and so the replaced destination) is 0600 even under umask 022."""
+        import os
+        import stat
+
+        from tools.vision_tools import _download_image
+
+        dest = tmp_path / "cat.png"
+
+        class _FakeStreamResponse:
+            url = "https://example.com/cat.png"
+            headers = {}
+
+            def raise_for_status(self):
+                return None
+
+            async def aiter_bytes(self):
+                yield VALID_PNG
+
+        class _FakeAsyncStream:
+            async def __aenter__(self):
+                return _FakeStreamResponse()
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        old_umask = os.umask(0o022)
+        try:
+            with (
+                patch("tools.vision_tools.check_website_access", return_value=None),
+                patch("tools.vision_tools.httpx.AsyncClient") as mock_client_cls,
+            ):
+                mock_client = MagicMock()
+                mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+                mock_client.__aexit__ = AsyncMock(return_value=False)
+                mock_client.stream.return_value = _FakeAsyncStream()
+                mock_client_cls.return_value = mock_client
+                await _download_image("https://example.com/cat.png", dest, max_retries=1)
+        finally:
+            os.umask(old_umask)
+
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+
 
 # ---------------------------------------------------------------------------
 # check_vision_requirements

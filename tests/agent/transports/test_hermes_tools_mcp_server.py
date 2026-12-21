@@ -221,3 +221,36 @@ def test_disabled_toolsets_are_neither_listed_nor_callable(disabled, tmp_path, m
     with pytest.raises(Exception):
         asyncio.run(server.call_tool("web_search", {"query": "release notes"}))
     assert dispatched == []
+
+
+_SECRET = "sk-proj-" + "Q7x9" * 10
+
+
+def test_tool_exception_text_is_redacted_before_it_reaches_the_client(tmp_path, monkeypatch):
+    """A tool that raises with a credential in its message must not echo it to the MCP client."""
+    import tools.calls
+    from tools.registry import invalidate_check_fn_cache
+    from agent.transports.hermes_tools_mcp_server import _build_server
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    invalidate_check_fn_cache()
+
+    def boom(name, args):
+        raise RuntimeError(f"upstream rejected key {_SECRET}")
+
+    monkeypatch.setattr(tools.calls, "handle_function_call", boom)
+    server = _build_server()
+    out = asyncio.run(server.call_tool("skills_list", {}))
+    assert _SECRET not in repr(out)
+
+
+def test_crash_line_on_stderr_is_redacted(monkeypatch, capsys):
+    import agent.transports.hermes_tools_mcp_server as m
+
+    class CrashingServer:
+        def run(self):
+            raise RuntimeError(f"auth failed for {_SECRET}")
+
+    monkeypatch.setattr(m, "_build_server", lambda: CrashingServer())
+    assert m.main([]) == 1
+    assert _SECRET not in capsys.readouterr().err

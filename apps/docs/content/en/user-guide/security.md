@@ -898,10 +898,10 @@ required_environment_variables:
     help: Get a key from https://developers.google.com/tenor
 ```
 
-After loading this skill, `TENOR_API_KEY` passes through to `execute_code`, `terminal` (local), **and remote backends (Docker, Modal)** — no manual configuration needed.
+After loading this skill, `TENOR_API_KEY` passes through to `execute_code`, `terminal` (local), **and the Docker and SSH backends** — no manual configuration needed. Modal sandboxes do not receive environment variables; see the table below.
 
-:::info[Docker & Modal]
-Prior to v0.5.1, Docker's `forward_env` was a separate system from the skill passthrough. They are now merged — skill-declared env vars are automatically forwarded into Docker containers and Modal sandboxes without needing to add them to `docker_forward_env` manually.
+:::info[Docker]
+Prior to v0.5.1, Docker's `forward_env` was a separate system from the skill passthrough. They are now merged — skill-declared env vars are automatically forwarded into Docker containers without needing to add them to `docker_forward_env` manually.
 :::
 
 **2. Config-based passthrough (manual)**
@@ -973,7 +973,7 @@ A provider plugin that drives Claude Code itself (for example the Claude Code su
 | **terminal** (local) | Blocks explicit Hermes infrastructure vars (provider keys, gateway tokens, tool API keys) and the secrets installed plugins declare (`type: secret` settings, `requires_env` entries marked `secret`/`password`) | ✅ Passthrough vars bypass the blocklist |
 | **terminal** (Docker) | No host env vars by default | ✅ Passthrough vars + `docker_forward_env` forwarded via `-e` |
 | **terminal** (SSH) | No host env vars by default | ✅ Passthrough vars forwarded via `SendEnv`; the remote `sshd_config` needs a matching `AcceptEnv` (see [SSH backend](configuration.mdx#ssh-backend)) |
-| **terminal** (Modal) | No host env/files by default | ✅ Credential files mounted; env passthrough via sync |
+| **terminal** (Modal) | No host env/files by default | ⚠️ Credential files mounted and synced; env vars are **not** forwarded |
 | **MCP** | Blocks everything except safe system vars + explicitly configured `env` | ❌ Not affected by passthrough (use MCP `env` config instead) |
 
 ### Security Considerations
@@ -996,7 +996,15 @@ Only these variables are passed through from the host to MCP stdio subprocesses:
 PATH, HOME, USER, LANG, LC_ALL, TERM, SHELL, TMPDIR
 ```
 
-Plus any `XDG_*` variables. All other environment variables (API keys, tokens, secrets) are **stripped**.
+Plus any `XDG_*` variables, and these non-secret variables Hermes adds or keeps:
+
+| Variable | Why |
+|---|---|
+| `HERMES_HOME` | Set to the active profile's home, so a Hermes-aware server reads the right profile |
+| `HERMES_KANBAN_DB`, `HERMES_KANBAN_BOARD` | Kept when set, so a Kanban worker's servers use its board |
+| Windows only: `SYSTEMROOT`, `WINDIR`, `COMSPEC`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`, `PROGRAMFILES` (and the `(X86)`/`W6432` forms), `COMMONPROGRAMFILES` (same forms), `ALLUSERSPROFILE`, `PUBLIC`, `HOMEDRIVE`, `HOMEPATH`, `SYSTEMDRIVE`, `USERNAME`, `USERDOMAIN`, `COMPUTERNAME`, `OS`, `PROCESSOR_ARCHITECTURE`, `NUMBER_OF_PROCESSORS`, `NODEFAULTCURRENTDIRECTORYINEXEPATH` | Process and location variables launcher-style servers need; matched case-insensitively |
+
+All other environment variables (API keys, tokens, secrets) are **stripped**.
 
 Variables supplied by an [external secret source](secrets/index.md) (Bitwarden, 1Password, a command helper) are also passed, except Hermes-managed credentials: model-provider keys, tool keys Hermes uses itself, and bot, gateway and relay tokens. That covers every name Hermes reads such a credential by: the numbered rotation keys (`DEEPSEEK_API_KEY_2`), any variable a [credential pool](features/credential-pools.md) entry points at (`source: env:MY_KEY`), any variable the agent's `config.yaml` names as a provider key (`key_env` / `api_key_env` on `model`, `custom_providers`, `providers`, `auxiliary` or fallback entries, or a credential field such as `api_key` written as `${VAR}` / `${env:VAR}`), any variable a remote MCP server's `headers` reference as `${VAR}` or `${env:VAR}`, and the agent-suffixed form the active agent uses (`TELEGRAM_BOT_TOKEN_<PROFILE>`). Those are stripped wherever they are stored. If a server needs one, declare it in that server's `env` (for example `OPENAI_API_KEY: "${OPENAI_API_KEY}"`).
 
@@ -1042,7 +1050,7 @@ See [Website Blocklist](./configuration.mdx#website-blocklist) in the configurat
 
 ### SSRF Protection
 
-All URL-capable tools (web search, web extract, vision, browser) validate URLs before fetching them to prevent Server-Side Request Forgery (SSRF) attacks. Blocked addresses include:
+All URL-capable tools (web extract, vision, browser) validate URLs before fetching them to prevent Server-Side Request Forgery (SSRF) attacks. Blocked addresses include:
 
 - **Private networks** (RFC 1918): `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
 - **Loopback**: `127.0.0.0/8`, `::1`

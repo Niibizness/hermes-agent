@@ -170,7 +170,7 @@ class Linter:
         inproc = LINTERS_INPROC.get(ext)
         if inproc is not None:
             if content is None:
-                read_result = self.shell.run(f"cat {self.shell.quote(path)} 2>/dev/null")
+                read_result = self.shell.run(f"cat {self.shell.quote_operand(path)} 2>/dev/null")
                 if read_result.exit_code != 0:
                     return LintResult(skipped=True, message=f"Failed to read {path} for lint")
                 content = read_result.stdout or ""
@@ -205,7 +205,7 @@ class Linter:
             if not self.shell.has_command(base_cmd):
                 return LintResult(skipped=True, message=f"{base_cmd} not available")
             # Native Windows binaries need C:/... not MSYS /c/... (→ phantom ENOENT).
-            result = self.shell.run(linter_cmd.replace("{file}", self.shell.quote_native(path)), timeout=30)
+            result = self.shell.run(linter_cmd.replace("{file}", self.shell.quote_native_operand(path)), timeout=30)
         if result.exit_code != 0 and _looks_like_linter_unusable(base_cmd, result.stdout):
             cleaned = strip_ansi(result.stdout).strip()
             # Collapse to one line — the npx banner is multi-line ASCII art.

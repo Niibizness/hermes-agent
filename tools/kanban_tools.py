@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import time
+from urllib.parse import urljoin, urlparse
 from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Optional
 
@@ -19,6 +20,7 @@ from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
 from tools.registry import no_cache_check_fn, registry, tool_error
+from utils.url_safety import create_ssrf_safe_client, is_safe_url
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
@@ -1039,10 +1041,9 @@ def _download_url_with_cap(url: str, max_bytes: int) -> tuple[bytes, Optional[st
     Every hop is SSRF-checked (redirects followed manually) so a model-controlled URL, or a
     public host 302ing, cannot reach loopback/private/cloud-metadata ranges. ``ValueError``
     for bad scheme, blocked target, too many redirects, or a body over the cap (checked
-    while streaming, so nothing oversize is buffered)."""
-    from urllib.parse import urljoin, urlparse
-    import httpx
-    from utils.url_safety import is_safe_url
+    while streaming, so nothing oversize is buffered). The fetch dials through the SSRF-safe client,
+    which re-validates the address it actually connects to: a host that resolved public for the
+    preflight and private at connect time (DNS rebinding) is refused, not fetched."""
     current_url = url
     for _ in range(_MAX_ATTACH_URL_REDIRECTS + 1):
         scheme = (urlparse(current_url).scheme or "").lower()
@@ -1053,8 +1054,8 @@ def _download_url_with_cap(url: str, max_bytes: int) -> tuple[bytes, Optional[st
                 f"URL blocked by SSRF protection (private/internal address): {current_url}")
         chunks: list[bytes] = []
         total = 0
-        with httpx.stream("GET", current_url, headers={"User-Agent": "hermes-kanban/attach"},
-                          timeout=30, follow_redirects=False) as resp:
+        with create_ssrf_safe_client(timeout=30, follow_redirects=False) as client, client.stream(
+                "GET", current_url, headers={"User-Agent": "hermes-kanban/attach"}) as resp:
             if resp.is_redirect:
                 location = resp.headers.get("location")
                 if not location:

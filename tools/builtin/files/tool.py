@@ -155,10 +155,11 @@ def _current_version_for_ops(
 
 def _file_ops_uses_host_paths(file_ops) -> bool:
     """True when *file_ops* targets the host filesystem (only then may we stat paths
-    or rewrite V4A headers to host-absolute paths; sandboxes have their own namespace)."""
+    or rewrite V4A headers to host-absolute paths; sandboxes have their own namespace).
+    Operations with no environment are not known to be the host's, so they never are."""
     env = getattr(file_ops, "env", None)
     if env is None:
-        return True
+        return False
     from terminal_backends.environment import env_uses_host_filesystem
 
     return env_uses_host_filesystem(env)
@@ -304,6 +305,16 @@ def _create_terminal_env_for_file_ops(raw_task_id: str, task_id: str):
     config = _get_env_config()
     overrides = resolve_task_overrides(raw_task_id)
     env_type = task_env_type(config, overrides)
+    # Same fail-closed requirement probe the terminal tool runs (registry check_fn=
+    # check_terminal_requirements): file tools must refuse with the backend's reason rather than
+    # rely on constructors alone (an unreachable SSH host only fails at first command otherwise).
+    from terminal_backends.backends import (
+        _REQUIREMENT_CHECKERS, _check_plugin_requirements, terminal_backend_unavailable_reason)
+    checker = _REQUIREMENT_CHECKERS.get(env_type, _check_plugin_requirements)
+    if not checker({**config, "env_type": env_type}):
+        from terminal_backends.environment import EnvironmentConnectionError
+        raise EnvironmentConnectionError(
+            terminal_backend_unavailable_reason() or f"the {env_type!r} backend is not available")
     try:
         recorded_cwd = tool_session_cwd(raw_task_id)
     except Exception:

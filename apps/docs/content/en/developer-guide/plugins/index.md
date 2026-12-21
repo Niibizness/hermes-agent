@@ -2984,7 +2984,9 @@ gateway (`reload-plugins` control-socket verb), `plugins.manage install/toggle/u
 
 A CLI install also asks the running dashboard / Desktop backend to load the plugin for the requested
 agent. This activation POST accepts the backend's existing process credential even when dashboard
-login is required. That credential does not authorize other gated endpoints. Browser requests still
+login is required, but only on a direct loopback connection (no proxy or forwarding headers), so a
+backend bound to one specific LAN address loads the plugin at its next restart instead. That
+credential does not authorize other gated endpoints. Browser requests still
 use dashboard login, and activation still validates the plugin name and agent home.
 
 If the backend activation request fails, the activation result includes `backend_error` and the CLI

@@ -32,6 +32,7 @@ from hermes_cli.config_providers import (
 )
 from hermes_cli.web_models import ConfigUpdate, EnvVarUpdate, EnvVarDelete, EnvVarReveal, CustomEndpointUpdate
 from typing import Any, Dict, List, Optional, Tuple
+from utils.url_safety import is_always_blocked_url
 
 _log = logging.getLogger("hermes_cli.web_server")
 config_router = APIRouter()
@@ -1173,6 +1174,10 @@ async def _probe_openai_compatible_models(base_url: str, headers: Optional[dict]
     base = base_url.rstrip("/")
     alternate = base[:-3].rstrip("/") if base.lower().endswith("/v1") else base + "/v1"
     resolved, resp = base, None
+    # Loopback and LAN stay probeable (local model servers are what this endpoint is for), but a
+    # caller-typed URL never reaches the cloud-metadata floor.
+    if is_always_blocked_url(base + "/models"):
+        return resolved, resp
     async with _endpoint_probe_client(base, 8.0) as client:
         for candidate in (base, alternate):
             try:
@@ -1231,10 +1236,13 @@ def _endpoint_probe_client(url: str, timeout: float):
     """httpx client for a user-entered endpoint probe. Local endpoints (loopback, LAN, Tailscale)
     ignore ``HTTP(S)_PROXY``: httpx honours the env/system proxy but not its bypass list, so a
     system proxy (Clash on Windows, corporate) answered the ``127.0.0.1`` probe with its own error
-    page and the GUI reported "advertised no models" while the CLI saw the model (#63472)."""
+    page and the GUI reported "advertised no models" while the CLI saw the model (#63472).
+    Redirects are never followed: a probed host cannot bounce the request (and the key sent with it)
+    to another address."""
     import httpx
     from agent.model_metadata import is_local_endpoint
-    return httpx.AsyncClient(timeout=httpx.Timeout(timeout), trust_env=not is_local_endpoint(url))
+    return httpx.AsyncClient(timeout=httpx.Timeout(timeout), trust_env=not is_local_endpoint(url),
+                             follow_redirects=False)
 
 
 @router.post("/api/providers/validate")

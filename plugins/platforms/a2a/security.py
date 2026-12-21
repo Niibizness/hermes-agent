@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -185,15 +186,63 @@ def other_user_refusal(client: Any, server: Any) -> Optional[str]:
     No-token mode trusts the loopback interface, which every account on the host can reach. On
     Linux the connection's owner is read from ``/proc/net/tcp*``; only the gateway's own user and
     root (which already holds that user's authority; WSL's localhost relay and docker-proxy run as
-    root) pass, and an owner that cannot be found is refused. macOS and Windows expose no
-    unprivileged owner lookup, so nothing changes there."""
-    if sys.platform != "linux":
-        return None
-    uid = loopback_peer_uid((client[0], client[1]), (server[0], server[1]))
-    if uid in (os.getuid(), 0):  # windows-footgun: ok — Linux-only branch
+    root) pass, and an owner that cannot be found is refused. Elsewhere the client socket's owning
+    process is looked up through psutil and must run as the gateway's own user; a caller that
+    cannot be tied to it is refused the same way."""
+    if sys.platform == "linux":
+        uid = loopback_peer_uid((client[0], client[1]), (server[0], server[1]))
+        same_user = uid in (os.getuid(), 0)  # windows-footgun: ok — Linux-only branch
+    else:
+        same_user = _loopback_peer_is_own_user((client[0], client[1]), (server[0], server[1]))
+    if same_user:
         return None
     return ("caller runs as another OS user (no A2A token configured); "
             "configure A2A_BEARER_TOKEN or A2A_PEER_TOKENS to accept it")
+
+
+def _endpoint(address: Any) -> Optional[tuple[Any, int]]:
+    """``(ip, port)`` with IPv4-mapped IPv6 unwrapped, so a dual-stack row matches its IPv4 peer."""
+    try:
+        ip = ipaddress.ip_address(address[0])
+        return getattr(ip, "ipv4_mapped", None) or ip, int(address[1])
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def _loopback_peer_is_own_user(client: tuple[str, int], server: tuple[str, int]) -> bool:
+    """True when the client end of the loopback connection *client* -> *server* belongs to a
+    process running as this process's user (Windows, macOS). The system-wide table needs no
+    privilege on Windows; macOS refuses it to non-root, where only this user's own processes'
+    sockets are visible — so finding the socket there is itself the proof of ownership."""
+    import psutil
+
+    wanted = (_endpoint(client), _endpoint(server))
+
+    def is_client_end(conn) -> bool:
+        return bool(conn.laddr and conn.raddr) and (_endpoint(conn.laddr), _endpoint(conn.raddr)) == wanted
+
+    me = psutil.Process().username()
+    try:
+        conns = psutil.net_connections(kind="tcp")
+    except psutil.AccessDenied:
+        return any(is_client_end(conn) for conn in _own_user_connections(psutil, me))
+    pid = next((conn.pid for conn in conns if conn.pid and is_client_end(conn)), None)
+    if pid is None:
+        return False
+    try:
+        return psutil.Process(pid).username() == me
+    except psutil.Error:  # another account's process is unreadable: refuse
+        return False
+
+
+def _own_user_connections(psutil: Any, me: str):
+    """TCP connections of every process running as *me* (the per-process form needs no root)."""
+    for proc in psutil.process_iter():
+        try:
+            if proc.username() == me:
+                yield from proc.net_connections(kind="tcp")
+        except psutil.Error:
+            continue
 
 
 def localhost_only() -> bool:

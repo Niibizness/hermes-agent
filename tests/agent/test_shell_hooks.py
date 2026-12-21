@@ -794,3 +794,26 @@ def test_real_tool_hooks_receive_only_the_owning_workers_identity(tmp_path, monk
             payload = json.loads(capture.read_text())
             assert payload["hook_event_name"] == "post_tool_call"
             assert payload["extra"]["kanban_task_id"] == expected
+
+
+def test_single_profile_hook_child_gets_scrubbed_env(monkeypatch):
+    """A hook lives in config and plugins can ship them, so the child env is always scrubbed:
+    a provider key present in the process env never reaches the hook script."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-hoo...-see")
+    captured = {}
+
+    class _FakeProc:
+        def __init__(self, argv, **kw):
+            captured["env"] = kw.get("env")
+            self.returncode = 0
+            self.pid = 4242
+
+        def communicate(self, input=None, timeout=None):
+            return ('{"action": "allow"}', "")
+
+    from agent.shell_hooks import spawn
+    monkeypatch.setattr(spawn.subprocess, "Popen", _FakeProc)
+    spec = shell_hooks.ShellHookSpec(event="pre_tool_call", command="echo ok")
+    spawn.spawn_hook(spec, "{}")
+    env = captured.get("env") or {}
+    assert "OPENAI_API_KEY" not in env

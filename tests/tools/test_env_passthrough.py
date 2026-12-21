@@ -99,6 +99,20 @@ class TestConfigPassthrough:
         assert not is_env_passthrough("UNRELATED_VAR")
 
 
+    def test_removing_a_name_from_config_takes_effect_without_restart(self, tmp_path, monkeypatch):
+        """The allowlist is cached, but an edited config.yaml must not keep forwarding a removed name."""
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text(yaml.safe_dump({"terminal": {"env_passthrough": ["DROPPED_TOKEN"]}}), encoding="utf-8")
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        assert is_env_passthrough("DROPPED_TOKEN")
+
+        config_path.write_text(yaml.safe_dump({"terminal": {"env_passthrough": ["KEPT_NAME_LONGER"]}}),
+                               encoding="utf-8")
+        st = config_path.stat()
+        os.utime(config_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))  # never the same tick
+        assert not is_env_passthrough("DROPPED_TOKEN")
+        assert is_env_passthrough("KEPT_NAME_LONGER")
+
     def test_union_of_skill_and_config(self, tmp_path, monkeypatch):
         config = {"terminal": {"env_passthrough": ["CONFIG_KEY"]}}
         config_path = tmp_path / "config.yaml"

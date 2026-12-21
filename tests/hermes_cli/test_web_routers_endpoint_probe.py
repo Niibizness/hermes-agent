@@ -219,3 +219,29 @@ def test_custom_endpoint_probe_passes_on_a_json_models_reply(monkeypatch):
     assert data["ok"] is True and data["reachable"] is True
     assert data["models"] == ["gpt-4o", "gpt-4o-mini"]
     assert data["message"] == ""
+
+
+@pytest.mark.parametrize("route", ["/api/providers/validate", "/api/providers/custom-endpoints/validate"])
+@pytest.mark.parametrize("url", ["http://169.254.169.254/latest", "http://metadata.google.internal"])
+def test_probe_never_reaches_the_cloud_metadata_floor(route, url, monkeypatch):
+    """A caller-typed base URL pointing at cloud metadata is refused before any request; loopback
+    probes (local model servers) keep working, as the tests above show."""
+    import hermes_cli.web_routers.config_env as mod
+    from hermes_cli.web_models import CustomEndpointUpdate, EnvVarUpdate
+
+    opened = []
+    monkeypatch.setattr(mod, "_endpoint_probe_client", lambda url, timeout: opened.append(url))
+    monkeypatch.setattr(mod, "_require_token", lambda request: None)
+    if route == "/api/providers/validate":
+        data = asyncio.run(mod.validate_provider_credential(
+            EnvVarUpdate(key="OPENAI_BASE_URL", value=url, api_key="k"), request=None))
+    else:
+        data = asyncio.run(mod.validate_custom_endpoint(
+            CustomEndpointUpdate(id="", name="m", base_url=url, api_key="k", model="")))
+    assert opened == [] and data["ok"] is False and data["reachable"] is False
+
+
+def test_probe_client_never_follows_redirects():
+    from hermes_cli.web_routers.config_env import _endpoint_probe_client
+
+    assert _endpoint_probe_client("https://api.example.com/v1", 1.0).follow_redirects is False

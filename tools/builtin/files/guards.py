@@ -12,6 +12,7 @@ whole-file overwrite of content this task never saw or that changed since.
 
 import fnmatch
 import os
+import re
 import unicodedata
 from pathlib import Path
 
@@ -116,6 +117,18 @@ def _same_existing_file(path: str, other: str) -> bool:
         return False
 
 
+def _without_stream(path: str) -> str:
+    """``path`` with any NTFS stream suffix (``name:stream`` / ``name::$DATA``) cut from each component.
+
+    Windows opens ``AGENTS.md::$DATA`` as ``AGENTS.md``, so a basename/extension/deny gate that compares
+    the raw spelling misses it. Only the gates' COMPARISON key is stripped, which can add matches and never
+    removes one; the leading drive (``C:``) is kept."""
+    drive, rest = (path[:2], path[2:]) if len(path) >= 2 and path[1] == ":" and path[0].isalpha() else ("", path)
+    if ":" not in rest:
+        return path
+    return drive + "".join(part.split(":", 1)[0] for part in re.split(r"([\\/])", rest))
+
+
 def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None:
     """Return an error message if the path targets a sensitive system location."""
     # NT/device-namespace guard on the RAW string, BEFORE the task-base join:
@@ -138,7 +151,7 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
     if any(is_pseudo_filesystem_write_path(c) for c in candidates):
         return (f"Refusing to write to device or kernel pseudo-filesystem path: {filepath}\n"
                 "Use the terminal tool if you need to write to a device or kernel file.")
-    keys = [deny_key(c) for c in candidates]
+    keys = [deny_key(k) for c in candidates for k in dict.fromkeys((c, _without_stream(c)))]
     if any(k.startswith(_SENSITIVE_PATH_PREFIXES) or k in _SENSITIVE_EXACT_PATHS for k in keys):
         return (
             f"Refusing to write to sensitive system path: {filepath}\n"
@@ -240,7 +253,7 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
     # Basenames and operator patterns gate EVERYWHERE, the Hermes home included:
     # the live SOUL.md / AGENTS.md and cron ``scripts/`` there steer the agent and
     # no other file-tool guard covers them (#92146).
-    for candidate in (normalized, resolved):
+    for candidate in dict.fromkeys((normalized, resolved, _without_stream(normalized), _without_stream(resolved))):
         base = os.path.basename(candidate)
         # Folded keys only ADD matches: the lowercase pair stays, since a glob's ``?`` or ``[ß]`` matches the
         # one-char ``ß`` but not its folded ``ss``.
@@ -258,7 +271,7 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
         if resolved == real_home or resolved.startswith(real_home + os.sep):
             return None
 
-    for candidate in (normalized, resolved):
+    for candidate in (_without_stream(normalized), _without_stream(resolved)):
         # Project-local .hermes config dirs (<repo>/.hermes/config.yaml) steer
         # behavior too. Only the IMMEDIATE parent counts — matching any ancestor
         # would gate every write inside a checkout living under ~/.hermes.
@@ -534,8 +547,9 @@ def _check_binary_document_write(filepath: str, task_id: str = "default") -> str
     write_file/patch. A plain-text write can never produce a valid OOXML/OLE/ODF container, so that write
     silently destroys the document (port of nearai/ironclaw#7109).
     """
-    ext = os.path.splitext(filepath)[1].lower()
-    if has_opaque_document_extension(filepath):
+    named = _without_stream(filepath)
+    ext = os.path.splitext(named)[1].lower()
+    if has_opaque_document_extension(named):
         return (
             f"Refusing to write plain text to binary document '{filepath}' ({ext}). "
             "A text write cannot produce a valid document container and would "
@@ -546,7 +560,7 @@ def _check_binary_document_write(filepath: str, task_id: str = "default") -> str
     # A -wal/-shm/-journal path is never a legitimate text target, even when
     # no sidecar exists yet: a checkpointed db has none on disk, and a garbage
     # WAL dropped next to a live database is picked up on the next open.
-    if is_sqlite_sidecar(filepath):
+    if is_sqlite_sidecar(named):
         return (
             f"Refusing to write plain text to binary SQLite sidecar '{filepath}' ({ext}). "
             "A -wal/-shm/-journal file holds raw database pages that SQLite "

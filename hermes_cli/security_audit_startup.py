@@ -130,7 +130,7 @@ def _network_listener_without_auth(config: Optional[dict]) -> list[str]:
     if not (isinstance(api, dict) and api.get("enabled")):
         return []
     extra = api.get("extra") or {}
-    host = extra.get("host") or os.environ.get("API_SERVER_HOST", "127.0.0.1")
+    host = extra.get("host") or os.environ.get("API_SERVER_HOST") or "127.0.0.1"
     key = extra.get("key") or os.environ.get("API_SERVER_KEY", "")
     if not is_network_accessible(str(host)) or str(key).strip():
         return []

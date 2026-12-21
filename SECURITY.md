@@ -228,7 +228,9 @@ authorization model, but the rules below apply uniformly.
    break-glass operator decision (§3.2).** The dashboard and other
    plugin HTTP servers default to loopback; exposing them via
    `--host 0.0.0.0` or equivalent makes public-exposure hardening
-   (§4) the operator's responsibility.
+   (§4) the operator's responsibility. The dashboard still requires an
+   auth provider (password or OAuth) on a non-loopback bind; the old
+   `--insecure` flag is accepted but no longer disables that.
 
 ---
 
@@ -289,8 +291,9 @@ private-disclosure channel and don't receive advisories.
   profile's files is not a vulnerability. Separate users need separate
   OS users or containers (§2.2).
 - **Documented break-glass settings.** Operator-selected trade-offs
-  that explicitly disable protections: `--insecure` and equivalent
-  flags on the dashboard or other components, disabled approvals,
+  that explicitly disable protections: flags or settings that turn off
+  a component's protection (the dashboard's `--insecure` is now a no-op
+  and no longer one of them), disabled approvals,
   local backend in production, development profiles that bypass
   hermes-home security, and similar. Reports against those
   configurations are not vulnerabilities — that's the flag's job.

@@ -270,7 +270,7 @@ When you call `ctx.register_platform()`, the following integration points are ha
 | `hermes tools` / `hermes skills` | Plugin platforms in per-platform config |
 | Token lock (multi-agent) | Call `self._acquire_platform_lock()` in `connect()` and `self._release_platform_lock()` in `disconnect()` (see [Token Locks](#token-locks)) |
 | Orphaned config warning | Descriptive log when plugin is missing |
-| Service-event authorization | `trusted_inbound=True` skips user allowlists/pairing (see below) |
+| Service-event authorization | `trusted_inbound=True` skips user allowlists/pairing once the operator confirms it (see below) |
 | Display defaults | `display_tier` picks the built-in tool-progress/streaming tier |
 | Agent clone credential strip | `shared_env_prefixes` keeps tool-shared keys when the adapter is not in use |
 
@@ -282,7 +282,7 @@ is the reference consumer.
 
 | Field | Type / default | Effect |
 |---|---|---|
-| `trusted_inbound` | `bool = False` | Every inbound event comes from the service the adapter authenticated to with its own credential; there is no human sender. The gateway's user allowlists and DM pairing do not apply to this platform. Home Assistant's event bus is the consumer. **Never set it for a chat platform** — it would let anyone who can message the bot drive the agent. |
+| `trusted_inbound` | `bool = False` | Every inbound event comes from the service the adapter authenticated to with its own credential; there is no human sender. The gateway's user allowlists and DM pairing stop applying to this platform once the operator confirms the claim with `platforms.<name>.trusted_inbound: true` in `config.yaml`; until then its events face the ordinary default-deny and the gateway logs a warning naming the key. Home Assistant's event bus is the consumer. **Never set it for a chat platform** — it would let anyone who can message the bot drive the agent. |
 | `display_tier` | `str = ''` | One of `'high'`, `'medium'`, `'low'`, `'minimal'`: the built-in per-platform display defaults tier (tool progress, streaming, interim messages) used when the user has no `display.platforms.<name>` override. Empty keeps the generic plugin default. Home Assistant uses `'minimal'`. |
 | `shared_env_prefixes` | `tuple[str, ...] = ()` | Env prefixes the platform shares with a non-channel capability, such as the same plugin's tools (Home Assistant: `('HASS_',)`). [Agent clones](../user-guide/profiles.md) strip keys under these prefixes only when the source agent actually runs the adapter, so an agent that only uses the tools keeps its credentials. |
 | `credential_exclusive` | `bool = True` | `False` when the credential is not a single-owner bot identity, so every agent may hold the same value (a push-relay install key, where each agent's adapter delivers on its own). A multiplexed gateway then never parks a second agent's adapter over it, and `hermes profile list`, `hermes profile create --clone-channels`, `hermes gateway migrate --multiplex`, `hermes doctor` and `hermes gateway status` report no shared credential for the platform. Leave it `True` for any chat bot token. |

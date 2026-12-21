@@ -433,3 +433,16 @@ def test_read_file_on_fifo_errors_without_blocking(tmp_path, monkeypatch):
     os.mkfifo(fifo)
     res = _j(read_file_tool(str(fifo), task_id="tfifo"))
     assert res.get("success") is False and "block" in res.get("note", "").lower()
+
+
+def test_dash_named_path_is_read_as_a_file_not_an_option(tmp_path, monkeypatch):
+    """A model-supplied ``-n`` must reach cat/sed/head as a file name, never as their option."""
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "0")
+    (tmp_path / "-n").write_bytes(b"alpha\nbeta\n")
+    ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path))
+    r = ops.read_file("-n")
+    assert r.error is None, r.error
+    assert r.content == "1|alpha\n2|beta"
+    raw = ops.read_file_raw("-n")
+    assert raw.error is None and raw.content == "alpha\nbeta\n"
+    assert ops.read_file("-e1p").error  # no such file: never sed's ``-e 1p`` script

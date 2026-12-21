@@ -198,3 +198,16 @@ def test_backend_failure_is_visible_independently_of_gateway_reload(
     if not gateway_reloaded:
         assert "hermes gateway restart" in hint
     assert token not in str(result) + hint + caplog.text
+
+
+@pytest.mark.parametrize("peer, extra_headers", [
+    (("203.0.113.5", 50000), {}),  # a remote caller holding a leaked process credential
+    (("127.0.0.1", 50000), {"X-Forwarded-For": "203.0.113.5"}),  # the same, through a local proxy
+])
+def test_gated_mode_refuses_the_process_credential_from_off_the_machine(backend, peer, extra_headers):
+    _client, root, _secondary, token = backend
+    with TestClient(web_server.app, base_url="http://127.0.0.1:9231", client=peer) as remote:
+        response = remote.post(ACTIVATE, json={"name": "activation-probe", "home": str(root)},
+                               headers={"X-Hermes-Session-Token": token, **extra_headers})
+    assert response.status_code == 401
+    assert not (root / "activation-marker").exists()

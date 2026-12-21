@@ -345,7 +345,7 @@ def run_whatsapp_cloud_setup() -> int:
         "               hub.challenge=hello'", "",
         "       Expected: HTTP 200 with body 'hello'.",
         "       Also try: curl https://YOUR-TUNNEL.trycloudflare.com/health",
-        "       (should return JSON with verify_token_configured: true).", "",
+        "       (should return JSON with status: ok).", "",
         "    5. Configure Meta to point at your tunnel:",
         "         App Dashboard → WhatsApp → Configuration → Edit webhook",
         "         Callback URL: <tunnel-url>/whatsapp/webhook",

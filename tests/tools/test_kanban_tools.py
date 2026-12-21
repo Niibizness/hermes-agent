@@ -1432,33 +1432,6 @@ def _fake_public_dns(monkeypatch, mapping):
     monkeypatch.setattr(url_safety.socket, "getaddrinfo", fake_getaddrinfo)
 
 
-class _FakeStreamResponse:
-    def __init__(self, *, status_code=200, headers=None, body=b""):
-        self.status_code = status_code
-        self.headers = headers or {}
-        self._body = body
-
-    @property
-    def is_redirect(self):
-        return 300 <= self.status_code < 400 and "location" in {
-            k.lower() for k in self.headers
-        }
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise RuntimeError(f"HTTP {self.status_code}")
-
-    def iter_bytes(self, chunk_size):
-        for i in range(0, len(self._body), chunk_size):
-            yield self._body[i:i + chunk_size]
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-
 def test_attach_url_happy_path_public_host(worker_env, default_url_guard, monkeypatch):
     """A public URL passes the guard and the bytes are stored (mocked fetch)."""
     from pathlib import Path
@@ -1473,15 +1446,12 @@ def test_attach_url_happy_path_public_host(worker_env, default_url_guard, monkey
 
     payload = b"public fetch body"
 
-    def fake_stream(method, url, **kwargs):
-        assert url == "http://files.example.com/docs/spec.pdf"
-        return _FakeStreamResponse(
-            status_code=200,
-            headers={"content-type": "application/pdf; charset=binary"},
-            body=payload,
-        )
+    def handler(request):
+        assert str(request.url) == "http://files.example.com/docs/spec.pdf"
+        return httpx.Response(200, headers={"content-type": "application/pdf; charset=binary"}, content=payload)
 
-    monkeypatch.setattr(httpx, "stream", fake_stream)
+    monkeypatch.setattr(kt, "create_ssrf_safe_client",
+                        lambda **kw: httpx.Client(transport=httpx.MockTransport(handler), **kw))
 
     out = kt._handle_attach_url({"url": "http://files.example.com/docs/spec.pdf"})
     d = json.loads(out)
@@ -1496,6 +1466,29 @@ def test_attach_url_happy_path_public_host(worker_env, default_url_guard, monkey
         assert Path(atts[0].stored_path).read_bytes() == payload
     finally:
         conn.close()
+
+
+def test_attach_url_refuses_a_host_that_rebinds_to_loopback_after_the_preflight(
+        worker_env, default_url_guard, monkeypatch):
+    """The preflight sees a public address; the connect-time lookup returns 127.0.0.1. The guarded
+    client must refuse at connect, so no socket to loopback is ever opened."""
+    import socket as _socket
+
+    from utils import url_safety
+
+    answers = iter(["93.184.216.34"])
+    dialed = []
+
+    def flipping_getaddrinfo(host, *args, **kwargs):
+        ip = next(answers, "127.0.0.1")
+        dialed.append(ip)
+        return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", (ip, 0))]
+
+    monkeypatch.setattr(url_safety.socket, "getaddrinfo", flipping_getaddrinfo)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    _assert_attach_url_blocked(worker_env, "http://rebind.example.com/payload")
+    assert dialed[0] == "93.184.216.34" and "127.0.0.1" in dialed[1:], dialed
 
 
 @pytest.mark.parametrize("case", ["same-dir", "other-dir", "other-dir-same-profile", "omitted"])

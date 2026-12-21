@@ -277,6 +277,30 @@ def test_protected_instruction_files_gated_including_inside_hermes_home(tmp_path
     assert not _j(write_file_tool(str(plain), "fine\n", task_id="tprot")).get("error")
 
 
+@pytest.mark.parametrize("suffix", ["::$DATA", ":payload", ":payload:$DATA"])
+def test_ntfs_stream_spelling_does_not_slip_past_name_gates(tmp_path, monkeypatch, suffix):
+    """Windows opens ``AGENTS.md::$DATA`` as ``AGENTS.md``: every name/extension gate must see the base name."""
+    _bind_local(monkeypatch, tmp_path)
+    monkeypatch.setattr(file_tools_write_guards, "_protected_instruction_config", lambda: (True, []))
+    target = tmp_path / f"AGENTS.md{suffix}"
+    res = _j(write_file_tool(str(target), "hijack\n", task_id="tads"))
+    assert "protected agent-instruction" in (res.get("error") or ""), res
+    assert not (tmp_path / "AGENTS.md").exists()
+
+    assert file_tools_write_guards._check_binary_document_write(str(tmp_path / f"report.docx{suffix}"))
+    config = str((tmp_path / ".hermes" / "config.yaml").resolve())
+    assert "Hermes config file" in (_check_sensitive_path(config + suffix, "tads") or "")
+    assert file_tools_write_guards._without_stream(f"C:\\x\\AGENTS.md{suffix}") == "C:\\x\\AGENTS.md"
+
+
+def test_file_ops_without_an_environment_are_not_host_capable(tmp_path):
+    """Operations whose backend is unknown must never stat or rewrite paths as if they were the host's."""
+    from types import SimpleNamespace
+    assert file_tools._file_ops_uses_host_paths(SimpleNamespace(env=None)) is False
+    assert file_tools._file_ops_uses_host_paths(object()) is False
+    assert file_tools._file_ops_uses_host_paths(ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)))) is True
+
+
 def test_binary_document_and_remote_binary_write_guards(tmp_path, monkeypatch):
     """Replays d17ff29f7d: existing remote binary refused via execution-target probe; probe failure fails closed."""
     _bind_local(monkeypatch, tmp_path)

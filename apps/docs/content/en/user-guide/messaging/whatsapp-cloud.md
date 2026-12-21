@@ -164,7 +164,8 @@ VERIFY="<your verify token>"
 # Should print HTTP 200 with body "hello"
 curl -i "$TUNNEL/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=$VERIFY&hub.challenge=hello"
 
-# Health endpoint — should show verify_token_configured: true and app_secret_configured: true
+# Health endpoint — should return {"status": "ok", ...}. It does not report which
+# credentials are configured; a missing app secret is logged when the first POST is refused.
 curl "$TUNNEL/health"
 ```
 
@@ -289,12 +290,8 @@ Hermes TTS produces MP3. Two paths:
   - Linux: package manager
 - **Without ffmpeg** — outbound TTS arrives as an MP3 audio attachment. Plays fine, just doesn't look like a voice note. A one-time warning fires in the gateway log so you know.
 
-You can check whether the gateway found ffmpeg via the health endpoint:
-
-```bash
-curl http://localhost:8090/health
-# look for "ffmpeg_present": true
-```
+To check for ffmpeg, run `ffmpeg -version` as the user the gateway runs as, or look for that
+warning in the gateway log (`hermes logs`) after the first voice reply.
 
 ---
 

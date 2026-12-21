@@ -287,6 +287,13 @@ def _url_hostname(url: str, *, percent_decode: bool = False) -> str:
     host = urlsplit(url.strip(_URL_EDGE_WHITESPACE)).hostname or ""
     if percent_decode:
         host = unquote(host)
+    return idna_hostname(host)
+
+
+def idna_hostname(host: Optional[str]) -> str:
+    """*host* as a client dials it: IDNA-encoded (``bücher.de`` → ``xn--bcher-kva.de``, fullwidth
+    dots → ``.``), lowercased, trailing dot dropped."""
+    host = host or ""
     try:
         host = host.encode("idna").decode("ascii")
     except UnicodeError:

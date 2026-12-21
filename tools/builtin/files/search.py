@@ -1165,7 +1165,7 @@ class Searcher:
         if fetch_limit <= 0 or not has_find:
             return [], None
 
-        escaped_path = self.shell.quote(path)
+        escaped_path = self.shell.quote_operand(path)
         escaped_pattern = self.shell.quote(pattern)
         q_roots = [escaped_path]
         hidden_prune = self._hidden_prune_expr(q_roots)
@@ -1585,7 +1585,7 @@ class Searcher:
         (#18473: grep's ``--exclude-dir='.*'`` would drop the root). Trade-off: find folds
         grep's exit code, so a hard grep error surfaces as an empty result."""
         grep_parts = self._grep_cmd(["grep", "-nHE"], pattern, output_mode, context)
-        q_root = self.shell.quote(path or ".")
+        q_root = self.shell.quote_operand(path or ".")
         # ``-H``: follow a symlink handed in as the OPERAND (and only the operand). Without
         # it ``find <link> -type f`` tests the link itself and hands grep nothing, so a
         # symlinked root answered a confident ``total_count: 0`` on every platform (#116270).

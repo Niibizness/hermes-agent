@@ -39,7 +39,7 @@ import shutil
 import subprocess
 import sys
 import time
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 from dataclasses import dataclass, field
 
 from html import escape as _html_escape
@@ -74,7 +74,7 @@ from gateway.approval_actor import approval_is_list_only, approval_refusal, pick
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import (
     gateway_trust_env, BasePlatformAdapter, ExecApprovalPrompt, transcode_to_ogg_opus,
-    SendResult, resolve_proxy_url, proxy_kwargs_for_aiohttp, safe_proxy_url_for_log, ssrf_redirect_guard, describe_proxy_error,
+    SendResult, resolve_proxy_url, safe_proxy_url_for_log, ssrf_redirect_guard, describe_proxy_error,
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import ThreadParticipationTracker, authorization_ready, hash_for_log
@@ -1371,41 +1371,17 @@ class MatrixAdapter(BasePlatformAdapter):
                 raise ValueError("external media is not an image")
             return data, content_type
         fname = url.rsplit("/", 1)[-1].split("?")[0] or "image.png"
-        try:
-            import aiohttp as _aiohttp
-            _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(self._proxy_url)
-            async with _aiohttp.ClientSession(**_sess_kw) as http:
-                fetch_url = url
-                for _ in range(20):
-                    async with http.get(
-                        fetch_url, timeout=_aiohttp.ClientTimeout(total=30), allow_redirects=False, **_req_kw) as resp:
-                        if resp.status in {301, 302, 303, 307, 308}:
-                            location = resp.headers.get("Location")
-                            if not location:
-                                raise ValueError("redirect missing Location")
-                            # Re-validate EVERY hop: a public URL can 302 toward loopback/metadata endpoints,
-                            # and checking only the final URL is too late (the hop already connected).
-                            fetch_url = urljoin(fetch_url, location)
-                            if not is_safe_url(fetch_url):
-                                raise ValueError("blocked unsafe redirect URL")
-                            continue
-                        resp.raise_for_status()
-                        data, ct = await _read_capped(
-                            resp, resp.content.iter_chunked(65536),
-                            getattr(resp, "content_type", None)
-                            or resp.headers.get("content-type", "application/octet-stream"))
-                        return data, ct, fname
-                raise ValueError("too many redirects")
-        except ImportError:
-            from utils.url_safety import create_ssrf_safe_async_client
-            _httpx_kw: dict = {"proxy": self._proxy_url} if self._proxy_url else {}
-            _httpx_kw["event_hooks"] = {"response": [ssrf_redirect_guard]}
-            async with create_ssrf_safe_async_client(**_httpx_kw) as http:
-                async with http.stream("GET", url, follow_redirects=True, timeout=30) as resp:
-                    resp.raise_for_status()
-                    data, ct = await _read_capped(
-                        resp, resp.aiter_bytes(), resp.headers.get("content-type", "application/octet-stream"))
-                    return data, ct, fname
+        # The SSRF-safe client re-validates the address it dials (a name that resolved public for the
+        # preflight cannot rebind to loopback for the fetch) and ``ssrf_redirect_guard`` every hop.
+        from utils.url_safety import create_ssrf_safe_async_client
+        _httpx_kw: dict = {"proxy": self._proxy_url} if self._proxy_url else {}
+        _httpx_kw["event_hooks"] = {"response": [ssrf_redirect_guard]}
+        async with create_ssrf_safe_async_client(**_httpx_kw) as http:
+            async with http.stream("GET", url, follow_redirects=True, timeout=30) as resp:
+                resp.raise_for_status()
+                data, ct = await _read_capped(
+                    resp, resp.aiter_bytes(), resp.headers.get("content-type", "application/octet-stream"))
+                return data, ct, fname
 
     async def send_image_file(
         self, chat_id: str, image_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
