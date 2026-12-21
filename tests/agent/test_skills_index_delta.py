@@ -52,7 +52,7 @@ def test_skill_installed_by_another_process_reaches_a_running_process(tmp_path, 
     code = ("import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.parent.mkdir(parents=True); "
             "p.write_text('---\\nname: terraform-ops\\ndescription: Plan infra.\\n---\\nBody.\\n')")
     subprocess.run([sys.executable, "-c", code, str(skills / "devops" / "terraform-ops" / "SKILL.md")], check=True)
-    assert "- terraform-ops: Plan infra." in pb.build_skills_system_prompt()
+    assert "- terraform-ops: Plan infra" in pb.build_skills_system_prompt()
 
 
 def test_long_lived_agent_is_told_each_skill_change_once(tmp_path, monkeypatch):
@@ -67,14 +67,14 @@ def test_long_lived_agent_is_told_each_skill_change_once(tmp_path, monkeypatch):
 
     _write_skill(skills, "terraform-ops", "Plan infra.")
     note = _turn(agent, prompt, history)
-    assert "    - terraform-ops: Plan infra." in note and "docker-ops" not in note
+    assert "    - terraform-ops: Plan infra" in note and "docker-ops" not in note
     assert _turn(agent, prompt, history) == ""
     history += [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}] * 150
     assert _turn(_agent(tmp_path), prompt, history) == ""
 
     (skills / "devops" / "docker-ops" / "SKILL.md").unlink()
     note = _turn(agent, prompt, history)
-    assert "    - terraform-ops: Plan infra." in note and note.endswith("No longer available: docker-ops]")
+    assert "    - terraform-ops: Plan infra" in note and note.endswith("No longer available: docker-ops]")
 
     (skills / "devops" / "terraform-ops" / "SKILL.md").unlink()
     _write_skill(skills, "docker-ops", "Run containers.")
@@ -107,7 +107,7 @@ def test_unchanged_skill_files_are_not_reread_each_turn_but_an_edit_is_seen(tmp_
     assert reads == []
 
     _write_skill(skills, "ops-3", "Plan infra.")  # a different size: changed even within one mtime tick
-    assert "    - ops-3: Plan infra." in pb.build_skills_system_prompt()
+    assert "- ops-3: Plan infra" in pb.build_skills_system_prompt()
     assert [r for r in reads if "ops-3" in r] and not [r for r in reads if "ops-1" in r]
 
 
@@ -121,10 +121,10 @@ def _rewrite_keeping_timestamps(path, text):
 def _assert_timestamp_preserving_rewrite_is_seen(skills):
     path = skills / "devops" / "ops-a" / "SKILL.md"
     _write_skill(skills, "ops-a", "Alpha.")
-    assert "- ops-a: Alpha." in pb.build_skills_system_prompt()
-    assert "- ops-a: Alpha." in pb.build_skills_system_prompt()  # settled digest reused (POSIX)
+    assert "- ops-a: Alpha" in pb.build_skills_system_prompt()
+    assert "- ops-a: Alpha" in pb.build_skills_system_prompt()  # settled digest reused (POSIX)
     _rewrite_keeping_timestamps(path, path.read_text(encoding="utf-8").replace("Alpha.", "Bravo."))
-    assert "- ops-a: Bravo." in pb.build_skills_system_prompt()
+    assert "- ops-a: Bravo" in pb.build_skills_system_prompt()
 
 
 @pytest.mark.platforms("windows")
@@ -146,9 +146,9 @@ def test_a_failed_skill_file_read_is_retried_on_the_next_scan(tmp_path, monkeypa
     monkeypatch.setattr(uf, "RACY_MTIME_WINDOW_NS", 0)
     real_digest, failures = uf._file_digest, ["<OSError>"]
     monkeypatch.setattr(uf, "_file_digest", lambda path: failures.pop() if failures else real_digest(path))
-    assert pb._build_skills_manifest(skills)["devops/ops-a/SKILL.md"][-1] == "<OSError>"
-    assert pb._build_skills_manifest(skills)["devops/ops-a/SKILL.md"][-1] == real_digest(
-        skills / "devops" / "ops-a" / "SKILL.md")
+    key = os.path.join("devops", "ops-a", "SKILL.md")
+    assert pb._build_skills_manifest(skills)[key][-1] == "<OSError>"
+    assert pb._build_skills_manifest(skills)[key][-1] == real_digest(skills / key)
 
 
 @pytest.mark.platforms("posix")

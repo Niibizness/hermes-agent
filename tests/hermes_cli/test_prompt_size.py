@@ -107,6 +107,8 @@ def test_skills_breakdown_attributes_demoted_category_shared_line(isolated_home)
 
     entries = _compute_skills_breakdown(skills_block)
     by_name = {entry["name"]: entry for entry in entries}
+    assert shared_line.startswith("demo [names only]")
+    assert {e["name"] for e in _compute_skills_breakdown("  " + shared_line)} == set(by_name)
     assert set(by_name) == {"alpha-skill", "beta-skill"}
 
     shared_line_bytes = len(shared_line.encode("utf-8"))

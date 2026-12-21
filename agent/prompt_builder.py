@@ -805,21 +805,12 @@ def _windows_marketing_version() -> str:
 
 
 _WINDOWS_BASH_SHELL_HINT = (
-    "Shell: on this Windows host your `terminal` tool runs commands through bash (git-bash / MSYS), NOT PowerShell or "
-    "cmd.exe. Use POSIX shell syntax (`ls`, `$HOME`, `&&`, `|`, single-quoted strings) inside terminal calls. "
-    "MSYS-style paths like `/c/Users/<user>/...` work alongside native `C:\\Users\\<user>\\...` paths. PowerShell "
-    "builtins (`Get-ChildItem`, `$env:FOO`, `Select-String`) will NOT work — use their POSIX equivalents (`ls`, "
-    "`$FOO`, `grep`). Path arguments for NATIVE Windows programs (git, rg, node, python, ...) are NOT translated: MSYS "
-    # no-tmp: ok — illustrates the MSYS path that FAILS for native Windows tools
-    "path conversion is disabled here, so `git -C /c/Users/x` or `node /tmp/a.js` fails with 'cannot change to'/'not "
-    "found' even though `cd /c/Users/x` (a bash builtin) works. Pass `C:/Users/x`-style forward-slash native paths to "
-    # no-tmp: ok — tells the model what NOT to use
-    "native tools, and prefer `$LOCALAPPDATA/Temp` (or `$TMPDIR`, which Hermes points at its own scratch dir) for scratch files a native tool must read — never a bare `/tmp`. When "
-    "answering prompts in a pty background process, use process(submit) — never process(write) with a bare trailing "
-    "newline: Enter on a Windows PTY is a carriage return, and a lone `\\n"
-    "` is not delivered as a line terminator, so the child's prompt silently never returns. When a CLI offers a "
-    "non-interactive path (flags, `--with-token`, config files, an OAuth device flow polled with curl), prefer it over "
-    "driving prompts."
+    "Shell: Git Bash/MSYS on Windows. Use POSIX syntax, avoid PowerShell and cmd. "
+    "Bash builtins accept /c/Users/x, but MSYS path conversion is off. Pass C:/Users/x to native "
+    # no-tmp: ok — warns against MSYS paths for native tools
+    "tools (git, rg, node, python). For native temp files use $TMPDIR or $LOCALAPPDATA/Temp, never /tmp. "
+    "Prefer noninteractive flags or device flows. For Windows PTY prompts use process_manage(action='submit') "
+    "for Enter (CR). A bare LF via 'write' won't submit."
 )
 
 
@@ -942,10 +933,7 @@ def _local_host_hints() -> list[str]:
         pass
     if not (sys.platform == "win32" and not is_wsl()):
         return ["\n".join(host_lines)]
-    host_lines.append(
-        "Note: on Windows, the machine hostname (e.g. from `hostname` or uname) is NOT the username. "
-        "Use the 'User home directory' above to construct paths under C:\\Users\\<user>\\, never the hostname."
-    )
+    host_lines.append("Use the home path above. The Windows hostname is not the username.")
     # Windows-local terminal runs bash, not PowerShell — without this the model issues PowerShell syntax.
     return ["\n".join(host_lines), _WINDOWS_BASH_SHELL_HINT]
 
@@ -1364,7 +1352,7 @@ _ROW_BREAK_RE = re.compile("[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]+")
 
 def _render_skills_index(
     skills_by_category: dict[str, list[tuple[str, str]]],
-    compact_categories: frozenset[str] | None, available_tools: set[str] | None, unloadable: list[str] = (),
+    compact_categories: frozenset[str] | None, unloadable: list[str] = (),
 ) -> str:
     """Render the ## Skills block; "" when there is nothing to list. *unloadable* names (different skills
     sharing a name AND relative path within one tier — one root or several) get a rename note instead of a row skill_view would refuse."""
@@ -1382,23 +1370,21 @@ def _render_skills_index(
         hidden_note += (f"\n(A copy of {', '.join(unloadable)} is not listed: it shares both its name and its path "
                         "with a different skill in the same skills directory tier (e.g. another external_dirs entry), "
                         "so skill_view cannot load it — rename one.)")
-    # Don't name web_search when the session has no web tools (dangling reference).
-    _basic_tools = "terminal" if available_tools is not None and "web_search" not in available_tools else "web_search or terminal"
     index_lines = []
     for category in sorted(skills_by_category):
         entries = skills_by_category[category]
         if category in demoted:
-            index_lines.append(f"  {category} [names only]: {', '.join(sorted({n for n, _ in entries}))}")
+            index_lines.append(f"{category} [names only]: {', '.join(sorted({n for n, _ in entries}))}")
             continue
         rows: dict[str, str] = {}
         for name, desc in sorted(entries, key=lambda x: x[0]):  # stable: first entry per name wins
-            rows.setdefault(name, _ROW_BREAK_RE.sub(" ", desc))
+            # Keep clipping ellipses and dotted initials such as U.S. intact.
+            rows.setdefault(name, re.sub(r"(?<!\.)(?<!\.\w)\.$", "", _ROW_BREAK_RE.sub(" ", desc)))
         # A one-skill category is a single top-level row: its header would only repeat what the row
         # says (a skill at the top of the tree is its own category, so the name printed twice).
-        indent = "  " if len(rows) == 1 else "    "
         if len(rows) > 1:
-            index_lines.append(f"  {category}:")
-        index_lines.extend(f"{indent}- {name}: {desc}" if desc else f"{indent}- {name}" for name, desc in rows.items())
+            index_lines.append(f"{category}:")
+        index_lines.extend(f"- {name}: {desc}" if desc else f"- {name}" for name, desc in rows.items())
     from agent.oneshot_footprint import ONESHOT_SKILLS_LOAD_GUIDANCE, is_single_query_session
     if is_single_query_session():
         return (
@@ -1408,23 +1394,13 @@ def _render_skills_index(
         )
     return (
         "## Skills\n"
-        "Before replying, scan the skills below. If a skill matches or is even partially relevant to your "
-        "task, you MUST load it with skill_view(name) and follow its instructions. Err on the side of "
-        "loading — it is always better to have context you don't need than to miss critical steps, pitfalls, "
-        "or established workflows. Skills contain specialized knowledge — API endpoints, tool-specific "
-        "commands, and proven workflows that outperform general-purpose approaches. Load the skill "
-        f"even if you think you could handle the task with basic tools like {_basic_tools}. "
-        "Skills also encode the user's preferred approach, conventions, and quality standards for tasks like "
-        "code review, planning, and testing — load them even for tasks you already know how to do, because "
-        "the skill defines how it should be done here.\n"
-        "If a skill has issues, fix it with skill_manage(action='patch').\n"
-        "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
-        "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
-        "\n"
+        "Before replying, scan the list. You MUST load every match with skill_view(name) and follow it, "
+        "even for partial matches or familiar tasks. The user's preferences and local workflows take priority. "
+        "When unsure, load. Skip only if none apply.\n"
+        "Before finishing, fix errors, missing steps and overlooked pitfalls in loaded skills with a "
+        "skill_manage patch operation. After difficult or iterative work, offer to save as a skill.\n\n"
         "<available_skills>\n"
-        + "\n".join(index_lines) + "\n"
-        "</available_skills>\n\n"
-        "Only proceed without loading a skill if genuinely none are relevant to the task."
+        + "\n".join(index_lines) + "\n</available_skills>"
         + hidden_note
     )
 
@@ -1522,7 +1498,7 @@ def _build_skills_system_prompt_inner(
             logger.debug("Could not write skills prompt snapshot: %s", e)
 
     unloadable = sorted({e["name"] for e in visible_entries if not e["load_name"]})
-    result = _render_skills_index(skills_by_category, compact_categories, available_tools, unloadable)
+    result = _render_skills_index(skills_by_category, compact_categories, unloadable)
     app_gated = any(entry.get("requires_apps") for entry, _ in candidates if isinstance(entry, dict))
     with _SKILLS_PROMPT_CACHE_LOCK:
         _SKILLS_PROMPT_CACHE[cache_key] = (result, app_gated)

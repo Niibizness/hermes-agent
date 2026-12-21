@@ -33,7 +33,7 @@ def test_application_gate_rechecks_snapshot_without_losing_description(tmp_path,
         assert snapshot is not None
         assert snapshot["skills"][0]["requires_apps"] == ["thing"]
         app.write_text("presence fixture", encoding="utf-8")
-        assert "app-guide: Application instructions." in build()
+        assert "- app-guide: Application instructions" in build().splitlines()
         app.unlink()
         assert "app-guide" not in build()
         pb.clear_skills_system_prompt_cache()

@@ -491,9 +491,8 @@ def _search_description(deferred_count: int, listing: Optional[str], listing_for
     desc = (
         (f"Search {deferred_count} additional tools that are loaded on demand. "
          if deferred_count else "Search remote connector tools (email, calendars, issue trackers, and more). ")
-        + "Send one keyword query per capability you need; returns matching tool names "
-        f"and descriptions. Then `{TOOL_DESCRIBE_NAME}` loads schemas and `{TOOL_CALL_NAME}` "
-        "invokes. Tools already in your tool list need no search."
+        + f"Returns names and descriptions. Use `{TOOL_DESCRIBE_NAME}` for schemas, `{TOOL_CALL_NAME}` to invoke. "
+        "Skip search for tools already in your tool list."
         + (_CONNECTIONS_HINT if connections_granted else ""))
     if not listing:
         return desc
@@ -528,7 +527,7 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
                 "queries": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "One query per capability. App or server name if you know it, plus action and object. Extra words are fine.",
+                    "description": "One per capability. Include app/server if known, action and object.",
                 },
                 "limit": {
                     "type": "integer",
@@ -539,35 +538,32 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
         ),
         _bridge_schema(
             TOOL_DESCRIBE_NAME,
-            f"Load the full JSON schemas for tools returned by `{TOOL_SEARCH_NAME}`. "
-            f"Required before `{TOOL_CALL_NAME}` if a tool's parameters are unknown. "
-            "Batch every schema you need into one call.",
+            f"Batch full schemas by exact name from `{TOOL_SEARCH_NAME}`. Required before "
+            f"`{TOOL_CALL_NAME}` if parameters are unknown.",
             {
                 "names": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Exact tool names (as returned by tool_search). A single string is accepted and treated as one name.",
+                    "description": "Exact tool names.",
                 },
             },
             ["names"],
         ),
         _bridge_schema(
             TOOL_CALL_NAME,
-            "Invoke deferred tools: `calls` is an array of {name, arguments}, one entry per "
-            "invocation (batch independent calls; results come back in order). Arguments match "
-            f"the schema from `{TOOL_DESCRIBE_NAME}`; approvals and hooks apply as usual.",
+            "Invoke independent deferred tools in a batch. Results follow call order. Approvals and hooks apply.",
             {
                 "calls": {
                     "type": "array",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "name": {"type": "string", "description": "Exact tool name to invoke."},
-                            "arguments": {"type": "object", "description": "Arguments matching the tool schema."},
+                            "name": {"type": "string", "description": "Exact tool name."},
+                            "arguments": {"type": "object", "description": "Arguments per tool_describe schema."},
                         },
                         "required": ["name", "arguments"],
                     },
-                    "description": "One or more independent deferred tool invocations.",
+                    "description": "One entry per invocation.",
                 },
             },
             ["calls"],

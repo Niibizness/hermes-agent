@@ -1,6 +1,6 @@
 ---
 name: product-price-monitor
-description: "Watch product, flight, or listing prices; alert on target."
+description: "Alert on product, flight or listing price targets."
 version: 0.1.0
 author: Ben Barclay (benbarclay), Hermes Agent
 license: MIT

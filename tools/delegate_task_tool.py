@@ -144,61 +144,49 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {
                     "properties": {
                         "goal": _p(
                             "string",
-                            "What this subagent should accomplish. Be specific and self-contained.",
+                            "Specific, self-contained goal.",
                         ),
                         "context": _p(
                             "string",
-                            "Background THIS child needs: file paths, error messages, constraints. Each child "
-                            "sees only its own context — repeat shared background in every task that needs it.",
+                            "Paths, errors and constraints. Repeat shared context for each child that needs it.",
                         ),
                         "output_schema": _p(
                             "object",
-                            "JSON Schema this child's final answer must validate against (told to the "
-                            "child up front; parent validates with one bounded correction retry; result gains "
-                            "schema_valid, plus schema_errors on failure — the child's raw text is still returned "
-                            "as summary, never discarded). Keep it forgiving — require only fields you will read.",
+                            "Final answer JSON Schema. Require only fields you use. Parent retries once, "
+                            "reports schema_valid and on failure schema_errors plus raw summary.",
                         ),
                         "images": _p(
                             "array",
-                            "Images this child must SEE: local file paths or http(s) URLs — e.g. a "
-                            "screenshot the user sent, a design mock, a chart. Vision-capable children receive the "
-                            "pixels on their first turn; non-vision children get path hints for vision_analyze. Text "
-                            "files do NOT belong here — put paths in 'context' instead.",
+                            "Local image paths or HTTP(S) URLs. Vision children see pixels on turn one, "
+                            "others get path hints for vision_analyze. Put text paths in context.",
                             items={"type": "string"},
                             maxItems=_MAX_TASK_IMAGES,
                         ),
                         "group": _p(
                             "string",
-                            "Result-delivery bucket. Tasks sharing a group return together in ONE message once all of "
-                            "them finish; a task with its own group returns alone when it finishes. Does not order "
-                            "execution; if B needs A's output, dispatch B after A returns.",
+                            "Tasks in a group report together. Use unique groups for individual reports. "
+                            "Groups do not order execution. Dispatch dependent tasks after prerequisites return.",
                         ),
                     },
                     "required": ["goal"],
                 },
                 "description": (
-                    "One entry per subagent; several run in parallel. The user sets the entry limit with "
-                    "delegation.max_concurrent_children. Required when spawning."
+                    "Required for spawn. One per parallel child, up to delegation.max_concurrent_children."
                 ),
             },
             # `background` (bool) is also accepted — DEPRECATED, ignored: top-level
             # delegations always run in the background. Unadvertised; do not re-add.
             "action": _p(
                 "string",
-                "Live control of running children: "
-                "'list' = ids/goals/status/transcripts; 'steer' = queue "
-                "course-correction text into one child without stopping it; 'stop' = end one child "
-                "early (partial result still returns); 'continue' = give a FINISHED child a follow-up: "
-                "it resumes its own conversation and returns like a spawn. "
-                "Control actions return immediately; tasks are ignored unless spawning.",
+                "Only spawn uses tasks. list returns IDs, goals, status and transcripts. steer queues a "
+                "correction. stop returns partial work. continue resumes a finished child's conversation "
+                "like a new spawn. Controls return immediately.",
                 enum=["spawn", "list", "steer", "stop", "continue"], default="spawn",
             ),
-            "subagent_id": _p("string", "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list')."),
+            "subagent_id": _p("string", "ID from spawn or list. Required for steer, stop and continue."),
             "message": _p(
                 "string",
-                "Required for action='steer': the course correction, delivered to the child as a user "
-                "message after its current tool calls. Be directive and specific. "
-                "For 'continue': the child's next instruction.",
+                "Required for steer (sent after current tool calls) or continue (next instruction).",
             ),
         },
         "required": [],

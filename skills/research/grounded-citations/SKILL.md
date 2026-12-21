@@ -1,6 +1,6 @@
 ---
 name: grounded-citations
-description: "Ground answers and documents in cited, verifiable sources."
+description: "Cite verifiable sources in answers and docs."
 version: 1.3.0
 author: Hermes Agent + Teknium
 license: MIT

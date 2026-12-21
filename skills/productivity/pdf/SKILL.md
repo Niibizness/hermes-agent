@@ -1,6 +1,6 @@
 ---
 name: pdf
-description: "PDF files: create, read, merge, fill, OCR, edit text."
+description: "Create, read, merge, fill, OCR and edit text."
 version: 1.1.0
 author: Nous Research
 license: MIT

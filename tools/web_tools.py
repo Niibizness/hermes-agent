@@ -533,11 +533,11 @@ WEB_SEARCH_SCHEMA = {
         "properties": {
             "query": {
                 "type": "string",
-                "description": "The search query to look up on the web. You may include backend-supported operators such as site:example.com, filetype:pdf, intitle:word, -term, or \"exact phrase\"."
+                "description": "Web query."
             },
             "limit": {
                 "type": "integer",
-                "description": "Maximum number of results to return.",
+                "description": "Result cap.",
                 "minimum": 1,
                 "maximum": 100,
                 "default": 5
@@ -556,12 +556,12 @@ WEB_EXTRACT_SCHEMA = {
             "urls": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "List of URLs to extract content from",
+                "description": "Page or PDF URLs.",
                 "maxItems": 5
             },
             "char_limit": {
                 "type": "integer",
-                "description": "Optional per-page character budget sent back (default 15000). Pages larger than this are head+tail truncated with the full text stored to disk. Raise it when you need more of a long page inline.",
+                "description": "Inline characters per page. Raise for longer excerpts.",
                 "minimum": 2000
             }
         },

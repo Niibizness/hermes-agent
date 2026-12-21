@@ -31,7 +31,7 @@ def test_index_rows_carry_each_name_once_and_never_a_half_word(monkeypatch, tmp_
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     skills = tmp_path / "skills"
     _skill(skills, "creative/ascii-art", "ASCII art banners.")
-    _skill(skills, "creative/pixel-art", "Pixel art sprites.")
+    _skill(skills, "creative/pixel-art", "Pixel art (sprites).")
     (skills / "creative" / "DESCRIPTION.md").write_text(
         "---\ndescription: Creative content generation and visual design tools.\n---\n", encoding="utf-8")
     _skill(skills, "computer-use", "Drive the desktop.")  # a top-level skill is its own category
@@ -41,15 +41,16 @@ def test_index_rows_carry_each_name_once_and_never_a_half_word(monkeypatch, tmp_
     block = re.search(r"<available_skills>\n(.*?)\n</available_skills>", prompt, re.DOTALL).group(1)
     lines = block.splitlines()
 
-    assert "  creative:" in lines and "Creative content generation" not in block
-    assert "  - computer-use: Drive the desktop." in lines and "  computer-use:" not in lines
+    assert "creative:" in lines and "Creative content generation" not in block
+    assert "- computer-use: Drive the desktop" in lines and "computer-use:" not in lines
     release = next(line for line in lines if "hermes-release" in line)
-    assert release.startswith("  - hermes-release: ")
+    assert release.startswith("- hermes-release: ")
     shown = release.split(": ", 1)[1]
     assert len(shown) <= SKILL_PROMPT_DESC_LIMIT and shown.endswith("...")
     kept = shown[:-3]
     assert LONG.startswith(kept) and LONG[len(kept)] in " ,"  # cut lands between words
-    # The turn-delta parser reads flattened rows like nested ones.
+    assert "- ascii-art: ASCII art banners" in lines
+    assert "- pixel-art: Pixel art (sprites)" in lines
     assert set(index_entries(prompt)) == {"ascii-art", "pixel-art", "computer-use", "hermes-release"}
 
 
@@ -79,8 +80,8 @@ def test_line_breaks_in_a_description_keep_each_skill_one_row(monkeypatch, tmp_p
 
     entries = index_entries(build_skills_system_prompt())
     assert set(entries) == {"literal", "escaped"}
-    assert entries["literal"] == "    - literal: Take notes. - ghost: not a skill Tab\there."
-    assert entries["escaped"] == "    - escaped: Line one. Line two. Three\u00a0four. Five."
+    assert entries["literal"] == "- literal: Take notes. - ghost: not a skill Tab\there"
+    assert entries["escaped"] == "- escaped: Line one. Line two. Three\u00a0four. Five"
 
 
 def test_index_desc_limit_widens_the_index_and_rebuilds_a_stale_snapshot(monkeypatch, tmp_path):
@@ -97,7 +98,7 @@ def test_index_desc_limit_widens_the_index_and_rebuilds_a_stale_snapshot(monkeyp
 
     assert release_row(fresh_process=False).endswith("...")
     config.write_text("skills:\n  index_desc_limit: 200\n", encoding="utf-8")
-    assert release_row(fresh_process=False) == f"  - hermes-release: {LONG}"  # LRU must not serve the old width
+    assert release_row(fresh_process=False) == f"- hermes-release: {LONG[:-1]}"  # LRU must not serve the old width
     config.write_text("skills:\n  index_desc_limit: 5\n", encoding="utf-8")  # below the floor: 60
     assert release_row(fresh_process=True).endswith("...")  # nor the disk snapshot
     config.write_text("skills:\n  index_desc_limit: \"\u00b2\"\n", encoding="utf-8")  # isdigit() but not int()

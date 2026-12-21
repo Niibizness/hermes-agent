@@ -4,7 +4,7 @@
   "parameters": {
     "properties": {
       "category": {
-        "description": "Optional category filter to narrow results",
+        "description": "Filter by category.",
         "type": "string"
       }
     },

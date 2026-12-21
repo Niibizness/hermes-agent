@@ -1376,13 +1376,13 @@ READ_FILE_SCHEMA = {
     # Firecrawl key is set, and the response-time NEEDS-OCR warning
     # (read_extract.py) names the missing pages when it is not, so the
     # schema has nothing to pre-teach.
-    "description": "Read a text file with line numbers and pagination, or list a directory. Use this instead of cat/head/tail/ls in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
+    "description": "Read LINE_NUM|CONTENT or list directory entries with type and size. At ~100K characters, continue at offset=next_offset. Extracts .ipynb, Office (including legacy formats), PDF text, OpenDocument, RTF, EPUB and SQLite (schema, counts, sample rows). No binary files. Use vision_analyze for images.",
     "parameters": {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "File to read, or a directory to list with each entry's type and size (absolute, relative, or ~/path)"},
-            "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed); negative reads the last N lines", "default": 1},
-            "limit": {"type": "integer", "description": "Maximum number of lines to read. Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000}
+            "path": {"type": "string", "description": "File or directory (absolute, relative or ~/path)."},
+            "offset": {"type": "integer", "description": "First line (1-based). Negative reads the last N lines.", "default": 1},
+            "limit": {"type": "integer", "description": "Maximum lines to read.", "default": DEFAULT_READ_LIMIT, "maximum": 2000}
         },
         "required": ["path"]
     }
@@ -1390,12 +1390,12 @@ READ_FILE_SCHEMA = {
 
 WRITE_FILE_SCHEMA = {
     "name": "write_file",
-    "description": "Write content to a file, completely replacing existing content. Use this instead of echo/cat heredoc in terminal. Creates parent directories automatically. OVERWRITES the entire file — use 'patch' for targeted edits. For an EXISTING file, call read_file first: write_file refuses (file untouched) when this task has no current full read/write of the file or the file changed on disk since; on refusal, read_file, merge, then retry. Auto-runs syntax checks on .py/.json/.yaml/.toml and other linted languages; only NEW errors introduced by this write are surfaced (pre-existing errors are filtered out). The result's verified:true means the on-disk content hash was confirmed — do NOT re-read the file to check the write landed.",
+    "description": "Overwrite the entire file, creating parents as needed. Prefer patch for edits. Existing files require a current full read or write by this task. On refusal (unread or changed), use read_file, merge and retry. Reports only new syntax errors. verified:true confirms the on-disk hash. Do not reread to verify.",
     "parameters": {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Path to the file to write (will be created if it doesn't exist, overwritten if it does)"},
-            "content": {"type": "string", "description": "Complete content to write to the file"},
+            "path": {"type": "string", "description": "Destination file."},
+            "content": {"type": "string", "description": "Complete file contents."},
             # NOTE: the handler still accepts `cross_profile` (bool) — it now
             # bypasses only the #32049 sandbox-mirror lost-write guards, whose
             # rejection error teaches it. Unadvertised: the cross-PROFILE
@@ -1416,10 +1416,7 @@ PATCH_SCHEMA: dict[str, Any] = {
     # BOTH shapes from any model and tells them apart by the arguments
     # (patch_parser.patch_shape).
     "description": (
-        "Targeted find-and-replace edits in files. Use this instead of sed/awk in terminal. "
-        "Uses fuzzy matching (9 strategies) so minor whitespace/indentation differences won't break it. "
-        "Returns a unified diff. Auto-runs syntax checks after editing. "
-        "Finds a unique string and replaces it."
+        "Targeted find-and-replace tolerating minor whitespace differences. Checks syntax and returns a unified diff."
     ),
     "parameters": {
         "type": "object",
@@ -1430,15 +1427,15 @@ PATCH_SCHEMA: dict[str, Any] = {
             },
             "old_string": {
                 "type": "string",
-                "description": "Exact text to find and replace. Must be unique in the file unless replace_all=true. Include surrounding context lines to ensure uniqueness.",
+                "description": "Exact text. Include context for a unique match unless replace_all=true.",
             },
             "new_string": {
                 "type": "string",
-                "description": "Changed replacement text; it must differ from old_string. Pass empty string '' to delete the matched text.",
+                "description": "Must differ from old_string. Use '' to delete.",
             },
             "replace_all": {
                 "type": "boolean",
-                "description": "Replace all occurrences instead of requiring a unique match",
+                "description": "Replace every match.",
                 "default": False,
             },
             # NOTE: handler still accepts `cross_profile` — see write_file's
@@ -1497,19 +1494,19 @@ _MACOS_SEARCH_NOTE = (" On macOS, broad searches above the user home automatical
 
 SEARCH_FILES_SCHEMA = {
     "name": "search_files",
-    "description": "Search file contents or find files by name. Use this instead of grep/rg/find/ls in terminal. Ripgrep-backed, faster than shell equivalents." + _MACOS_SEARCH_NOTE,
+    "description": "Search file contents or find files by name with ripgrep." + _MACOS_SEARCH_NOTE,
     "parameters": {
         "type": "object",
         "properties": {
-            "pattern": {"type": "string", "description": "Regex for content search; glob (e.g. '*.py', '*config*') for file search."},
-            "target": {"type": "string", "enum": ["content", "files"], "description": "'content' searches inside files, 'files' finds files by name.", "default": "content"},
-            "path": {"type": "string", "description": "Directory or file to search in.", "default": "."},
-            "file_glob": {"type": "string", "description": "Content search only: filter files by pattern (e.g. '*.py')."},
-            "limit": {"type": "integer", "description": "Maximum number of results.", "default": 50},
-            "offset": {"type": "integer", "description": "Skip first N results for pagination.", "default": 0},
-            "order": {"type": "string", "enum": ["discovery", "modified"], "description": "File search only: 'discovery' is fast bounded traversal order; 'modified' is exact global newest-first and may scan the full tree.", "default": "discovery"},
-            "output_mode": {"type": "string", "enum": ["content", "files_only", "count"], "description": "Content search only: 'content' shows matching lines with line numbers, 'files_only' lists file paths, 'count' shows match counts per file.", "default": "content"},
-            "context": {"type": "integer", "description": "Content search only: lines of context before and after each match.", "default": 0}
+            "pattern": {"type": "string", "description": "Content regex or filename glob (e.g. '*.py')."},
+            "target": {"type": "string", "enum": ["content", "files"], "description": "Match contents or filenames.", "default": "content"},
+            "path": {"type": "string", "description": "File or directory.", "default": "."},
+            "file_glob": {"type": "string", "description": "Content only. Filter filenames, e.g. '*.py'."},
+            "limit": {"type": "integer", "description": "Result cap.", "default": 50},
+            "offset": {"type": "integer", "description": "Skip N results.", "default": 0},
+            "order": {"type": "string", "enum": ["discovery", "modified"], "description": "Files only. Fast traversal or newest first (may scan the entire tree).", "default": "discovery"},
+            "output_mode": {"type": "string", "enum": ["content", "files_only", "count"], "description": "Content only. Return numbered lines, paths or per-file counts.", "default": "content"},
+            "context": {"type": "integer", "description": "Content only. Lines before and after each match.", "default": 0}
         },
         "required": ["pattern"]
     }

@@ -1,6 +1,6 @@
 ---
 name: ascii-video
-description: "ASCII video: convert video/audio to colored ASCII MP4/GIF."
+description: "Convert video/audio to color ASCII MP4/GIF."
 version: 1.0.0
 author: SHL0MS, Hermes Agent
 license: MIT

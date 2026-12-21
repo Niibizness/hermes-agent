@@ -15,7 +15,7 @@ from agent.system_prompt import _skills_prompt
 from agent.turn_context import consume_skills_index_note
 from tools.skills_tool import skill_view, skills_list
 
-ROW = "gateway:hosted-artifacts: Use when publishing, reading or updating Hosted Artifacts."
+ROW = "gateway:hosted-artifacts: Use when publishing, reading or updating Hosted Artifacts"
 GATE = ["hosted-artifacts"]
 
 
@@ -113,7 +113,7 @@ def test_a_refreshed_token_with_the_gate_adds_the_row_as_a_turn_note(gateway):
     agent, history = _session(), []
     prompt = _skills_prompt(agent)
     stored = prompt.encode()
-    assert "- notes: Keep notes." in prompt and "gateway:" not in prompt
+    assert "- notes: Keep notes" in prompt.splitlines() and "gateway:" not in prompt
     assert _turn(agent, prompt, history) == ""
 
     _sign_in(gateway.home, flags=GATE)

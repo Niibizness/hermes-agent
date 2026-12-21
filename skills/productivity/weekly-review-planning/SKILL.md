@@ -1,6 +1,6 @@
 ---
 name: weekly-review-planning
-description: "Weekly reset: commitments, stalled work, next-week plan."
+description: "Review commitments and stalled work, plan next week."
 version: 0.1.0
 author: Ben Barclay (benbarclay), Hermes Agent
 license: MIT

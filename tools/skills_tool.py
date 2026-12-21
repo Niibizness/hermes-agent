@@ -986,7 +986,7 @@ SKILLS_LIST_SCHEMA = {
         "properties": {
             "category": {
                 "type": "string",
-                "description": "Optional category filter to narrow results",
+                "description": "Filter by category.",
             }
         },
         "required": [],
@@ -995,17 +995,17 @@ SKILLS_LIST_SCHEMA = {
 
 SKILL_VIEW_SCHEMA = {
     "name": "skill_view",
-    "description": "Load a skill's SKILL.md, or one of its linked references, templates or scripts. The first call returns SKILL.md plus a 'linked_files' dict; call again with file_path to read one.",
+    "description": "Load SKILL.md and its linked_files map. Call again with file_path for a reference, template or script.",
     "parameters": {
         "type": "object",
         "properties": {
             "name": {
                 "type": "string",
-                "description": "The skill name (use skills_list to see available skills). For plugin-provided skills, use the qualified form 'plugin:skill'.",
+                "description": "Name from skills_list. Use 'plugin:skill' for plugin skills.",
             },
             "file_path": {
                 "type": "string",
-                "description": "OPTIONAL: Path to a linked file within the skill (e.g., 'references/api.md', 'templates/config.yaml', 'scripts/validate.py'). Omit to get the main SKILL.md content.",
+                "description": "Linked path, e.g. references/api.md. Omit for SKILL.md.",
             },
         },
         "required": ["name"],

@@ -1,6 +1,6 @@
 ---
 name: obsidian
-description: Read, search, create, and edit notes in the Obsidian vault.
+description: Read, search, create and edit vault notes.
 version: 1.0.0
 author: Teknium (teknium1), Hermes Agent
 license: MIT

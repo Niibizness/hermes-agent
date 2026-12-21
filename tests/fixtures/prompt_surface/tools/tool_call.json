@@ -1,18 +1,18 @@
 {
-  "description": "Invoke deferred tools: `calls` is an array of {name, arguments}, one entry per invocation (batch independent calls; results come back in order). Arguments match the schema from `tool_describe`; approvals and hooks apply as usual.",
+  "description": "Invoke independent deferred tools in a batch. Results follow call order. Approvals and hooks apply.",
   "name": "tool_call",
   "parameters": {
     "properties": {
       "calls": {
-        "description": "One or more independent deferred tool invocations.",
+        "description": "One entry per invocation.",
         "items": {
           "properties": {
             "arguments": {
-              "description": "Arguments matching the tool schema.",
+              "description": "Arguments per tool_describe schema.",
               "type": "object"
             },
             "name": {
-              "description": "Exact tool name to invoke.",
+              "description": "Exact tool name.",
               "type": "string"
             }
           },

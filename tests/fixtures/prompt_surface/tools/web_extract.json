@@ -4,12 +4,12 @@
   "parameters": {
     "properties": {
       "char_limit": {
-        "description": "Optional per-page character budget sent back (default 15000). Pages larger than this are head+tail truncated with the full text stored to disk. Raise it when you need more of a long page inline.",
+        "description": "Inline characters per page. Raise for longer excerpts.",
         "minimum": 2000,
         "type": "integer"
       },
       "urls": {
-        "description": "List of URLs to extract content from",
+        "description": "Page or PDF URLs.",
         "items": {
           "type": "string"
         },

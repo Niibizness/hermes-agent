@@ -1,6 +1,6 @@
 ---
 name: claude-code
-description: "Delegate coding to Claude Code CLI (features, PRs)."
+description: "Delegate features and PRs to Claude Code CLI."
 version: 2.2.1
 author: Hermes Agent + Teknium
 license: MIT

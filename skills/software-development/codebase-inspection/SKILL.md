@@ -1,6 +1,6 @@
 ---
 name: codebase-inspection
-description: "Inspect codebases w/ pygount: LOC, languages, ratios."
+description: "Count LOC, languages and ratios via pygount."
 version: 1.0.0
 author: Hermes Agent
 license: MIT

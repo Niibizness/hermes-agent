@@ -1,14 +1,14 @@
 {
-  "description": "Targeted find-and-replace edits in files. Use this instead of sed/awk in terminal. Uses fuzzy matching (9 strategies) so minor whitespace/indentation differences won't break it. Returns a unified diff. Auto-runs syntax checks after editing. Finds a unique string and replaces it. For multi-file or bulk edits, send only `patch` instead: a V4A patch that can update, add, delete and move files.",
+  "description": "Targeted find-and-replace tolerating minor whitespace differences. Checks syntax and returns a unified diff. For multi-file or bulk edits, send only `patch` instead: a V4A patch that can update, add, delete and move files.",
   "name": "patch",
   "parameters": {
     "properties": {
       "new_string": {
-        "description": "Changed replacement text; it must differ from old_string. Pass empty string '' to delete the matched text.",
+        "description": "Must differ from old_string. Use '' to delete.",
         "type": "string"
       },
       "old_string": {
-        "description": "Exact text to find and replace. Must be unique in the file unless replace_all=true. Include surrounding context lines to ensure uniqueness.",
+        "description": "Exact text. Include context for a unique match unless replace_all=true.",
         "type": "string"
       },
       "patch": {
@@ -21,7 +21,7 @@
       },
       "replace_all": {
         "default": false,
-        "description": "Replace all occurrences instead of requiring a unique match",
+        "description": "Replace every match.",
         "type": "boolean"
       }
     },

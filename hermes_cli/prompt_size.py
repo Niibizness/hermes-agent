@@ -14,12 +14,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 _SKILLS_BLOCK_RE = re.compile(r"<available_skills>.*?</available_skills>", re.DOTALL)
 
-# A rendered skill entry is ``- name: desc`` (or ``- name``) indented four spaces under its category
-# header, or two when it is a one-skill category's only row; headers never start with ``- ``.
+# Skill rows start with "- " after any legacy indentation. Category headers have no bullet.
 _SKILL_LINE_PREFIX = "- "
 
 # Posture-demoted categories render all visible skill names on one shared line.
-_NAMES_ONLY_LINE_RE = re.compile(r"^  .+ \[names only\]: (?P<names>.+)$")
+_NAMES_ONLY_LINE_RE = re.compile(r"^(?!\s*- ).+ \[names only\]: (?P<names>.+)$")
 
 # Cap the human-readable "Skills by size" table; ``--json`` always has them all.
 _SKILLS_TABLE_LIMIT = 20

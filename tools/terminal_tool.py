@@ -1839,12 +1839,12 @@ TERMINAL_SCHEMA = {
             "command": {"type": "string"},
             "background": {
                 "type": "boolean",
-                "description": "Only for commands that must keep running after this call returns; returns a session_id.",
+                "description": "Keep running after return. Returns session_id. Required for pty, notify, heartbeat and persist_on_release.",
                 "default": False
             },
             "timeout": {
                 "type": "integer",
-                "description": f"Max seconds (default 180, foreground max {FOREGROUND_MAX_TIMEOUT}). Finishing early returns at once, so set it generously. Above {FOREGROUND_MAX_TIMEOUT}s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it).",
+                "description": f"Seconds (default 180). Above {FOREGROUND_MAX_TIMEOUT}s runs in background with exit notification. Do not rerun.",
                 "minimum": 1
             },
             "workdir": {
@@ -1853,11 +1853,11 @@ TERMINAL_SCHEMA = {
             },
             "pty": {
                 "type": "boolean",
-                "description": "With background=true: pseudo-terminal for interactive CLIs (REPLs, coding agents); drive it with process_manage write/submit. Local backend only.",
+                "description": "Local interactive PTY. Use process_manage write/submit.",
                 "default": False
             },
             "notify": {
-                "description": "With background=true. true: one notification on exit; use it for anything that ends (builds, tests, deploys), or the job runs silently. ['pattern', ...]: notify when a line matches, only for one-shot readiness on processes that never exit; rate-limited. Omit for servers/daemons.",
+                "description": "true for one exit notice on finite jobs (otherwise silent). A pattern list gives rate-limited line matches for one-shot readiness only. Omit for servers.",
                 "anyOf": [
                     {"type": "boolean"},
                     {"type": "array", "items": {"type": "string"}}
@@ -1867,12 +1867,12 @@ TERMINAL_SCHEMA = {
                 "type": "integer",
                 "minimum": 0,
                 "default": 0,
-                "description": "With background=true: also notify every N seconds (min 60) with new output; quiet ticks are skipped. For bounded jobs you must react to mid-run, never servers. Implies notify=true; 0 = off.",
+                "description": "Finite jobs only. Send new output every N seconds (min 60, 0 off). Skips quiet ticks. Implies notify=true.",
             },
             "persist_on_release": {
                 "type": "boolean",
                 "default": False,
-                "description": "With background=true: survive session end, /new, compression and other cleanup (not host exit). Only for jobs the user explicitly wants to outlive the conversation."
+                "description": "Only by explicit user request. Survive session end, /new and compression until host exit."
             }
             # Legacy aliases (unadvertised, still accepted): notify_on_complete
             # (bool) and watch_patterns (list). notify=true|[...] maps onto

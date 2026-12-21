@@ -527,11 +527,9 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
     # build the expectation the same way instead of hardcoding "/hermes".
     _home_str = str(Path("/hermes"))
     expected_profile = (
-        "Active Hermes profile: default. Other profiles (if any) live "
-        f"under {_home_str}/profiles/<name>/. Each profile has its own skills/, "
-        "plugins/, cron/, and memories/ that affect a different session than "
-        "this one. Do not modify another profile's skills/plugins/cron/memories "
-        "unless the user explicitly directs you to."
+        f"Active Hermes profile: default. Other profiles live under {_home_str}/profiles/<name>/. "
+        "Each has separate skills/, plugins/, cron/ and memories/. "
+        "Never modify another profile without explicit user direction."
     )
     expected = "\n\n".join((
         "IDENTITY",

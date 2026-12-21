@@ -86,16 +86,18 @@ would do or plan to do without actually doing it.
 - GitHub: alice-dev
 
 # Layer 7: Skills index
-## Skills (mandatory)
-Before replying, scan the skills below. If one clearly matches
-your task, load it with skill_view(name) and follow its instructions.
+## Skills
+Before replying, scan the list. You MUST load every match with skill_view(name) and follow it,
+even for partial matches or familiar tasks. The user's preferences and local workflows take priority.
+When unsure, load. Skip only if none apply.
 ...
 <available_skills>
-  software-development:
-    - code-review: Structured code review workflow
-    - test-driven-development: TDD methodology
-  research:
-    - arxiv: Search and summarize arXiv papers
+research:
+- arxiv: Search papers by keyword, author, category or ID
+- grounded-citations: Cite verifiable sources in answers and docs
+software-development:
+- spike: Test ideas with throwaway prototypes
+- test-driven-development: TDD with RED-GREEN-REFACTOR, tests first
 </available_skills>
 
 # Layer 8: Context files (from project directory)

@@ -5,13 +5,13 @@
     "properties": {
       "limit": {
         "default": 5,
-        "description": "Maximum number of results to return.",
+        "description": "Result cap.",
         "maximum": 100,
         "minimum": 1,
         "type": "integer"
       },
       "query": {
-        "description": "The search query to look up on the web. You may include backend-supported operators such as site:example.com, filetype:pdf, intitle:word, -term, or \"exact phrase\".",
+        "description": "Web query.",
         "type": "string"
       }
     },

@@ -1,6 +1,6 @@
 ---
 name: github
-description: "GitHub via gh CLI: PRs, issues, reviews, repos, auth."
+description: "gh CLI for PRs, issues, reviews, repos and auth."
 version: 2.0.0
 author: Ben Barclay (benbarclay), Hermes Agent
 license: MIT

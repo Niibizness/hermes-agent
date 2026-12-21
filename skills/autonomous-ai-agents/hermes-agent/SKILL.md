@@ -1,6 +1,6 @@
 ---
 name: hermes-agent
-description: "Use, configure, theme, extend, and orchestrate Hermes Agent."
+description: "Use, configure, theme, extend and orchestrate Hermes."
 version: 3.3.0
 author: Hermes Agent + Teknium
 license: MIT

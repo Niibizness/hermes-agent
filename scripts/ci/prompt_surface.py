@@ -80,9 +80,11 @@ def _pin_environment() -> None:
     socket.socket.connect = refuse  # type: ignore[method-assign]
     socket.create_connection = refuse  # type: ignore[assignment]
     socket.getaddrinfo = refuse  # type: ignore[assignment]
-    # Third-party packages pick a native backend at import time from ``sys.platform``
-    # (psutil loads ``_pslinux`` and its POSIX-only imports); load them for the real host first.
+    # Resolve psutil and the Windows file-lock backends before the Linux pin can select fcntl.
     import psutil
+    if sys.platform == "win32":
+        import run_agent
+        import tui_gateway.server
     sys.platform = "linux"  # skills index ``platforms:`` gate
 
     import hermes_time
@@ -152,7 +154,7 @@ def _enabled_toolsets(platform: str) -> list[str]:
     return sorted(_get_platform_tools(load_config(), platform))
 
 
-def _render_surface(home: Path, platform: str, model: str, code: bool) -> tuple[dict[str, str], dict]:
+def _render_surface(home: Path, platform: str, model: str, code: bool) -> tuple[dict[str, str], list[dict]]:
     from hermes_cli.config import load_config, save_config
     from agent.system_prompt import build_system_prompt_parts
     from run_agent import AIAgent
@@ -169,7 +171,23 @@ def _render_surface(home: Path, platform: str, model: str, code: bool) -> tuple[
     )
     tiers = {tier: _scrub(text, home) for tier, text in build_system_prompt_parts(agent).items()}
     tools = _scrub_obj(json.loads(json.dumps(agent.tools)), home)
-    return tiers, {t["function"]["name"]: t["function"] for t in tools}
+    return tiers, tools
+
+
+def _prefix_bytes(tiers: dict[str, str], tools: list[dict]) -> dict[str, int]:
+    """Match hermes prompt-size before the snapshot drops tool wrappers and adds tier headings."""
+    from hermes_cli.prompt_size import _SKILLS_BLOCK_RE
+
+    prompt = "\n\n".join(tiers[k] for k in ("stable", "context", "volatile") if tiers[k])
+    skills = _SKILLS_BLOCK_RE.search(prompt)
+    system = len(prompt.encode("utf-8"))
+    schemas = len(json.dumps(tools, ensure_ascii=False).encode("utf-8"))
+    return {
+        "system": system,
+        "tool_schemas": schemas,
+        "skills_index": len(skills.group().encode("utf-8")) if skills else 0,
+        "combined": system + schemas,
+    }
 
 
 def _render_child(out: Path) -> int:
@@ -194,18 +212,21 @@ def _render_child(out: Path) -> int:
     return 0
 
 
-def _write_snapshot(out: Path, prompts: dict[str, dict[str, str]], tools_by_surface: dict[str, dict]) -> None:
+def _write_snapshot(out: Path, prompts: dict[str, dict[str, str]], tool_arrays: dict[str, list[dict]]) -> None:
     """One text file per surface prompt; each tool schema once (``tools/<name>.json``), with a
     ``tools/<name>.<surface>.json`` copy only where a surface serves a different schema, so a
     description edit is one hunk in review rather than one per surface."""
     (out / "prompts").mkdir(parents=True)
     (out / "tools").mkdir()
     manifest: dict[str, dict] = {}
+    tools_by_surface = {}
     for surface, tiers in prompts.items():
         text = "\n\n".join(f"===== {tier} =====\n{tiers[tier]}" for tier in ("stable", "context", "volatile"))
         (out / "prompts" / f"{surface}.txt").write_text(text + "\n", encoding="utf-8", newline="\n")
-        tools = tools_by_surface[surface]
+        array = tool_arrays[surface]
+        tools = tools_by_surface[surface] = {t["function"]["name"]: t["function"] for t in array}
         manifest[surface] = {
+            "prefix_bytes": _prefix_bytes(tiers, array),
             "prompt_tokens": {tier: len(tiers[tier]) // CHARS_PER_TOKEN for tier in tiers},
             "tool_tokens": len(json.dumps(tools, sort_keys=True)) // CHARS_PER_TOKEN,
             "tools": sorted(tools),

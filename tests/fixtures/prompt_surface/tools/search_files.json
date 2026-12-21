@@ -1,30 +1,30 @@
 {
-  "description": "Search file contents or find files by name. Use this instead of grep/rg/find/ls in terminal. Ripgrep-backed, faster than shell equivalents.",
+  "description": "Search file contents or find files by name with ripgrep.",
   "name": "search_files",
   "parameters": {
     "properties": {
       "context": {
         "default": 0,
-        "description": "Content search only: lines of context before and after each match.",
+        "description": "Content only. Lines before and after each match.",
         "type": "integer"
       },
       "file_glob": {
-        "description": "Content search only: filter files by pattern (e.g. '*.py').",
+        "description": "Content only. Filter filenames, e.g. '*.py'.",
         "type": "string"
       },
       "limit": {
         "default": 50,
-        "description": "Maximum number of results.",
+        "description": "Result cap.",
         "type": "integer"
       },
       "offset": {
         "default": 0,
-        "description": "Skip first N results for pagination.",
+        "description": "Skip N results.",
         "type": "integer"
       },
       "order": {
         "default": "discovery",
-        "description": "File search only: 'discovery' is fast bounded traversal order; 'modified' is exact global newest-first and may scan the full tree.",
+        "description": "Files only. Fast traversal or newest first (may scan the entire tree).",
         "enum": [
           "discovery",
           "modified"
@@ -33,7 +33,7 @@
       },
       "output_mode": {
         "default": "content",
-        "description": "Content search only: 'content' shows matching lines with line numbers, 'files_only' lists file paths, 'count' shows match counts per file.",
+        "description": "Content only. Return numbered lines, paths or per-file counts.",
         "enum": [
           "content",
           "files_only",
@@ -43,16 +43,16 @@
       },
       "path": {
         "default": ".",
-        "description": "Directory or file to search in.",
+        "description": "File or directory.",
         "type": "string"
       },
       "pattern": {
-        "description": "Regex for content search; glob (e.g. '*.py', '*config*') for file search.",
+        "description": "Content regex or filename glob (e.g. '*.py').",
         "type": "string"
       },
       "target": {
         "default": "content",
-        "description": "'content' searches inside files, 'files' finds files by name.",
+        "description": "Match contents or filenames.",
         "enum": [
           "content",
           "files"

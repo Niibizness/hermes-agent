@@ -108,16 +108,18 @@ would do or plan to do without actually doing it.
 - GitHub: alice-dev
 
 # Layer 7: Skills index
-## Skills (mandatory)
-Before replying, scan the skills below. If one clearly matches
-your task, load it with skill_view(name) and follow its instructions.
+## Skills
+Before replying, scan the list. You MUST load every match with skill_view(name) and follow it,
+even for partial matches or familiar tasks. The user's preferences and local workflows take priority.
+When unsure, load. Skip only if none apply.
 ...
 <available_skills>
-  software-development:
-    - code-review: Structured code review workflow
-    - test-driven-development: TDD methodology
-  research:
-    - arxiv: Search and summarize arXiv papers
+research:
+- arxiv: Search papers by keyword, author, category or ID
+- grounded-citations: Cite verifiable sources in answers and docs
+software-development:
+- spike: Test ideas with throwaway prototypes
+- test-driven-development: TDD with RED-GREEN-REFACTOR, tests first
 </available_skills>
 
 # Layer 8: Context files (from project directory)
@@ -332,6 +334,7 @@ The **prompt surface** is what a stock install sends before the first user messa
 
 - `scripts/ci/prompt_surface.py render` builds the surface through the production assembly code (`build_system_prompt_parts` and the agent's own `tools[]`) and writes it to `tests/fixtures/prompt_surface/`. It renders nine surfaces: `cli` with four model families (the model name gates guidance and the patch dialect), `cli` inside a code workspace, `desktop`, `telegram`, `discord` and `cron`. The render uses a fresh home. The clock, host OS, network, tool availability and machine paths are pinned, so a laptop and CI produce the same bytes. Every registered tool counts as available, so credential-gated schemas get reviewed too.
 - `tests/ci/test_prompt_surface.py` fails when the committed snapshot is stale. A PR that changes the surface carries the regenerated snapshot, and reviewers read the real prompt text and schemas in the Files tab.
+- The same test file checks each surface against `tests/fixtures/prompt_prefix_budget.json`. The renderer records UTF-8 byte counts in `surfaces.json` and leaves the budgets alone. The combined prefix counts the system prompt (including the tagged skills index) plus the full JSON tool array, measured as in `hermes prompt-size`. If growth is intentional, explain it in the PR and update only the affected ceilings.
 - The **Prompt surface diff** CI job posts a per-surface summary to the PR review comment: token deltas, prompt hunks, and added or removed tools and parameters.
 - Changes under `tests/fixtures/prompt_surface/` need **an approval from hermes-agent-core** before they can merge.
 

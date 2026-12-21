@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import filecmp
 import importlib.util
+import json
 import shutil
 import subprocess
 import tempfile
@@ -36,9 +37,28 @@ def _tree_differences(left: Path, right: Path) -> list[str]:
     return out
 
 
-def test_committed_prompt_surface_is_current(tmp_path):
-    rendered = tmp_path / "prompt_surface"
+@pytest.fixture(scope="module")
+def rendered(tmp_path_factory):
+    rendered = tmp_path_factory.mktemp("prefix") / "prompt_surface"
     assert prompt_surface.render(rendered) == 0
+    return rendered
+
+
+def test_static_prefix_byte_budgets(rendered):
+    """Refreshing the snapshot alone must never raise the reviewed byte ceilings."""
+    budgets = json.loads((prompt_surface.SNAPSHOT.parent / "prompt_prefix_budget.json").read_text(encoding="utf-8"))
+    manifest = json.loads((rendered / prompt_surface.MANIFEST).read_text(encoding="utf-8"))
+    assert manifest.keys() == budgets.keys()
+    excess = []
+    for surface, limits in budgets.items():
+        actual = manifest[surface]["prefix_bytes"]
+        for key in ("system", "tool_schemas", "skills_index", "combined"):
+            if actual[key] > limits[key]:
+                excess.append(f"{surface} {key}: {actual[key]} B exceeds {limits[key]} B by {actual[key] - limits[key]} B")
+    assert not excess, "\n".join(excess)
+
+
+def test_committed_prompt_surface_is_current(rendered):
     differences = _tree_differences(prompt_surface.SNAPSHOT, rendered)
     assert not differences, (
         "The system prompt or tool schemas changed. Regenerate the snapshot and commit it with the "

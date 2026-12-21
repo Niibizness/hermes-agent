@@ -1,6 +1,6 @@
 ---
 name: dogfood
-description: "Exploratory QA of web apps: find bugs, evidence, reports."
+description: "Test web apps and report bugs with evidence."
 version: 1.0.0
 author: Teknium (teknium1), Hermes Agent
 license: MIT

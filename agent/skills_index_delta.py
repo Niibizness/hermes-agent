@@ -36,7 +36,7 @@ _Delta = tuple[frozenset, frozenset]
 
 
 def _row_name(line: str) -> str:
-    """Skill name of an index row (``    - name: description`` / ``    - name``). Split on ``": "``:
+    """Skill name of an index row (``- name: description`` / ``- name``). Split on ``": "``:
     plugin skills are qualified (``plugin:skill``), so a bare ``":"`` is part of the name."""
     return line.strip()[2:].split(": ", 1)[0].strip()
 
@@ -60,8 +60,7 @@ def _render(added: dict[str, str], removed: set[str]) -> str:
         return f"{_NOTE_PREFIX}{_ACCURATE_AGAIN}]"
     parts = [_NOTE_PREFIX]
     if added:
-        # Rows re-indented to _ROW: a one-skill category's row sits at category depth in the index,
-        # and _parse reads names back only from _ROW lines.
+        # Notes keep their own indentation so _parse can also read older transcripts.
         parts += [_ADDED_HEAD, *(_ROW + (added[name].lstrip() or f"- {name}")[2:] for name in sorted(added))]
     if removed:
         parts.append(f"{_REMOVED_HEAD} {', '.join(sorted(removed))}")

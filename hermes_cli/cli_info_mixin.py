@@ -1200,7 +1200,7 @@ class CLIInfoMixin:
                     print(f"  {_skill_line(item)}")
             print(f"  {t('cli.reload_skills.total', count=str(total))}")
 
-            # Same shape as the system prompt's skill catalog (``    - name: description``).
+            # Reload notes retain their own indentation, like automatic skill-change notes.
             sections = ["[USER INITIATED SKILLS RELOAD:"]
             if added:
                 sections += ["", "Added Skills:", *(_skill_line(item) for item in added)]

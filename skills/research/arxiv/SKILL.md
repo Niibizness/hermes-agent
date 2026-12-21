@@ -1,6 +1,6 @@
 ---
 name: arxiv
-description: "Search arXiv papers by keyword, author, category, or ID."
+description: "Search papers by keyword, author, category or ID."
 version: 1.0.0
 author: Hermes Agent
 license: MIT

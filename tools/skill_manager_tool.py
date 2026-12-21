@@ -873,18 +873,12 @@ def skill_manage(
 
 def _skill_manage_description(desc_limit: int = SKILL_PROMPT_DESC_LIMIT) -> str:
     return (
-        "Create, update or delete skills: your procedural memory for recurring "
-        "tasks. The operations apply atomically — any failure rolls "
-        "every touched skill back. Ops: create (lands in "
-        "the profile's skills directory or configured skills.create_dir; must precede that skill's other "
-        "ops), patch (targeted old_string/new_string fix — preferred), "
-        "write_file/remove_file (supporting files), delete (sole "
-        "op only). Existing skills are modified wherever they live. "
-        f"Description: max {desc_limit} chars, 'Use when <trigger>. <behavior>.', never "
-        "the category name (the index shows it). Write lessons, not logs: "
-        "imperative rule + why, no PR numbers/dates/incident narration, one "
-        "rule per lesson, references/ named by topic (extend before adding). "
-        "skill_view() shows format conventions."
+        "Manage recurring workflows atomically. Any failure rolls back all skills. Create first in the profile's "
+        "skills directory or skills.create_dir. Edit existing skills in place. Prefer old_string/new_string "
+        "patches. Use write_file/remove_file for supporting files. Delete must be the sole operation. "
+        f"Description: max {desc_limit} chars, 'Use when <trigger>. <behavior>.', omit category. "
+        "Give one imperative rule and reason per lesson. Omit PR numbers, dates and incident logs. "
+        "Extend topic-based references/ before adding files. See skill_view() for format."
     )
 
 
@@ -902,8 +896,8 @@ _NEW_STRING = {"type": "string", "description": "Replacement; empty string delet
 _FILE_PATH = {
     "type": "string",
     "description": (
-        "Path RELATIVE to the skill's own directory, e.g. 'references/api.md' — no leading "
-        "slash, never absolute; first segment references/, templates/, scripts/, or assets/."
+        "Skill-relative path under references/, templates/, scripts/ or assets/, e.g. references/api.md. "
+        "Never absolute."
     ),
 }  # stated once (write_file); patch/remove_file point at it
 
@@ -928,8 +922,8 @@ SKILL_MANAGE_SCHEMA = {
             "operations": {
                 "type": "array",
                 "description": (
-                    "Ordered ops (a single edit is a list of one); each names its target skill (lowercase, hyphens/underscores, "
-                    "max 64 chars). Each action is its own shape; another action's text slot is invalid."
+                    "Ordered operations, even for one edit. Each needs a skill name (lowercase, hyphens/underscores, "
+                    "max 64 chars) and only fields for its own action."
                 ),
                 # Per-action branches, not one flat union: with one object holding content /
                 # new_string / file_content side by side, a 27B model that just used write_file

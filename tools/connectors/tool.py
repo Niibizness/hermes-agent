@@ -160,15 +160,12 @@ def manage_connections(
 MANAGE_CONNECTIONS_SCHEMA: dict[str, Any] = {
     "name": "manage_connections",
     "description": (
-        "Connect hosted app accounts and install or manage plain MCP servers. "
-        "Action 'status' inspects hosted connectors (Nous Portal) and plain MCP servers (every install; cached; "
-        "supports kind/state/query). "
-        "Hosted actions: display, connect, reconnect, rename (disconnecting is portal/desktop-only). "
-        "Plain MCP actions (require mcp:true): install (add/update HTTP/OAuth or stdio server; pass url or "
-        "command/args/cwd/headers/env/env_keys/auth; list secrets in env_keys and reference ${VAR} — never raw "
-        "tokens or mcp-remote), enable, disable, remove, authorize. Plugin MCP servers are not modified here. "
-        "Mutations require explicit user consent; Cron/headless runs are read-only. Connected tools are callable "
-        "immediately via tool_describe/tool_call. Do not re-ask after a skip or timeout unless asked again."
+        "Check cached status for hosted accounts (Nous Portal) and plain MCP servers. "
+        "Hosted: display, connect, reconnect, rename. Disconnect via portal/desktop only. "
+        "Plain MCP (mcp:true): install/update via url or stdio command, enable, disable, remove, authorize. "
+        "Use env_keys and ${VAR} for secrets. Never pass raw tokens or use mcp-remote. Excludes plugin servers. "
+        "Changes require explicit user consent. Cron/headless is read-only. Use connected tools immediately via "
+        "tool_describe/tool_call. After a skip or timeout, ask again only at user request."
     ),
     "parameters": {
         "type": "object",
@@ -176,10 +173,7 @@ MANAGE_CONNECTIONS_SCHEMA: dict[str, Any] = {
             "action": {
                 "type": "string",
                 "enum": list(ALL_ACTIONS),
-                "description": (
-                    "status checks hosted connectors and/or plain MCP servers; connect, reconnect, display and "
-                    "rename take hosted slugs; install, enable, disable, remove and authorize take mcp:true targets."
-                ),
+                "description": "Use hosted slugs for accounts and mcp:true targets for plain servers.",
                 "default": "status",
             },
             "connectors": {
@@ -193,47 +187,44 @@ MANAGE_CONNECTIONS_SCHEMA: dict[str, Any] = {
                                 "name": {"type": "string"},
                                 "mcp": {
                                     "type": "boolean",
-                                    "description": (
-                                        "true = a plain MCP server in mcp_servers; absent, false or a bare slug = "
-                                        "a hosted connector account."
-                                    ),
+                                    "description": "True for plain MCP. False, omitted or bare slug means hosted.",
                                 },
                                 "url": {
                                     "type": "string",
-                                    "description": "MCP install (remote HTTP/OAuth): https:// endpoint (or http://localhost).",
+                                    "description": "Remote HTTPS endpoint or http://localhost.",
                                 },
                                 "command": {
                                     "type": "string",
-                                    "description": "MCP install (local stdio): executable name (never mcp-remote).",
+                                    "description": "Local stdio executable.",
                                 },
                                 "args": {
                                     "type": "array",
                                     "items": {"type": "string"},
-                                    "description": "MCP install (stdio): command arguments.",
+                                    "description": "Stdio arguments.",
                                 },
                                 "cwd": {
                                     "type": "string",
-                                    "description": "MCP install (stdio): optional working directory.",
+                                    "description": "Stdio working directory.",
                                 },
                                 "headers": {
                                     "type": "object",
                                     "additionalProperties": {"type": "string"},
-                                    "description": "MCP install (remote): HTTP headers using ${VAR} placeholders for secrets.",
+                                    "description": "Remote HTTP headers. Use ${VAR} for secrets.",
                                 },
                                 "env": {
                                     "type": "object",
                                     "additionalProperties": {"type": "string"},
-                                    "description": "MCP install (stdio): non-secret environment variables (no raw tokens).",
+                                    "description": "Non-secret stdio environment.",
                                 },
                                 "env_keys": {
                                     "type": "array",
                                     "items": {"type": "string"},
-                                    "description": "MCP install: secret env var names to collect via masked card into .env.",
+                                    "description": "Secret variable names for masked collection into .env.",
                                 },
                                 "auth": {
                                     "type": "string",
                                     "enum": ["oauth", "none"],
-                                    "description": "MCP install (remote): set 'oauth' for OAuth 2.1 PKCE.",
+                                    "description": "Remote: 'oauth' for OAuth 2.1 PKCE.",
                                 },
                                 "alias": {
                                     "type": "string",
@@ -260,20 +251,20 @@ MANAGE_CONNECTIONS_SCHEMA: dict[str, Any] = {
             "kind": {
                 "type": "string",
                 "enum": list(STATUS_KINDS),
-                "description": "status only: filter by 'all' (default), 'hosted', or 'mcp'.",
+                "description": "Status only. Default all.",
             },
             "state": {
                 "type": "string",
                 "enum": list(STATUS_STATES),
-                "description": "status only: filter by connection state.",
+                "description": "Status only. Filter by state.",
             },
             "query": {
                 "type": "string",
-                "description": "status only: case-insensitive substring filter on server/connector name.",
+                "description": "Status only. Case-insensitive name substring.",
             },
             "force": {
                 "type": "boolean",
-                "description": "reconnect only: restart authorization even if connected (account switch).",
+                "description": "Reconnect only. Reauthorize even if connected to switch accounts.",
             },
         },
         "required": [],

@@ -1,6 +1,6 @@
 ---
 name: xurl
-description: "X/Twitter via xurl CLI: raw post search, posting, DM, media."
+description: "X/Twitter CLI for raw search, posts, DMs and media."
 version: 1.1.3
 author: xdevplatform + openclaw + Hermes Agent
 license: MIT

@@ -1,10 +1,10 @@
 {
-  "description": "Create, update or delete skills: your procedural memory for recurring tasks. The operations apply atomically — any failure rolls every touched skill back. Ops: create (lands in the profile's skills directory or configured skills.create_dir; must precede that skill's other ops), patch (targeted old_string/new_string fix — preferred), write_file/remove_file (supporting files), delete (sole op only). Existing skills are modified wherever they live. Description: max 60 chars, 'Use when <trigger>. <behavior>.', never the category name (the index shows it). Write lessons, not logs: imperative rule + why, no PR numbers/dates/incident narration, one rule per lesson, references/ named by topic (extend before adding). skill_view() shows format conventions.",
+  "description": "Manage recurring workflows atomically. Any failure rolls back all skills. Create first in the profile's skills directory or skills.create_dir. Edit existing skills in place. Prefer old_string/new_string patches. Use write_file/remove_file for supporting files. Delete must be the sole operation. Description: max 60 chars, 'Use when <trigger>. <behavior>.', omit category. Give one imperative rule and reason per lesson. Omit PR numbers, dates and incident logs. Extend topic-based references/ before adding files. See skill_view() for format.",
   "name": "skill_manage",
   "parameters": {
     "properties": {
       "operations": {
-        "description": "Ordered ops (a single edit is a list of one); each names its target skill (lowercase, hyphens/underscores, max 64 chars). Each action is its own shape; another action's text slot is invalid.",
+        "description": "Ordered operations, even for one edit. Each needs a skill name (lowercase, hyphens/underscores, max 64 chars) and only fields for its own action.",
         "items": {
           "anyOf": [
             {
@@ -111,7 +111,7 @@
                   "type": "string"
                 },
                 "file_path": {
-                  "description": "Path RELATIVE to the skill's own directory, e.g. 'references/api.md' — no leading slash, never absolute; first segment references/, templates/, scripts/, or assets/.",
+                  "description": "Skill-relative path under references/, templates/, scripts/ or assets/, e.g. references/api.md. Never absolute.",
                   "type": "string"
                 },
                 "name": {

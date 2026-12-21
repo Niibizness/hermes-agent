@@ -5,7 +5,7 @@
     "properties": {
       "action": {
         "default": "spawn",
-        "description": "Live control of running children: 'list' = ids/goals/status/transcripts; 'steer' = queue course-correction text into one child without stopping it; 'stop' = end one child early (partial result still returns); 'continue' = give a FINISHED child a follow-up: it resumes its own conversation and returns like a spawn. Control actions return immediately; tasks are ignored unless spawning.",
+        "description": "Only spawn uses tasks. list returns IDs, goals, status and transcripts. steer queues a correction. stop returns partial work. continue resumes a finished child's conversation like a new spawn. Controls return immediately.",
         "enum": [
           "spawn",
           "list",
@@ -16,27 +16,27 @@
         "type": "string"
       },
       "message": {
-        "description": "Required for action='steer': the course correction, delivered to the child as a user message after its current tool calls. Be directive and specific. For 'continue': the child's next instruction.",
+        "description": "Required for steer (sent after current tool calls) or continue (next instruction).",
         "type": "string"
       },
       "subagent_id": {
-        "description": "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list').",
+        "description": "ID from spawn or list. Required for steer, stop and continue.",
         "type": "string"
       },
       "tasks": {
-        "description": "One entry per subagent; several run in parallel. The user sets the entry limit with delegation.max_concurrent_children. Required when spawning.",
+        "description": "Required for spawn. One per parallel child, up to delegation.max_concurrent_children.",
         "items": {
           "properties": {
             "context": {
-              "description": "Background THIS child needs: file paths, error messages, constraints. Each child sees only its own context — repeat shared background in every task that needs it.",
+              "description": "Paths, errors and constraints. Repeat shared context for each child that needs it.",
               "type": "string"
             },
             "goal": {
-              "description": "What this subagent should accomplish. Be specific and self-contained.",
+              "description": "Specific, self-contained goal.",
               "type": "string"
             },
             "images": {
-              "description": "Images this child must SEE: local file paths or http(s) URLs — e.g. a screenshot the user sent, a design mock, a chart. Vision-capable children receive the pixels on their first turn; non-vision children get path hints for vision_analyze. Text files do NOT belong here — put paths in 'context' instead.",
+              "description": "Local image paths or HTTP(S) URLs. Vision children see pixels on turn one, others get path hints for vision_analyze. Put text paths in context.",
               "items": {
                 "type": "string"
               },
@@ -44,7 +44,7 @@
               "type": "array"
             },
             "output_schema": {
-              "description": "JSON Schema this child's final answer must validate against (told to the child up front; parent validates with one bounded correction retry; result gains schema_valid, plus schema_errors on failure — the child's raw text is still returned as summary, never discarded). Keep it forgiving — require only fields you will read.",
+              "description": "Final answer JSON Schema. Require only fields you use. Parent retries once, reports schema_valid and on failure schema_errors plus raw summary.",
               "properties": {},
               "required": [],
               "type": "object"
