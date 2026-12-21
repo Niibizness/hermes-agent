@@ -15,6 +15,7 @@
  * drift on the next page.
  */
 
+import { isLiveStreamBubble, pageHoldsLiveRow } from '@/app/chat/transcript-live-copy'
 import {
   dropPageFoldsCutByTheBoundary,
   dropPageRowsOfStoppedTurns,
@@ -370,12 +371,18 @@ export function mergeNewerTranscriptPage(held: ChatMessage[], fetched: ChatMessa
  * the screen but that splice would put an older stored id after a newer one,
  * merge by stored id. The fresh page wins where both sides share an id, and
  * a row with no stored id stays at the end. A page that shares no stored id
- * is the transcript now on screen — a compaction rewrite or a different
- * session — and replaces the window.
+ * is the transcript now on screen, whether a compaction rewrite or a different
+ * session, and replaces the window. A live stream bubble never blocks the
+ * replace: the page cannot carry it by id, and the callers' pending-turn
+ * reconcilers re-attach a live row the page has not persisted yet. A
+ * standalone interim row is not one of those: they never restore it.
  */
 function pageCoversWindow(previous: ChatMessage[], refreshedIds: Set<string>, refreshedRowIds: Set<number>): boolean {
   return previous.every(
-    message => (message.rowId !== undefined && refreshedRowIds.has(message.rowId)) || refreshedIds.has(message.id)
+    message =>
+      isLiveStreamBubble(message) ||
+      (message.rowId !== undefined && refreshedRowIds.has(message.rowId)) ||
+      refreshedIds.has(message.id)
   )
 }
 
@@ -558,6 +565,16 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
     return true
   }
 
+  // The page rows that actually land on screen. Computed before placing the
+  // previous window so the live-copy check sees the filtered page, not the raw one.
+  const freshRows = dropPageRowsOfStoppedTurns(previous, dropPageFoldsCutByTheBoundary(previous, cut.page))
+  const freshRowHoldsLiveRow = pageHoldsLiveRow(freshRows, previous)
+
+  // A window row with no stored id stays unless the page carries it already,
+  // by its own id or as the hydrated copy of a live row.
+  const windowKeepsUnstoredRow = (message: ChatMessage): boolean =>
+    !refreshedIds.has(message.id) && !freshRowHoldsLiveRow(message)
+
   const place = (messages: ChatMessage[], fresh: boolean): ChatMessage[] => {
     let pending: ChatMessage[] = []
 
@@ -582,8 +599,9 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
       const rowId = covered ? (folded?.rowId ?? message.rowId) : message.rowId
 
       if (rowId === undefined) {
-        // The fresh page's copy of an unstored row wins over the window's.
-        if (fresh || !refreshedIds.has(message.id)) {
+        // The fresh page's copy of an unstored row wins over the window's:
+        // re-appending a live copy the page already holds renders the turn twice.
+        if (fresh || windowKeepsUnstoredRow(message)) {
           pending.push(message)
         }
 
@@ -614,7 +632,6 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
   )
 
   const heldOrder = [...byRowId.keys()]
-  const freshRows = dropPageRowsOfStoppedTurns(previous, dropPageFoldsCutByTheBoundary(previous, cut.page))
   const refreshedTrailing = place(freshRows, true)
 
   const stored = mergedRowOrder(heldOrder, [...durableRowIds(freshRows)]).flatMap(rowId => {
@@ -643,11 +660,14 @@ export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], pre
 
   const anchor = firstDurable === undefined ? -1 : previous.findIndex(message => message.rowId === firstDurable.rowId)
 
-  // A late-glued row can precede rows the page itself puts after it. Only
-  // the displayed overlap proves that conflict, since compaction renumbers rows.
+  // Renumbered or overlapping prefixes need the full merge to preserve live rows.
+  const anchorRowId = firstDurable?.rowId
   const prefixIsEarlier =
     anchor > 0 &&
-    previous.slice(0, anchor).every(message => message.rowId === undefined || !refreshedRowIds.has(message.rowId))
+    anchorRowId !== undefined &&
+    previous.slice(0, anchor).every(message =>
+      message.rowId === undefined || (message.rowId < anchorRowId && !refreshedRowIds.has(message.rowId))
+    )
 
   if (anchor === 0) {
     return retainCompletedTurnTools(refreshedTail, previous)
