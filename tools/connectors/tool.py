@@ -163,8 +163,10 @@ MANAGE_CONNECTIONS_SCHEMA: dict[str, Any] = {
         "Check cached status for hosted accounts (Nous Portal) and plain MCP servers. "
         "Hosted: display, connect, reconnect, rename. Disconnect via portal/desktop only. "
         "Plain MCP (mcp:true): install/update via url or stdio command, enable, disable, remove, authorize. "
-        "Use env_keys and ${VAR} for secrets. Never pass raw tokens or use mcp-remote. Excludes plugin servers. "
-        "Changes require explicit user consent. Cron/headless is read-only. Use connected tools immediately via "
+        "Use env_keys and ${VAR} for secrets. Never raw tokens or mcp-remote. Excludes plugin servers. "
+        "Connector's tools present? Use them, no setup offer. Task clearly needs one disconnected app: call "
+        "'connect' directly; card is not consent. Advice: explain tradeoffs, no card. Skipped row stays skipped. "
+        "Changes need explicit consent. Cron/headless is read-only. Use connected tools via "
         "tool_describe/tool_call. After a skip or timeout, ask again only at user request."
     ),
     "parameters": {
