@@ -308,11 +308,11 @@ def _create_terminal_env_for_file_ops(raw_task_id: str, task_id: str):
     # Same fail-closed requirement probe the terminal tool runs (registry check_fn=
     # check_terminal_requirements): file tools must refuse with the backend's reason rather than
     # rely on constructors alone (an unreachable SSH host only fails at first command otherwise).
-    from terminal_backends.backends import (
+    from terminal_backends.backends import (  # health: allow PLC0415 -- same function-scoped pattern as the terminal_tool import above (backend selection is per-task config)
         _REQUIREMENT_CHECKERS, _check_plugin_requirements, terminal_backend_unavailable_reason)
     checker = _REQUIREMENT_CHECKERS.get(env_type, _check_plugin_requirements)
     if not checker({**config, "env_type": env_type}):
-        from terminal_backends.environment import EnvironmentConnectionError
+        from terminal_backends.environment import EnvironmentConnectionError  # health: allow PLC0415 -- raised only on the refusal path
         raise EnvironmentConnectionError(
             terminal_backend_unavailable_reason() or f"the {env_type!r} backend is not available")
     try:
