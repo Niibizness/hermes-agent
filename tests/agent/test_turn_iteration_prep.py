@@ -112,3 +112,21 @@ def test_response_between_restarts_resets_the_bound(flag):
         restart_count = verdict.restart_count
     assert actions == ["continue"] * (3 * MAX_RETRIES)
     assert agent.steered == []
+
+
+def test_redirect_resets_the_length_continuation_sequence():
+    """A redirect accepted while a length-continuation is pending abandons that reply: the
+    stitched-fragment accumulator and its retry counter must not leak into the corrected answer."""
+    agent = _agent()
+    _retry = TurnRetryState()
+    _retry.restart_with_redirected_messages = True
+    verdict = apply_retry_restarts(
+        agent, _retry=_retry, response=None, interrupted=False, messages=[], conversation_history=[],
+        user_message="hi", api_kwargs={}, current_turn_user_idx=0, final_response=None, retry_count=0,
+        max_retries=MAX_RETRIES, api_call_count=1, restart_count=0, length_continue_retries=2,
+        _preflight_compression_blocked=True, _turn_exit_reason="unknown",
+        truncated_response_parts=[("abandoned fragment", False)],
+    )
+    assert verdict.action == "continue"
+    assert verdict.truncated_response_parts == []
+    assert verdict.length_continue_retries == 0

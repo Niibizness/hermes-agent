@@ -451,6 +451,8 @@ class RetryRestartVerdict:
     api_call_count: Any
     _preflight_compression_blocked: Any
     _turn_exit_reason: Any
+    truncated_response_parts: Any = None
+    length_continue_retries: Any = None
 
 
 def apply_retry_restarts(
@@ -459,6 +461,7 @@ def apply_retry_restarts(
     final_response: Any, retry_count: Any, max_retries: Any, api_call_count: Any,
     restart_count: Any, length_continue_retries: Any,
     _preflight_compression_blocked: Any, _turn_exit_reason: Any,
+    truncated_response_parts: Any = None,
 ) -> RetryRestartVerdict:
     """Consume the ``TurnRetryState`` restart flags after the retry loop, in the original
     priority order. Refunds the iteration budget/count for restarts that produced no valid
@@ -481,6 +484,8 @@ def apply_retry_restarts(
             api_call_count=api_call_count,
             _preflight_compression_blocked=_preflight_compression_blocked,
             _turn_exit_reason=_turn_exit_reason,
+            truncated_response_parts=truncated_response_parts,
+            length_continue_retries=length_continue_retries,
         )
 
     if _retry.restart_with_redirected_messages:
@@ -508,6 +513,11 @@ def apply_retry_restarts(
         api_call_count -= 1
         agent.iteration_budget.refund()
         _retry.restart_with_redirected_messages = False
+        # An accepted redirect abandons the interrupted reply: end the length-continuation
+        # sequence here so the corrected answer is not stitched onto the abandoned fragment
+        # and does not inherit its continuation count.
+        truncated_response_parts = []
+        length_continue_retries = 0
         return _verdict("continue")
 
     if interrupted:
