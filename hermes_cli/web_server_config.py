@@ -19,8 +19,7 @@ from hermes_cli.plugins_cmd_toggle import _discover_context_engines
 from plugins.context_engine import configured_engine, is_turned_off
 from hermes_cli.web_server_memory import _normalize_memory_provider_name
 from speech.transcription.settings import STT_MODEL_CATALOG
-from speech.voice.elevenlabs_live import ELEVENLABS_LIVE_MODELS
-from speech.voice.live_engines import VOICE_CHAT_MODES
+from speech.voice.chat_modes import ELEVENLABS_LIVE_MODELS, VOICE_CHAT_MODES
 from speech.voice.live_auth import AUTH_MODES
 from speech.wake_word.listener import _PROVIDER_PREFERENCE
 from utils import same_base_url_origin

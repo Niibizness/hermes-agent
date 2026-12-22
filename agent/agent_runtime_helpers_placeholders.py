@@ -1,8 +1,11 @@
-"""Interrupt placeholder wording substituted into empty non-final wire rows.
+"""Interrupt status and placeholder wording shared by turn processing and its clients.
 
 Split out of ``agent/agent_runtime_helpers.py`` (code-health size ratchet); a leaf module with no
 imports so every reader (runtime helpers, turn prep, the conversation loop) can import it directly.
 """
+
+# Clients match this prefix to suppress cancellation metadata in assistant prose.
+INTERRUPT_WAITING_FOR_MODEL_PREFIX = "Operation interrupted: waiting for model response ("
 
 # Placeholder for an empty non-final message the provider would reject. This is the single source of
 # the wording: every healing path imports it from here, so healed transcripts read consistently.

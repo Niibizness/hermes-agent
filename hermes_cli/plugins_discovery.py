@@ -272,9 +272,10 @@ def plugins_in_both_lists() -> list[str]:
     """Keys of the plugins the loader skips because both lists name them, by the loader's own
     config read and name matching (path key, bare leaf, manifest name)."""
     winners = resolve_manifest_winners(collect_directory_manifests())
+    winner_keys = frozenset(winners)
     disabled, enabled = _get_disabled_plugins(), _get_enabled_plugins()
     return [key for key, manifest in winners.items()
-            if gate_manifest(manifest, disabled, enabled, frozenset(winners)).error == IN_BOTH_LISTS]
+            if gate_manifest(manifest, disabled, enabled, winner_keys).error == IN_BOTH_LISTS]
 
 
 def gate_manifest(

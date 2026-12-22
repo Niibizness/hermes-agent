@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 
 import { test, vi } from 'vitest'
 
@@ -51,12 +52,11 @@ function makeFakePty(): FakePty {
 }
 
 function makeSender(id: number) {
-  return {
+  return Object.assign(new EventEmitter(), {
     id,
     isDestroyed: () => false,
-    once: vi.fn(),
     send: vi.fn()
-  }
+  })
 }
 
 async function startSession() {
@@ -103,6 +103,7 @@ test('an exited shell releases its PTY handle without waiting for tab dispose', 
   // macOS cannot allocate one (#128942).
   fireExit(fake, { exitCode: 0, signal: null })
   assert.equal(fake.pty.kill.mock.calls.length >= 1, true)
+  assert.equal(sender.listenerCount('destroyed'), 1)
 
   // Killing the handle must not break the buffered-exit delivery: a renderer
   // attaching after the fast exit still gets the output gate's exit payload…
@@ -112,6 +113,7 @@ test('an exited shell releases its PTY handle without waiting for tab dispose', 
   ) => boolean
 
   assert.equal(attach({ sender }, session.id), true)
+  assert.equal(sender.listenerCount('destroyed'), 0)
 
   const exitSend = sender.send.mock.calls.find(([channel]) => String(channel).endsWith(':exit'))
 
@@ -124,17 +126,27 @@ test('an exited shell releases its PTY handle without waiting for tab dispose', 
 })
 
 test('explicit dispose kills the PTY and drops the session', async () => {
-  const { fake, session } = await startSession()
+  const { fake, sender, session } = await startSession()
 
   const dispose = handles.map.get('hermes:terminal:dispose') as (event: unknown, id: string) => boolean
 
+  assert.equal(sender.listenerCount('destroyed'), 1)
   assert.equal(dispose({}, session.id), true)
+  assert.equal(sender.listenerCount('destroyed'), 0)
   assert.equal(fake.pty.kill.mock.calls.length >= 1, true)
 
   const write = handles.map.get('hermes:terminal:write') as (event: unknown, id: string, data: string) => boolean
 
   assert.equal(write({}, session.id, 'echo hi'), false)
   assert.equal(dispose({}, session.id), false)
+})
+
+test('destroying the window disposes a live terminal', async () => {
+  const { fake, sender } = await startSession()
+
+  sender.emit('destroyed')
+  assert.equal(fake.pty.kill.mock.calls.length, 1)
+  assert.equal(sender.listenerCount('destroyed'), 0)
 })
 
 test.each(['write', 'resize'] as const)('%s returns false if the PTY closes before exit delivery', async operation => {

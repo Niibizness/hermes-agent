@@ -416,9 +416,11 @@ def _fit_archive(live_rows, display):
     kept, used, truncated = [], sum(len(json.dumps(row, default=str)) for row in live_rows), False
     for row in reversed(display):
         if row['_row_id'] not in live:
-            used += len(json.dumps(row, default=str))
-            truncated = truncated or used > RESUME_HISTORY_BYTES
             if truncated:
+                continue
+            used += len(json.dumps(row, default=str))
+            if used > RESUME_HISTORY_BYTES:
+                truncated = True
                 continue
         kept.append(row)
     return kept[::-1], truncated

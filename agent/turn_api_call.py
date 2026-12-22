@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional
 
 from agent.error_classifier import FailoverReason
 from agent.interrupt_control import note_model_dispatch
-from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
+from agent.agent_runtime_helpers_placeholders import INTERRUPT_WAITING_FOR_MODEL_PREFIX, hidden_interrupt_placeholder_row
 from agent.message_metadata import append_message
 from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
 from agent.stream_diag import bind_turn_trace
@@ -196,8 +196,6 @@ def handle_api_interrupt(
     """``InterruptedError`` during the provider call: a pending redirect keeps its correction
     queued for the outer-loop rebuild; otherwise keep any streamed partial text so the next
     turn has a record of the half-finished reply."""
-    from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
-
     thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
     flush_pending_moa_usage(agent, interrupt=True)
     # redirect() cancelled only this request: keep the correction queued, clear the

@@ -35,7 +35,7 @@ from typing import Any, Callable, Literal, Optional
 from agent.memory_provider import spawn_context_thread
 from hermes_cli.version_info import hermes_user_agent
 from speech.voice import grok_live
-from speech.voice.live_engines import normalize_voice_chat_mode
+from speech.voice.chat_modes import normalize_voice_chat_mode
 from speech.voice.live_policy import MissingLiveCredential, greeting_text
 from utils.env import is_truthy_value
 

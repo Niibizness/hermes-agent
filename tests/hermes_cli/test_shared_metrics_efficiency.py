@@ -202,6 +202,22 @@ def test_cache_breaks_count_known_causes_once_and_unannounced_cold_reads_as_miss
         (_dims(**ROUTE, cause="toolset_change", prefix_diverged_at="not_measured"), 1)])
 
 
+@pytest.mark.parametrize(("ttl_s", "idle_s", "cause"), [
+    (300, 299, "provider_reported_miss"),
+    (300, 300, "cache_expired"),
+    (300, 600, "cache_expired"),
+    (3600, 600, "provider_reported_miss"),
+    (3600, 3600, "cache_expired"),
+])
+def test_same_route_cold_read_at_cache_expiry(monkeypatch, ttl_s, idle_s, cause):
+    # The classifier still has a process-wide threshold. Exercise both tiers with a fixed clock.
+    monkeypatch.setattr(eff, "CACHE_TTL_S", ttl_s)
+    session = eff.SessionEfficiency()
+    assert session.observe_cache(ROUTE, _usage(9_000, 8_000), 0, 1_000_000_000, expected=False) is None
+    start = (idle_s + 1) * 1_000_000_000
+    assert session.observe_cache(ROUTE, _usage(9_000), start, start + 1, expected=False) == cause
+
+
 @pytest.mark.usefixtures("direct_runtime")
 def test_a_provider_miss_says_whether_hermes_changed_the_prompt_it_resent(tmp_path):
     """Each miss names the first piece of the previous answered request that differs: none when the

@@ -38,6 +38,7 @@ from acp_adapter.permissions import make_approval_callback
 from acp_adapter.provenance import session_provenance_meta
 from acp_adapter.session import SessionManager, SessionState, _expand_acp_enabled_toolsets
 from acp_adapter.tools import build_tool_complete, build_tool_start, coerce_tool_args
+from agent.agent_runtime_helpers_placeholders import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 from agent.context_compressor import (COMPRESSED_SUMMARY_METADATA_KEY, ContextCompressor)
 from session_rules.turns import _may_carry_paraphrased_handoff
 from agent.turn_failure_copy import (
@@ -1106,8 +1107,6 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             final_response = result.get("final_response") or ""  # None on an interrupted turn
             cancelled = bool(state.cancel_event and state.cancel_event.is_set())
             # The local "waiting for model" interrupt status is metadata, not prose; stop_reason carries it.
-            from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
-
             interrupted = bool(result.get("interrupted")) or cancelled
             suppress = interrupted and final_response.startswith(INTERRUPT_WAITING_FOR_MODEL_PREFIX)
             # Send the final text unless already streamed — or if a plugin hook transformed it after.

@@ -758,11 +758,11 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 if not await _idle(30, until_queued=True):
                     return
                 continue
-            now = time.monotonic()
             for platform in list(self._failed_platforms.keys()):
                 if not self._running:
                     return
-                await self._reconnect_failed_platform(platform, now)
+                # A sibling's backoff can expire while the previous connect is pending.
+                await self._reconnect_failed_platform(platform, time.monotonic())
             idle_from = time.monotonic()
             if not await _idle(10):  # re-check every 10 seconds
                 return

@@ -1,5 +1,6 @@
 import base64
 import os
+import threading
 import urllib.parse
 import json
 from contextlib import nullcontext
@@ -49,6 +50,32 @@ def docker_volumes(monkeypatch, tmp_path):
 
 def _no_scope_builder(_home):
     return {"TERMINAL_ENV": "docker", "TERMINAL_DOCKER_VOLUMES": "[]"}
+
+
+@pytest.mark.asyncio
+async def test_local_git_root_probes_file_and_ancestors_off_loop(monkeypatch, tmp_path):
+    root = tmp_path.resolve()
+    (root / ".git").touch()  # A worktree has a file here.
+    target = root / "src" / "module.py"
+    target.parent.mkdir()
+    target.touch()
+    loop_thread = threading.get_ident()
+    original_stat, original_exists = Path.stat, Path.exists
+
+    def checked_stat(path, *args, **kwargs):
+        if path == target:
+            assert threading.get_ident() != loop_thread
+        return original_stat(path, *args, **kwargs)
+
+    def checked_exists(path, **kwargs):
+        if path.name == ".git":
+            assert threading.get_ident() != loop_thread
+        return original_exists(path, **kwargs)
+
+    monkeypatch.setattr(file_routes, "_fs_backend", lambda profile: None)
+    monkeypatch.setattr(Path, "stat", checked_stat)
+    monkeypatch.setattr(Path, "exists", checked_exists)
+    assert await file_routes.fs_git_root(str(target)) == {"root": str(root)}
 
 
 def test_fs_list_sorts_and_hides_noise(client, tmp_path):

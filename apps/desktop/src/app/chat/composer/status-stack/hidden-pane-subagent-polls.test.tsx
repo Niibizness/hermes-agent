@@ -1,4 +1,5 @@
-import { cleanup, render } from '@testing-library/react'
+import { act, cleanup, render } from '@testing-library/react'
+import { Profiler } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { PaneVisibleContext } from '@/components/pane-shell/pane-visibility'
@@ -101,6 +102,30 @@ describe('hidden-pane subagent polls', () => {
     view.rerender(transcriptTree(false))
     await vi.advanceTimersByTimeAsync(6_000)
     expect(tailCalls()).toBe(1 + 3)
+  })
+
+  it('keeps polling without committing an unchanged transcript and shows a changed tail', async () => {
+    const commits = vi.fn()
+    const view = render(
+      <Profiler id="transcript" onRender={commits}>
+        {transcriptTree(true)}
+      </Profiler>
+    )
+    const advance = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms)
+      })
+
+    await advance(0)
+    await advance(2000)
+    commits.mockClear()
+    await advance(4000)
+    expect(tailCalls()).toBe(4)
+    expect(commits).not.toHaveBeenCalled()
+
+    request.mockResolvedValueOnce({ available: true, text: 'updated', truncated: false })
+    await advance(2000)
+    expect(view.container.querySelector('pre')?.textContent).toBe('updated')
   })
 
   it('visible snapshot tile skips in-tick polls while the document is hidden', async () => {

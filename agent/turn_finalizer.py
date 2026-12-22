@@ -12,6 +12,7 @@ import time
 from contextlib import suppress
 from typing import Any, Callable, List, Optional, Tuple
 
+from agent.agent_runtime_helpers_placeholders import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.delegation_context import is_dispatcher_owned_worker_context
 from agent.interrupt_control import interrupted_during_api_call_reason
@@ -187,7 +188,6 @@ def _resolve_budget_fallback(
                 # The turn ends interrupted, so the pending interrupt message is returned
                 # for requeue instead of being cleared behind a fallback summary. A redirect
                 # also ends it: the budget is spent, so there is no loop to restart into.
-                from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
                 interrupted = True
                 _turn_exit_reason = interrupted_during_api_call_reason(agent)
                 final_response = f"{INTERRUPT_WAITING_FOR_MODEL_PREFIX}{time.time() - _summary_start:.1f}s elapsed)."
@@ -383,8 +383,11 @@ def _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_r
         except Exception:
             logger.debug("turn-end activity stamp failed", exc_info=True)
     _last_msg_role = messages[-1].get("role") if messages else None
+    pending_tool = _last_msg_role == "tool" and not interrupted
+    if not logger.isEnabledFor(logging.WARNING if pending_tool else logging.INFO):
+        return
     _last_tool_name = None
-    if _last_msg_role == "tool":
+    if pending_tool:
         # Walk back to the assistant message with the tool call.
         for _m in reversed(messages):
             if _m.get("role") == "assistant" and _m.get("tool_calls"):
@@ -414,7 +417,7 @@ def _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_r
         agent.session_id or "none",
         *((_turn_origin,) if _turn_origin else ()),
     )
-    if _last_msg_role == "tool" and not interrupted:
+    if pending_tool:
         logger.warning(
             "Turn ended with pending tool result (agent may appear stuck). "
             + _diag_msg + " last_tool=%s",

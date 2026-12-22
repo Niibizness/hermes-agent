@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { memo } from 'react'
+import { memo, useMemo } from 'react'
 
 import type { AppLayoutProgressProps } from '../app/interfaces.js'
 import { toggleTodoCollapsed, useTurnSelector } from '../app/turnStore.js'
@@ -32,6 +32,7 @@ export const StreamingAssistant = memo(function StreamingAssistant({
 }: StreamingAssistantProps) {
   const ui = useStore($uiState)
   const streamSegments = useTurnSelector(state => state.streamSegments)
+  const segments = useMemo(() => groupedSegments(streamSegments), [streamSegments])
   const streamPendingTools = useTurnSelector(state => state.streamPendingTools)
   const streaming = useTurnSelector(state => state.streaming)
   const activeTools = useTurnSelector(state => state.tools)
@@ -46,7 +47,7 @@ export const StreamingAssistant = memo(function StreamingAssistant({
   // back into settled history (prevMsg). Tracking the predecessor rather than
   // the live text is what keeps the streaming block from jumping when it
   // flushes into a settled segment.
-  const blocks: LiveBlock[] = groupedSegments(streamSegments).map((msg, i) => ({ key: `seg:${i}`, msg }))
+  const blocks: LiveBlock[] = segments.map((msg, i) => ({ key: `seg:${i}`, msg }))
 
   if (activeTools.length) {
     blocks.push({ key: 'active-tools', msg: { kind: 'trail', role: 'system', text: '' }, tools: activeTools })

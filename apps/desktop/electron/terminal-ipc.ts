@@ -260,6 +260,7 @@ export function registerTerminalIpc({
     }
 
     terminalSessions.delete(id)
+    sessionInfo.removeDestroyedListener()
 
     try {
       sessionInfo.pty.kill()
@@ -414,13 +415,16 @@ export function registerTerminalIpc({
       sendExit: payload => send('exit', payload)
     })
 
+    const onDestroyed = () => disposeTerminalSession(id)
     terminalSessions.set(id, {
       outputGate,
       pty: ptyProcess,
+      removeDestroyedListener: () => event.sender.removeListener('destroyed', onDestroyed),
       webContentsId: event.sender.id,
       ...(sshTarget ? { sshScope: sshTarget.scope, remoteCwd: String(payload?.cwd || '') } : {})
     })
 
+    event.sender.once('destroyed', onDestroyed)
     ptyProcess.onData(data => outputGate.data(data))
     ptyProcess.onExit(({ exitCode, signal }) => {
       outputGate.exit({ code: exitCode, signal: signal == null ? null : String(signal) })
@@ -436,7 +440,6 @@ export function registerTerminalIpc({
         // Already reaped.
       }
     })
-    event.sender.once('destroyed', () => disposeTerminalSession(id))
 
     return { connectionId: spawnedOn(owner, sshTarget), cwd: sshTarget ? null : cwd, id, shell: sshTarget ? 'ssh' : name }
   })

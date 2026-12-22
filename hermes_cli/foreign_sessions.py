@@ -218,15 +218,21 @@ def _walk(source: str, root: Optional[Path] = None) -> list[tuple[Path, os.stat_
     return found
 
 
-def _list_sessions(source: str, root: Optional[Path]) -> list[ForeignSession]:
-    parse = _parser(source)
+def _list_sessions(source: str, root: Optional[Path], *other_roots: tuple[str, Optional[Path]],
+                   limit: int = 0) -> list[ForeignSession]:
+    candidates = [(name, path, st.st_mtime) for name, directory in ((source, root), *other_roots)
+                  for path, st in _walk(name, directory)]
+    if other_roots:
+        candidates.sort(key=lambda item: item[2], reverse=True)
     results: list[ForeignSession] = []
-    for path, st in _walk(source, root):
-        parsed = parse(path)
+    for name, path, mtime in candidates:
+        parsed = _parser(name)(path)
         if parsed["turns"]:
-            results.append(ForeignSession(source, path, st.st_mtime, parsed["cwd"], parsed["title_guess"],
+            results.append(ForeignSession(name, path, mtime, parsed["cwd"], parsed["title_guess"],
                                           len(parsed["turns"]), parsed["session_id"]))
-    return results
+            if len(results) == limit:
+                break
+    return results[:limit] if limit and limit < 0 else results
 
 
 def import_foreign_session(source: str, path) -> str:
@@ -269,10 +275,10 @@ def import_foreign_session(source: str, path) -> str:
 def gather_foreign_sessions(source: Optional[str] = None, *, claude_root: Optional[Path] = None,
                             codex_root: Optional[Path] = None, limit: int = 25) -> list[ForeignSession]:
     """List foreign sessions across sources, newest first."""
-    sessions = [s for name, root in (("claude", claude_root), ("codex", codex_root)) if source in (None, name)
-                for s in _list_sessions(name, root)]
-    sessions.sort(key=lambda s: s.mtime, reverse=True)
-    return sessions[:limit] if limit else sessions
+    if source is None:
+        return _list_sessions("claude", claude_root, ("codex", codex_root), limit=limit)
+    roots = {"claude": claude_root, "codex": codex_root}
+    return _list_sessions(source, roots[source], limit=limit) if source in roots else []
 
 
 def pick_foreign_session(source: Optional[str] = None, *, limit: int = 25) -> Optional[ForeignSession]:

@@ -44,6 +44,33 @@ def _install_clock(monkeypatch, clock: "_Clock") -> None:
         monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=clock))
 
 
+@pytest.mark.asyncio
+async def test_platform_due_during_slow_connect_retries_in_same_pass(monkeypatch):
+    runner = _make_runner()
+    clock = _Clock(suspend_at=0)
+    _install_clock(monkeypatch, clock)
+    runner._failed_platforms = {
+        Platform.TELEGRAM: {"next_retry": clock(), "hot_start": True},
+        Platform.DISCORD: {"next_retry": clock() + 30, "hot_start": True},
+    }
+    attempts = []
+
+    async def connect(platform, info):
+        attempts.append(platform)
+        clock.t += 40
+
+    async def sleep(seconds):
+        clock.sleep(seconds)
+        if attempts or clock.sleeps > 20:
+            runner._running = False  # Stop at the first post-pass idle.
+
+    monkeypatch.setattr(runner, "_hot_start_queued_platform", connect)
+    with patch("asyncio.sleep", side_effect=sleep):
+        await runner._platform_reconnect_watcher()
+
+    assert attempts == [Platform.TELEGRAM, Platform.DISCORD]
+
+
 @pytest.mark.parametrize("threshold, expect_flag", [(7200, False), (60, True)])
 @pytest.mark.asyncio
 async def test_primary_watcher_retries_before_escalating_across_a_suspend(monkeypatch, threshold, expect_flag):

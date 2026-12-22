@@ -427,8 +427,9 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
                 if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
                     continue
                 try:
-                    frontmatter, description = _memo_parse(
-                        "row", skill_md, _read_skill_text(skill_md)[:4000], _catalog_row_fields)
+                    with skill_md.open(encoding="utf-8-sig", errors="replace") as stream:
+                        prefix = stream.read(4000)
+                    frontmatter, description = _memo_parse("row", skill_md, prefix, _catalog_row_fields)
                     if not isinstance(description, str):  # memo-shared value: detach it
                         description = copy.deepcopy(description)
                     rows.append((

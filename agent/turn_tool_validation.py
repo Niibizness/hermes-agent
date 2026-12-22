@@ -42,6 +42,7 @@ class ToolValidationVerdict:
     action: str
     result: Optional[dict[str, Any]]
     mixed_invalid_batch: bool
+    taken_ids: set[str]
 
 
 def _preview_name(name: str) -> str:
@@ -133,7 +134,7 @@ def _fill_missing_call_ids(tool_calls: Any) -> None:
             tc.id = deterministic_call_id(tc.function.name, _normalize_tool_args(tc.function.arguments), index)
 
 
-def repair_turn_tool_ids(agent, assistant_message, messages, *, initial=False) -> dict | None:
+def repair_turn_tool_ids(agent, assistant_message, *, taken: set[str], initial=False) -> dict | None:
     """Keep native replay in step with call/result IDs, including post-filter repairs."""
     tool_calls = assistant_message.tool_calls
     data = getattr(assistant_message, "provider_data", None)
@@ -144,11 +145,6 @@ def repair_turn_tool_ids(agent, assistant_message, messages, *, initial=False) -
     # pre-API sanitizer keeps only the first call/result per id, and the desktop
     # binds each tool card to its call id. Some providers name every call
     # "call_0", so an id already used earlier in the session counts as taken.
-    taken = {
-        coalesce_tool_call_id(tc)
-        for msg in messages if msg.get("role") == "assistant"
-        for tc in msg.get("tool_calls") or ()
-    }
     if initial:
         agent._uniquify_tool_call_ids(tool_calls, taken=taken)
     normalize_provider_tool_call_ids(tool_calls)
@@ -289,10 +285,18 @@ def validate_tool_calls(
     from agent.transports.video_read import VIDEO_READ_TOOL
     valid_names = {*agent.valid_tool_names, VIDEO_READ_TOOL}
 
-    def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ToolValidationVerdict:
-        return ToolValidationVerdict(action=action, result=result, mixed_invalid_batch=_mixed_invalid_batch)
+    # Successful validation leaves history unchanged until the post-filter ID repair.
+    taken_ids = {
+        coalesce_tool_call_id(tc)
+        for msg in messages if msg.get("role") == "assistant"
+        for tc in msg.get("tool_calls") or ()
+    }
 
-    provider_data = repair_turn_tool_ids(agent, assistant_message, messages, initial=True)
+    def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ToolValidationVerdict:
+        return ToolValidationVerdict(action=action, result=result, mixed_invalid_batch=_mixed_invalid_batch,
+                                     taken_ids=taken_ids)
+
+    provider_data = repair_turn_tool_ids(agent, assistant_message, taken=taken_ids, initial=True)
 
     # Repair mismatched tool names before validating (model hallucinations).
     repaired_ids = set()

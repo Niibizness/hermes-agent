@@ -4,10 +4,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { Markdown } from "@/components/Markdown";
 import { PageHeaderProvider } from "@/contexts/PageHeaderProvider";
 import { ProfileProvider } from "@/contexts/ProfileProvider";
 import { SystemActionsProvider } from "@/contexts/SystemActions";
 import { usePageHeader } from "@/contexts/usePageHeader";
+import { useSidebarStatus } from "@/hooks/useSidebarStatus";
 import { I18nProvider } from "@/i18n";
 
 // Static on purpose: a dynamic import inside a test charges the page's cold
@@ -43,7 +45,7 @@ vi.mock("@/components/PlatformsCard", () => ({ PlatformsCard: () => null }));
 // Passthrough so transcript assertions can see exactly what text the
 // Markdown path would put in the DOM (React escapes it, like production).
 vi.mock("@/components/Markdown", () => ({
-  Markdown: ({ content }: { content: string }) => <div data-testid="markdown">{content}</div>,
+  Markdown: vi.fn(({ content }: { content: string }) => <div data-testid="markdown">{content}</div>),
 }));
 
 let container: HTMLDivElement;
@@ -67,7 +69,7 @@ function click(el: Element | null) {
 
 const button = (label: string) => document.querySelector(`button[aria-label="${label}"]`);
 
-async function renderSessionsPage(rows: Record<string, unknown>[]) {
+async function renderSessionsPage(rows: Record<string, unknown>[], page = <SessionsPage />) {
   // Page list uses limit 20; the overview tab's recent-cards fetch uses 50 —
   // keep the overview empty so the list view (with row actions) renders.
   apiMocks.getSessions.mockImplementation(async (limit: number) => ({
@@ -86,7 +88,7 @@ async function renderSessionsPage(rows: Record<string, unknown>[]) {
           <SystemActionsProvider>
             <ProfileProvider>
               <PageHeaderProvider pluginTabs={[]}>
-                <SessionsPage />
+                {page}
               </PageHeaderProvider>
             </ProfileProvider>
           </SystemActionsProvider>
@@ -122,7 +124,46 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root?.unmount());
   container?.remove();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it("pauses both dashboard polls while hidden and resumes each at its own interval", async () => {
+  function WithSidebar() {
+    useSidebarStatus();
+    return <SessionsPage />;
+  }
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  const setHidden = (value: boolean) => act(async () => {
+    hidden.mockReturnValue(value);
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  const advance = (ms: number) => act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+  const overviewCalls = () => apiMocks.getSessions.mock.calls.filter(([limit]) => limit === 50).length;
+
+  await renderSessionsPage(
+    [{ id: "sid", source: "cli", title: "Listed", started_at: 1, last_active: 1, message_count: 1 }],
+    <WithSidebar />,
+  );
+  expect(apiMocks.getStatus).not.toHaveBeenCalled();
+  expect(overviewCalls()).toBe(0);
+  await setHidden(false);
+  expect(apiMocks.getStatus).toHaveBeenCalledTimes(2);
+  expect(overviewCalls()).toBe(1);
+  await advance(10_000);
+  expect(apiMocks.getStatus).toHaveBeenCalledTimes(5);
+  expect(overviewCalls()).toBe(3);
+  await setHidden(true);
+  await advance(20_000);
+  expect(apiMocks.getStatus).toHaveBeenCalledTimes(5);
+  expect(overviewCalls()).toBe(3);
+  await setHidden(false);
+  expect(apiMocks.getStatus).toHaveBeenCalledTimes(7);
+  expect(overviewCalls()).toBe(4);
 });
 
 describe("SessionsPage per-row profile routing (#99387)", () => {
@@ -159,7 +200,7 @@ describe("SessionsPage per-row profile routing (#99387)", () => {
     expect(apiMocks.deleteSession).toHaveBeenCalledWith("sid-guanli", "guanli");
   });
 
-  it("routes a search result through the profile stamped on that result", async () => {
+  async function searchForSession(query: string) {
     apiMocks.searchSessions.mockResolvedValue({
       results: [
         { id: "sid-worker", session_id: "sid-worker", profile: "worker", source: "cli", model: null,
@@ -177,11 +218,39 @@ describe("SessionsPage per-row profile routing (#99387)", () => {
     const search = document.querySelector<HTMLInputElement>('input[placeholder]');
     if (!search) throw new Error("search input not rendered");
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "found");
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, query);
       search.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await waitFor(() => document.body.textContent?.includes("Search hit") === true);
+  }
 
+  it("shares original-case terms across matches and scrolls to the first hit", async () => {
+    await searchForSession("Found   other");
+    apiMocks.getSessionMessages.mockResolvedValue({
+      messages: [
+        { role: "user", content: "FOUND it" },
+        { role: "assistant", content: "Other result" },
+        { role: "user", content: "unrelated" },
+      ],
+    });
+    vi.mocked(Markdown).mockClear();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await act(async () => click(button("Delete session")!.closest("div.cursor-pointer")));
+    const hits = document.querySelectorAll<HTMLElement>("[data-search-hit]");
+    expect(hits).toHaveLength(2);
+    hits[0]!.scrollIntoView = vi.fn();
+    const terms = vi.mocked(Markdown).mock.calls.map(([props]) => props.highlightTerms);
+    expect(terms[0]).toEqual(["Found", "other"]);
+    expect(terms[1]).toBe(terms[0]);
+    expect(terms[2]).toBeUndefined();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(hits[0]!.scrollIntoView).toHaveBeenCalledOnce();
+  });
+
+  it("routes a search result through the profile stamped on that result", async () => {
+    await searchForSession("found");
     await act(async () => click(button("Delete session")));
     await waitFor(() => Boolean(document.querySelector('[role="alertdialog"]')));
     const confirm = Array.from(document.querySelectorAll('[role="alertdialog"] button')).find(

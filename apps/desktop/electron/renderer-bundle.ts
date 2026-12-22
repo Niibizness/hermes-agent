@@ -74,22 +74,29 @@ export interface RendererBundleDeps {
   existsSync?: (file: string) => boolean
 }
 
+interface RendererIndex {
+  indexPath: string
+  html: string
+}
+
 /** The readable `index.html` candidates, deduped, in order. Probed by reading, never by stat:
  * statting a path inside app.asar goes through Electron's asar shim, which constructs the
  * deprecated fs.Stats and prints DEP0180 on every packaged launch (#96857). */
 export function presentRendererIndexes(
   candidates: readonly string[],
   { readFileSync = fs.readFileSync }: RendererBundleDeps = {}
-): string[] {
-  return [...new Set(candidates)].filter(candidate => {
-    try {
-      readFileSync(candidate, 'utf8')
+): RendererIndex[] {
+  const present: RendererIndex[] = []
 
-      return true
+  for (const indexPath of new Set(candidates)) {
+    try {
+      present.push({ indexPath, html: readFileSync(indexPath, 'utf8') })
     } catch {
-      return false
+      continue
     }
-  })
+  }
+
+  return present
 }
 
 /** Vite's build-time graph avoids opening megabytes of lazy chunks at startup.
@@ -173,14 +180,15 @@ function manifestAssetRefs(
  * caller's own existence gate owns unreadable/missing files). Non-empty ⇒ torn:
  * loading it produces the "Failed to fetch dynamically imported module" crash.
  */
-export function missingRendererAssets(indexPath: string, deps: RendererBundleDeps = {}): string[] {
+export function missingRendererAssets(index: string | RendererIndex, deps: RendererBundleDeps = {}): string[] {
   const { readFileSync = fs.readFileSync, existsSync = fs.existsSync } = deps
+  const indexPath = typeof index === 'string' ? index : index.indexPath
   const dir = path.dirname(indexPath)
 
   let html: string
 
   try {
-    html = readFileSync(indexPath, 'utf8')
+    html = typeof index === 'string' ? readFileSync(index, 'utf8') : index.html
   } catch {
     return []
   }

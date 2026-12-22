@@ -1157,7 +1157,8 @@ class AIAgent(
         tool_call_id = history[tool_index].get("tool_call_id") if 0 <= tool_index < len(history) else None
         if not tool_call_id:
             return False
-        for prior in reversed(history[:tool_index]):
+        for index in range(tool_index - 1, -1, -1):
+            prior = history[index]
             role = prior.get("role")
             if role == "assistant":
                 return cls._assistant_has_todo_tool_call(prior, tool_call_id)
@@ -1279,6 +1280,8 @@ class AIAgent(
     def _deduplicate_tool_calls(tool_calls: list) -> list:
         """Drop duplicate (tool_name, arguments) pairs in one turn (first wins). Valid JSON arguments are
         canonicalized so key order/whitespace can't evade dedup; returns the original list when nothing was removed."""
+        if len(tool_calls) <= 1:
+            return tool_calls
         seen, unique = set(), []
         for tc in tool_calls:
             arguments = tc.function.arguments

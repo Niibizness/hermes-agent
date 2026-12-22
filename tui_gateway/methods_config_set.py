@@ -8,7 +8,7 @@ import os
 
 from hermes_cli.config_backend import ConfigWriteError
 from hermes_constants import INDICATOR_STYLES
-from speech.voice.live_engines import VOICE_CHAT_MODES
+from speech.voice.chat_modes import VOICE_CHAT_MODES
 
 from .method_ctx import HandlerRegistry, bind_module
 

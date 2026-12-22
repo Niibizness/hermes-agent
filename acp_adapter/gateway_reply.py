@@ -7,6 +7,8 @@ import logging
 
 import acp
 
+from agent.agent_runtime_helpers_placeholders import INTERRUPT_WAITING_FOR_MODEL_PREFIX
+
 logger = logging.getLogger(__name__)
 
 
@@ -99,8 +101,6 @@ class GatewayReplyMixin:
 
     def _final_remainder(self, aid, payload):
         """The part of the settled reply the editor has not been shown yet (exactly-once text)."""
-        from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
-
         text = _text(payload)
         streamed = self._streamed.pop(aid, "")
         shown = self._segments.pop(aid, [])

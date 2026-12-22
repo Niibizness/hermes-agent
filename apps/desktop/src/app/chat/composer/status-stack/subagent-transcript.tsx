@@ -26,6 +26,15 @@ export function SubagentTranscript({ sessionId, subagentId }: { sessionId: strin
     let pending = false
     const owner = JSON.stringify(knownOwnerForSession(sessionId))
 
+    const publish = ({ available, text, truncated }: Tail) => {
+      const bounded = typeof text === 'string' ? text.slice(-16384) : ''
+      setTail(previous =>
+        previous && previous.available === available && previous.text === bounded && previous.truncated === truncated
+          ? previous
+          : { available, text: bounded, truncated }
+      )
+    }
+
     const refresh = async () => {
       if (pending || document.visibilityState === 'hidden') {
         return
@@ -40,15 +49,11 @@ export function SubagentTranscript({ sessionId, subagentId }: { sessionId: strin
         })
 
         if (!cancelled && owner === JSON.stringify(knownOwnerForSession(sessionId))) {
-          setTail({
-            available: result.available,
-            text: typeof result.text === 'string' ? result.text.slice(-16384) : '',
-            truncated: result.truncated
-          })
+          publish(result)
         }
       } catch {
         if (!cancelled) {
-          setTail({ available: false, text: '', truncated: false })
+          publish({ available: false, text: '', truncated: false })
         }
       } finally {
         pending = false

@@ -192,10 +192,18 @@ def retire_prunable(conn, session_ids, *, media_root, filter_quiet=None):
     A Bot Chat's mailbox receipts also outlive the horizon. A caller-named API id is not derived:
     its marker ages out, so the caller can use that id again, as for any other swept session."""
     swept, (conversations, derived) = set(session_ids), _local_conversations(conn)
+    eligibility = {}
 
     def removable(sid):
-        whole = conversations.get(sid, (sid,))
-        return swept.issuperset(whole) and not any(conn.execute(_LIVE_LEDGER_SQL, (x, x)).fetchone() for x in whole)
+        whole = conversations.get(sid)
+        if whole is None:
+            return conn.execute(_LIVE_LEDGER_SQL, (sid, sid)).fetchone() is None
+        # All members share one tuple. Its identity avoids hashing the entire lineage per member.
+        key = id(whole)
+        if key not in eligibility:
+            eligibility[key] = swept.issuperset(whole) and not any(
+                conn.execute(_LIVE_LEDGER_SQL, (x, x)).fetchone() for x in dict.fromkeys(whole))
+        return eligibility[key]
     quiet = [sid for sid in session_ids if removable(sid)]
     if filter_quiet is not None and quiet:
         # Iterate to fixed point so compression-parent retention and whole-conversation

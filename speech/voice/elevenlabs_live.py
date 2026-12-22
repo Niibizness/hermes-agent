@@ -35,7 +35,6 @@ logger = logging.getLogger(__name__)
 API_BASE_URL = "https://api.elevenlabs.io"
 REALTIME_WS_URL = "wss://api.elevenlabs.io/v1/convai/realtime"
 DEFAULT_ELEVENLABS_LIVE_MODEL = "eleven_realtime_v1_mini"
-ELEVENLABS_LIVE_MODELS = ("eleven_realtime_v1_mini", "eleven_realtime_v1_max")
 DEFAULT_ELEVENLABS_LIVE_VOICE = "brian"
 SAMPLE_RATE = 24_000
 CLIENT_SECRET_SECONDS = 300

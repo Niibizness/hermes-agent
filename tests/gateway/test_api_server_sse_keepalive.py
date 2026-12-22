@@ -37,31 +37,45 @@ async def test_idle_openai_stream_writes_keepalive_before_remote_client_deadline
     """Chat/Responses streams (``_iter_stream_items``) keep the wire alive inside the client window."""
     assert api_server.CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS <= REMOTE_CLIENT_IDLE_DEADLINE_S
 
-    # Module-local fake clock: each read is one keepalive interval later, so the poll loop
-    # observes an idle stream without waiting real seconds (asyncio keeps the real clock).
-    reads = [0.0]
-    step = api_server.CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS
-
-    def monotonic():
-        reads[0] += step
-        return reads[0]
-
-    monkeypatch.setattr(routes, "time", types.SimpleNamespace(monotonic=monotonic))
     stream_q: asyncio.Queue = asyncio.Queue()
     agent_task = asyncio.get_running_loop().create_future()
     response = _RecordingResponse()
+    waits = []
 
-    async def _finish_after_first_keepalive():
-        while not response.writes:
-            await asyncio.sleep(0.05)
-        agent_task.set_result(None)
+    def expire_immediately(delay):
+        waits.append(delay)
+        if len(waits) == 2:
+            agent_task.set_result(None)  # Exercise the fallback without an EOS sentinel.
+        return asyncio.timeout(0)
 
-    finisher = asyncio.create_task(_finish_after_first_keepalive())
+    monkeypatch.setattr(routes, "asyncio", types.SimpleNamespace(
+        timeout=expire_immediately, QueueEmpty=asyncio.QueueEmpty,
+    ))
     items = [item async for item in _iter_stream_items(stream_q, agent_task, response)]
-    await finisher
 
     assert items == []
-    assert response.writes[0] == b": keepalive\n\n"
+    assert waits == [api_server.CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS] * 2
+    assert response.writes == [b": keepalive\n\n"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_aborted_producer_wakes_idle_stream_before_keepalive(adapter, cancel):
+    async def fail(**kwargs):
+        raise RuntimeError("producer failed")
+
+    queue = api_server.ThreadSafeAsyncQueue()
+    task, _ = adapter._spawn_stream_agent(queue, run_agent=fail)
+    if cancel:
+        task.cancel()
+    response = _RecordingResponse()
+    stream = _iter_stream_items(queue, task, response)
+    try:
+        assert await asyncio.wait_for(anext(stream), timeout=2) is None
+        assert response.writes == []
+    finally:
+        await asyncio.gather(task, return_exceptions=True)
+        await stream.aclose()
 
 
 @pytest.mark.asyncio

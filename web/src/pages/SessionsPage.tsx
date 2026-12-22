@@ -30,6 +30,7 @@ import {
   Archive,
 } from "lucide-react";
 import { api } from "@/lib/api";
+import { pollWhileVisible } from "@/hooks/useSidebarStatus";
 import { formatSessionPruneResult } from "@/lib/session-prune";
 import { shouldRefreshSessions } from "@/lib/session-refresh";
 import {
@@ -216,7 +217,7 @@ function MessageBubble({
   highlight,
 }: {
   msg: SessionMessage;
-  highlight?: string;
+  highlight?: { terms: string[]; lowerTerms: string[] };
 }) {
   const { t } = useI18n();
 
@@ -299,17 +300,13 @@ function MessageBubble({
       ? `${t.sessions.roles.tool}: ${msg.tool_name}`
       : style.label;
 
-  // Check if any search term appears as a prefix of any word in content
   const isHit = (() => {
     if (!highlight || !msg.content) return false;
     const content = msg.content.toLowerCase();
-    const terms = highlight.toLowerCase().split(/\s+/).filter(Boolean);
-    return terms.some((term) => content.includes(term));
+    return highlight.lowerTerms.some((term) => content.includes(term));
   })();
 
-  // Split search query into terms for inline highlighting
-  const highlightTerms =
-    isHit && highlight ? highlight.split(/\s+/).filter(Boolean) : undefined;
+  const highlightTerms = isHit ? highlight?.terms : undefined;
 
   return (
     <div
@@ -359,7 +356,7 @@ function MessageList({
   highlight,
 }: {
   messages: SessionMessage[];
-  highlight?: string;
+  highlight?: { terms: string[]; lowerTerms: string[] };
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -390,7 +387,7 @@ function MessageList({
 function SessionRow({
   session,
   snippet,
-  searchQuery,
+  highlight,
   isExpanded,
   isSelected,
   onToggle,
@@ -677,7 +674,7 @@ function SessionRow({
             </p>
           )}
           {messages && messages.length > 0 && (
-            <MessageList messages={messages} highlight={searchQuery} />
+            <MessageList messages={messages} highlight={highlight} />
           )}
         </div>
       )}
@@ -743,6 +740,10 @@ export default function SessionsPage() {
   const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const highlight = useMemo(() => {
+    const terms = search.split(/\s+/).filter(Boolean);
+    return terms.length ? { terms, lowerTerms: terms.map((t: string) => t.toLowerCase()) } : undefined;
+  }, [search]);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [searchResults, setSearchResults] = useState<
     SessionSearchResult[] | null
@@ -1082,11 +1083,10 @@ export default function SessionsPage() {
         })
         .catch(() => {});
     };
-    loadOverview();
-    const id = setInterval(loadOverview, 5000);
+    const stopPolling = pollWhileVisible(loadOverview, 5000);
     return () => {
       cancelled = true;
-      clearInterval(id);
+      stopPolling();
     };
   }, [loadSessions, sessionQueryOptions]);
 
@@ -2036,7 +2036,7 @@ export default function SessionsPage() {
                   key={s.id}
                   session={s}
                   snippet={snippetMap.get(s.id)}
-                  searchQuery={search || undefined}
+                  highlight={highlight}
                   isExpanded={expandedId === s.id}
                   isSelected={selectedIds.has(s.id)}
                   onToggle={() =>
@@ -2136,6 +2136,7 @@ export default function SessionsPage() {
 }
 
 interface SessionRowProps {
+  highlight?: { terms: string[]; lowerTerms: string[] };
   isExpanded: boolean;
   isSelected: boolean;
   onDelete: () => void;
@@ -2144,7 +2145,6 @@ interface SessionRowProps {
   onSelectClick: (event: React.MouseEvent) => void;
   onToggle: () => void;
   resumeInChatEnabled: boolean;
-  searchQuery?: string;
   session: SessionInfo;
   snippet?: string;
 }

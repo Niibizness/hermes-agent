@@ -130,15 +130,8 @@ def _ensure_file_checkpoint(agent, function_name: str, function_args: dict, effe
 
 
 def _budget_for_agent(agent) -> BudgetConfig:
-    """Tool-result BudgetConfig scaled to the agent's context window. Unknown length goes
-    through ``budget_for_context_window(None)`` (not DEFAULT_BUDGET) so the MCP threshold
-    override still applies.
-
-    Large-context models keep the historical 100K/200K char defaults; small models (e.g. a 65K-token local
-    model switched into mid-session) get a budget proportional to their window so a single large tool result
-    can't push the request past the model's limit (#23767). Falls back to the default budget when the
-    context length isn't resolvable.
-    """
+    """Scale the batch budget to the current model's window (#23767). Pass unknown
+    windows through budget_for_context_window(None) to retain the MCP override."""
     try:
         ctx = getattr(getattr(agent, "context_compressor", None), "context_length", None)
         return budget_for_context_window(int(ctx) if ctx else None)
@@ -1598,14 +1591,15 @@ def _unfinished_tool_result(agent, ref: _ToolCallRef, *, timed_out: bool, timeou
     return function_result, tool_duration, effect_disposition
 
 
-def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
+def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0,
+                                  *, finalize: bool = True, budget: BudgetConfig | None = None) -> None:
     """Execute tool calls concurrently; each result is durable as soon as it finishes and the
     transcript lists them in original call order (``agent.tool_batch_publication``).
     ``finalize=False`` skips end-of-batch budget enforcement and /steer injection (the
     segmented dispatcher owns turn-end work)."""
     tool_calls = assistant_message.tool_calls
     num_tools = len(tool_calls)
-    _tool_budget = _budget_for_agent(agent)  # once per turn, not per result
+    _tool_budget = budget if budget is not None else _budget_for_agent(agent)
 
     if agent._interrupt_requested:
         print(f"{agent.log_prefix}⚡ Interrupt: skipping {num_tools} tool call(s)")
@@ -1892,23 +1886,26 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
     return True
 
 
-def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
+def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0,
+                                  *, finalize: bool = True, budget: BudgetConfig | None = None) -> None:
     from types import SimpleNamespace
     from agent.terminal_approval_batch import terminal_approval_batch, terminal_approval_runs
+    if budget is None:
+        budget = _budget_for_agent(agent)
     for calls in terminal_approval_runs(agent, assistant_message.tool_calls):
         with terminal_approval_batch(agent, calls, messages, effective_task_id):
-            _execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=calls), messages, effective_task_id, api_call_count, finalize=False)
+            _execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=calls), messages, effective_task_id,
+                                           api_call_count, finalize=False, budget=budget)
         if getattr(agent, "_incremental_persistence_failed", False):
             return
     if finalize:
-        _finalize_tool_batch(agent, messages, effective_task_id, len(assistant_message.tool_calls), _budget_for_agent(agent))
+        _finalize_tool_batch(agent, messages, effective_task_id, len(assistant_message.tool_calls), budget)
 
 
-def _execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
-    """Execute tool calls sequentially (single calls or interactive tools). ``finalize=False``
-    skips end-of-batch budget enforcement and /steer injection (the segmented dispatcher
-    owns turn-end work)."""
-    _tool_budget = _budget_for_agent(agent)  # once per turn, not per result
+def _execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0,
+                                   *, finalize: bool = True, budget: BudgetConfig | None = None) -> None:
+    """Run one approval group. The enclosing batch owns budgeting and /steer when finalize=False."""
+    _tool_budget = budget if budget is not None else _budget_for_agent(agent)
     tool_calls = assistant_message.tool_calls
 
     for i, tool_call in enumerate(tool_calls, 1):
@@ -1979,18 +1976,19 @@ def execute_tool_calls_segmented(agent, assistant_message, messages: list, effec
     if segments is None:
         segments = plan_tool_execution(agent, assistant_message.tool_calls, effective_task_id)
 
+    budget = _budget_for_agent(agent)
     for kind, calls in segments:
         if getattr(agent, "_incremental_persistence_failed", False):
             return
         segment_message = SimpleNamespace(tool_calls=list(calls))
         run_segment = execute_tool_calls_concurrent if kind == "parallel" else execute_tool_calls_sequential
-        run_segment(agent, segment_message, messages, effective_task_id, api_call_count, finalize=False)
+        run_segment(agent, segment_message, messages, effective_task_id, api_call_count, finalize=False, budget=budget)
         if getattr(agent, "_incremental_persistence_failed", False):
             return
 
     total_tools = len(assistant_message.tool_calls)
     if total_tools > 0:
-        _finalize_tool_batch(agent, messages, effective_task_id, total_tools, _budget_for_agent(agent))
+        _finalize_tool_batch(agent, messages, effective_task_id, total_tools, budget)
 
 
 __all__ = [

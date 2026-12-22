@@ -170,12 +170,32 @@ test('renderer index probes never stat, so app.asar paths never construct fs.Sta
     fsStub
   )
 
-  assert.deepEqual(present, [unpackedIndex, asarIndex])
+  assert.deepEqual(present.map(copy => copy.indexPath), [unpackedIndex, asarIndex])
   assert.deepEqual(
     present.map(index => missingRendererAssets(index, fsStub)),
     [[], []]
   )
   assert.deepEqual(statted, [])
+})
+
+test('checking a torn candidate uses the HTML from its single readability probe', () => {
+  let reads = 0
+  const deps = {
+    readFileSync(file: string) {
+      if (file !== INDEX_PATH) {
+        throw new Error('No manifest')
+      }
+
+      reads++
+
+      return INDEX_HTML
+    },
+    existsSync: () => false
+  }
+  const [candidate] = presentRendererIndexes([INDEX_PATH, INDEX_PATH], deps)
+
+  assert.deepEqual(missingRendererAssets(candidate, deps), parseModuleAssetRefs(INDEX_HTML))
+  assert.equal(reads, 1)
 })
 
 // ---------------------------------------------------------------------------

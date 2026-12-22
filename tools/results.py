@@ -1160,12 +1160,12 @@ def enforce_turn_budget(tool_messages: list[dict], env=None,
     sizes = [0 if msg.get("name") == "skill_view" else _content_text_size(msg.get("content", ""))
              for msg in tool_messages]
     total_size = sum(sizes)
+    if total_size <= config.turn_budget:
+        return tool_messages
     candidates = [(i, size) for i, size in enumerate(sizes)
                   if tool_messages[i].get("name") != "skill_view"
                   and (isinstance(tool_messages[i].get("content"), list)
                        or PERSISTED_OUTPUT_TAG not in tool_messages[i].get("content", ""))]
-    if total_size <= config.turn_budget:
-        return tool_messages
     for idx, size in sorted(candidates, key=lambda x: x[1], reverse=True):
         if total_size <= config.turn_budget:
             break

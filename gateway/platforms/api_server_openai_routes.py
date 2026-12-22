@@ -38,10 +38,11 @@ async def _iter_stream_items(stream_q, agent_task, response):
     """
     from gateway.platforms.api_server import CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS
 
-    last_activity = time.monotonic()
     while True:
         try:
-            item = await asyncio.wait_for(stream_q.get(), timeout=0.5)
+            # The producer's done callback queues EOS, even on failure or cancellation.
+            async with asyncio.timeout(CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS):
+                item = await stream_q.get()
         except TimeoutError:
             if agent_task.done():
                 while True:
@@ -52,16 +53,12 @@ async def _iter_stream_items(stream_q, agent_task, response):
                     if item is None:
                         return
                     yield item
-                    last_activity = time.monotonic()
-            if time.monotonic() - last_activity >= CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS:
-                await response.write(b": keepalive\n\n")
-                last_activity = time.monotonic()
+            await response.write(b": keepalive\n\n")
             continue
         if item is None:
             yield None
             return
         yield item
-        last_activity = time.monotonic()
 
 
 def _result_flags(result: Any) -> tuple:

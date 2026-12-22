@@ -4492,7 +4492,7 @@ function resolveRendererIndexWithMissing(): { index: string; missing: string[] }
     const missing = missingRendererAssets(candidate)
 
     if (missing.length === 0) {
-      return { index: candidate, missing: [] }
+      return { index: candidate.indexPath, missing: [] }
     }
 
     if (firstMissing === null) {
@@ -4500,7 +4500,7 @@ function resolveRendererIndexWithMissing(): { index: string; missing: string[] }
     }
 
     rememberLog(
-      `[renderer] skipping torn renderer bundle at ${candidate}: ` +
+      `[renderer] skipping torn renderer bundle at ${candidate.indexPath}: ` +
         `${missing.length} module file(s) named by index.html are missing ` +
         `(${missing.slice(0, 3).join(', ')}${missing.length > 3 ? ', …' : ''})`
     )
@@ -4511,14 +4511,14 @@ function resolveRendererIndexWithMissing(): { index: string; missing: string[] }
     // still better than a blank window — but say what is wrong and how to fix
     // it, because no amount of restarting repairs a torn bundle.
     rememberLog(
-      `[renderer] every renderer bundle is incomplete (${present.join(', ')}). ` +
+      `[renderer] every renderer bundle is incomplete (${present.map(copy => copy.indexPath).join(', ')}). ` +
         `The last update replaced the app while its files were locked. ` +
         `Repair with: hermes desktop --force-build`
     )
 
     // present[0]'s own list, captured on the first loop iteration — never the
     // last candidate's, which would describe a bundle we are not loading.
-    return { index: present[0], missing: firstMissing ?? [] }
+    return { index: present[0].indexPath, missing: firstMissing ?? [] }
   }
 
   // Nothing on disk. A packaged build with no renderer bundle blank-pages with

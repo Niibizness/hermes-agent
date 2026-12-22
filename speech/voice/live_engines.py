@@ -19,10 +19,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from speech.voice import elevenlabs_live, gemini_live, grok_live, live
+from speech.voice.chat_modes import AUTO_MODE, CHAINED_MODE, normalize_voice_chat_mode
 from speech.voice.live_policy import greeting_text, voice_section
-
-CHAINED_MODE = "chained"
-AUTO_MODE = "auto"
 
 
 @dataclass(frozen=True)
@@ -41,7 +39,6 @@ class LiveSessionRequest:
 @dataclass(frozen=True)
 class LiveEngine:
     mode: str
-    aliases: frozenset[str]
     status: Callable[[dict[str, Any]], dict[str, Any]]
     create_session: Callable[[LiveSessionRequest, dict[str, Any]], dict[str, Any]]
     # Ends a session the backend opened on the user's behalf (``release_id`` in the session
@@ -71,14 +68,10 @@ def _elevenlabs_live_session(req: LiveSessionRequest, voice: dict[str, Any]) -> 
 LIVE_ENGINES: dict[str, LiveEngine] = {
     engine.mode: engine
     for engine in (
-        LiveEngine("gpt-live", frozenset({"gptlive", "live", "openai"}), live.gpt_live_status, _gpt_live_session,
-                   live.release_session),
-        LiveEngine("grok-live", frozenset({"grok", "groklive", "grok-voice", "xai"}),
-                   grok_live.grok_live_status, _grok_live_session),
-        LiveEngine("gemini-live", frozenset({"geminilive", "gemini"}),
-                   gemini_live.resolve_gemini_live_status, _gemini_live_session),
-        LiveEngine("elevenlabs-live", frozenset({"elevenlabs", "elevenlabslive", "eleven-live", "11labs"}),
-                   elevenlabs_live.elevenlabs_live_status, _elevenlabs_live_session),
+        LiveEngine("gpt-live", live.gpt_live_status, _gpt_live_session, live.release_session),
+        LiveEngine("grok-live", grok_live.grok_live_status, _grok_live_session),
+        LiveEngine("gemini-live", gemini_live.resolve_gemini_live_status, _gemini_live_session),
+        LiveEngine("elevenlabs-live", elevenlabs_live.elevenlabs_live_status, _elevenlabs_live_session),
     )
 }
 # Auto picks the first engine the profile can start. ElevenLabs is opt-in only: its key is the
@@ -86,16 +79,6 @@ LIVE_ENGINES: dict[str, LiveEngine] = {
 # GPT-Live goes first and is ready on a Nous account with paid access alone (``live_auth``: Nous
 # credits last under ``voice.gpt_live.auth: auto``), so signing in to Nous makes calls live.
 AUTO_ORDER = ("gpt-live", "grok-live", "gemini-live")
-VOICE_CHAT_MODES = (AUTO_MODE, CHAINED_MODE, *LIVE_ENGINES)
-_ALIASES = {alias: engine.mode for engine in LIVE_ENGINES.values() for alias in engine.aliases}
-
-
-def normalize_voice_chat_mode(raw: Any) -> Optional[str]:
-    """A canonical mode for ``raw`` (any spelling), or None when it names nothing."""
-    word = str(raw or "").strip().lower().replace("_", "-")
-    if word in VOICE_CHAT_MODES:
-        return word
-    return _ALIASES.get(word)
 
 
 def voice_chat_mode(voice: dict[str, Any]) -> str:

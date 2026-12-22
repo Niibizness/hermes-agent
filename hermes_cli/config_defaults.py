@@ -574,10 +574,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "threshold_tokens": None,
         # "progress_notices": False,    # opt-in (#52995): when True, routine compression
         "target_ratio": 0.20,         # fraction of threshold to preserve as recent tail
-        # tail_mode: "lean" = clamped 2.5%-of-window tail (10K floor / 25K cap) plus chunked
-        # digests, anchor index, verbatim user messages and session_search pointers in the summary
-        # (~3x fewer retained tokens; a few extra summarizer calls at the boundary). "legacy" =
-        # 0.20×threshold verbatim tail (100-240K tokens on big windows).
+        # "lean" keeps a 2.5%-of-window tail (10K floor / 25K cap), an anchor index,
+        # verbatim user messages and session_search pointers. One summary request per
+        # ordinary attempt produces both the narrative and the detailed session log.
+        # "legacy" keeps a 0.20×threshold verbatim tail (100-240K tokens on big windows).
         "tail_mode": "lean",
         # protect_last_n: minimum recent messages kept uncompressed, honoured up to a small count
         # floor; the verbatim tail is otherwise token-bounded and never above 20% of the window.

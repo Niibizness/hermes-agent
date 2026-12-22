@@ -372,8 +372,12 @@ def _fs_read_bytes(target: Path, limit: Optional[int] = None) -> bytes:
         raise HTTPException(status_code=400, detail=str(exc) or "File read failed")
 
 
-def _fs_find_git_root(start: Path) -> str | None:
-    directory = start
+def _fs_find_git_root(path: str) -> str | None:
+    target = _fs_path(path)
+    try:
+        directory = target if stat.S_ISDIR(target.stat().st_mode) else target.parent
+    except OSError:
+        directory = target
     for _ in range(50):
         try:
             if (directory / ".git").exists():
@@ -1969,13 +1973,7 @@ async def fs_git_root(path: str, profile: Optional[str] = None):
             return {"root": await asyncio.to_thread(backend.git_root, path)}
         except Exception as exc:
             _raise_fs_backend_error(exc)
-    target = _fs_path(path)
-    try:
-        st = target.stat()
-        start = target if stat.S_ISDIR(st.st_mode) else target.parent
-    except OSError:
-        start = target
-    return {"root": _fs_find_git_root(start)}
+    return {"root": await asyncio.to_thread(_fs_find_git_root, path)}
 
 
 @router.get("/api/fs/default-cwd")

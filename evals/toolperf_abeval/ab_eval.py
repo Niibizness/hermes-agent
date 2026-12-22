@@ -240,9 +240,9 @@ def score_run(atof: Path):
             if last_err_tool == ev.get("name"):
                 retries += 1
         elif k == "scope" and c == "tool" and sc == "end":
-            d = ev.get("data")
-            ds = d if isinstance(d, str) else json.dumps(d or "")
-            result_bytes += len(ds)
+            d = ev.get("data", "")
+            ds = d if isinstance(d, str) else json.dumps(d, ensure_ascii=False)
+            result_bytes += len(ds.encode("utf-8", errors="replace"))
             is_err = ev.get("metadata", {}).get("status") not in (None, "ok")
             if not is_err:
                 if re.search(r'"error":\s*"(?!null)', ds[:1500]) or \
@@ -254,7 +254,7 @@ def score_run(atof: Path):
             else:
                 last_err_tool = None
     return {"llm": llm, "tools": tools, "errs": errs,
-            "retries": retries, "kb": result_bytes // 1024}
+            "retries": retries, "result_bytes": result_bytes, "kb": result_bytes / 1024}
 
 
 def report(models):
@@ -277,7 +277,7 @@ def report(models):
                 table.setdefault(m["task"], {}).setdefault(arm, []).append(
                     {**s, "ok": ok, "wall": m["wall_s"]})
         hdr = (f"{'task':20s} | {'arm':8s} | {'n':>2s} {'ok%':>4s} {'llm':>5s} "
-               f"{'tool':>5s} {'errs':>5s} {'retr':>5s} {'kb':>5s} {'wall':>6s}")
+               f"{'tool':>5s} {'errs':>5s} {'retr':>5s} {'KiB':>5s} {'wall':>6s}")
         print(hdr)
         print("-" * len(hdr))
         agg = {a: Counter() for a in ("baseline", "fixes")}
@@ -292,8 +292,8 @@ def report(models):
                 okp = 100 * sum(r["ok"] for r in rows) / n
                 print(f"{task:20s} | {arm:8s} | {n:2d} {okp:3.0f}% "
                       f"{mean('llm'):5.1f} {mean('tools'):5.1f} {mean('errs'):5.1f} "
-                      f"{mean('retries'):5.1f} {mean('kb'):5.0f} {mean('wall'):5.0f}s")
-                for k in ("llm", "tools", "errs", "retries", "kb"):
+                      f"{mean('retries'):5.1f} {mean('result_bytes') / 1024:5.1f} {mean('wall'):5.0f}s")
+                for k in ("llm", "tools", "errs", "retries", "result_bytes"):
                     agg[arm][k] += sum(r.get(k, 0) for r in rows)
                 agg[arm]["wall"] += sum(r["wall"] for r in rows)
                 agg[arm]["ok"] += sum(r["ok"] for r in rows)
@@ -306,7 +306,7 @@ def report(models):
             a = agg[arm]
             print(f"{'TOTAL':20s} | {arm:8s} | {n:2d} {100 * a['ok'] / n:3.0f}% "
                   f"{a['llm'] / n:5.1f} {a['tools'] / n:5.1f} {a['errs'] / n:5.1f} "
-                  f"{a['retries'] / n:5.1f} {a['kb'] / n:5.0f} {a['wall'] / n:5.0f}s")
+                  f"{a['retries'] / n:5.1f} {a['result_bytes'] / n / 1024:5.1f} {a['wall'] / n:5.0f}s")
 
 
 if __name__ == "__main__":

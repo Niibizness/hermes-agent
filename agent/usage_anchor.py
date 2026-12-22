@@ -44,7 +44,7 @@ def message_fingerprint(msg: Any) -> Optional[str]:
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
 
-def _priced_prefix_fingerprint(messages: list[dict[str, Any]], base_count: int) -> Optional[str]:
+def _priced_prefix_fingerprint(messages: list[dict[str, Any]], base_count: int, last_fp: Optional[str]) -> Optional[str]:
     """Stable digest of the whole provider-priced prefix.
 
     The last priced message fingerprint proves only that one row survived at
@@ -52,15 +52,17 @@ def _priced_prefix_fingerprint(messages: list[dict[str, Any]], base_count: int) 
     earlier prefix, so the anchor must also bind to the full priced prefix it
     represents.
     """
-    if base_count <= 0 or len(messages) < base_count:
+    if base_count <= 0 or len(messages) < base_count or not last_fp:
         return None
     fps = []
-    for msg in messages[:base_count]:
+    for index in range(base_count - 1):
+        msg = messages[index]
         fp = message_fingerprint(msg)
         if not fp:
             return None
         role = msg.get("role") if isinstance(msg, dict) else None
         fps.append((role, fp))
+    fps.append((messages[base_count - 1].get("role"), last_fp))
     raw = json.dumps(fps, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
@@ -75,13 +77,14 @@ def capture_usage_anchor(prompt_tokens: Any, completion_tokens: Any, messages: l
     if pt <= 0 or not isinstance(messages, list) or not messages:
         return None  # some endpoints omit usage — caller keeps its anchor
     last = messages[-1]
+    last_fp = message_fingerprint(last)
     return {
         "prompt_tokens": pt,
         "completion_tokens": max(0, ct),
         "base_count": len(messages),
         "base_last_role": last.get("role") if isinstance(last, dict) else None,
-        "base_last_fp": message_fingerprint(last),
-        "base_prefix_fp": _priced_prefix_fingerprint(messages, len(messages)),
+        "base_last_fp": last_fp,
+        "base_prefix_fp": _priced_prefix_fingerprint(messages, len(messages), last_fp),
     }
 
 
@@ -102,7 +105,7 @@ def _anchor_matches(messages: list[dict[str, Any]], anchor: dict[str, Any]) -> b
     return (
         isinstance(prefix_fp, str)
         and bool(prefix_fp)
-        and _priced_prefix_fingerprint(messages, base_count) == prefix_fp
+        and _priced_prefix_fingerprint(messages, base_count, fp) == prefix_fp
     )
 
 

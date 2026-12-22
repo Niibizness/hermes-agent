@@ -13,7 +13,7 @@ from pathlib import Path
 import threading
 
 from persistence.core.errors import AuthorityRefusal
-from speech.voice.live_engines import normalize_voice_chat_mode
+from speech.voice.chat_modes import normalize_voice_chat_mode
 
 _SESSION_CONTROL_KEYS = frozenset({'busy', 'verbose', 'yolo', 'show_reasoning', 'service_tier', 'model'})
 _DETAIL_SECTIONS = ('thinking', 'tools', 'subagents', 'activity')
