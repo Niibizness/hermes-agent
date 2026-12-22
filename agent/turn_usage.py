@@ -421,6 +421,7 @@ def record_response_usage(
     # Token/cost accounting below stays gated on real usage, but the request itself
     # must remain observable.
     agent.session_api_calls += 1
+    agent._current_response_anchor = None
     if not (hasattr(response, 'usage') and response.usage):
         _record_usage_less_response(agent, compressor, api_duration, accepted=accepted)
         return ResponseUsageOutcome(compression_attempts=compression_attempts, rearmed=rearmed)
