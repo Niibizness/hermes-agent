@@ -359,8 +359,15 @@ class SessionTranscriptMixin(SessionStoreHost):
                     except Exception as retry_exc:
                         exc = retry_exc
                     else:
+                        # The retry already wrote ``msg``: acknowledge it and advance to the next
+                        # queued message exactly like the ordinary success path below. Continuing
+                        # without advancing re-appended the same message (duplicate transcript row).
                         with self._transcript_retry_lock:
-                            _ack_head()
+                            queue_empty = _ack_head()
+                            if not queue_empty:
+                                msg = pending[0]
+                        if queue_empty:
+                            return
                         continue
                 with self._transcript_retry_lock:
                     failures = self._transcript_append_failures.get(session_id, 0) + 1
