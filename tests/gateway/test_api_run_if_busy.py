@@ -387,3 +387,42 @@ async def test_interrupt_when_head_already_completed_in_idle_gap_never_reports_i
     finally:
         hold_next_claim.clear()
         await env.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_idempotency_retry_without_if_busy_never_phantom_202(tmp_path, monkeypatch):
+    """A keyed reservation is gated through admission even when the request carries no
+    ``if_busy``: a retry arriving while admission is still in flight must wait and receive the
+    refusal (503), not a 202 for a run the refusal deletes."""
+    from gateway import session_api_turn
+    from gateway.platforms import api_server_runs as runs
+    from persistence import AuthorityRefusal
+
+    env = await _busy_session(tmp_path, monkeypatch)
+    entered = asyncio.Event()
+    retry_waiting = asyncio.Event()
+    real_replay = runs._replay_or_conflict
+
+    async def refuse_admission(*args, **kwargs):
+        entered.set()
+        await asyncio.wait_for(retry_waiting.wait(), timeout=5.0)
+        raise AuthorityRefusal("runtime_draining")
+
+    async def observe_replay(*args, **kwargs):
+        retry_waiting.set()
+        return await real_replay(*args, **kwargs)
+
+    monkeypatch.setattr(session_api_turn, "admit_api_turn_async", refuse_admission)
+    monkeypatch.setattr(runs, "_replay_or_conflict", observe_replay)
+    try:
+        def submit():
+            return _post(env, None, "refused work no-if-busy", **{"Idempotency-Key": "refusal-race-nobusy"})
+
+        first_task = asyncio.create_task(submit())
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        first, retry = await asyncio.gather(first_task, submit())
+        assert first[0] == 503 and retry[0] == 503
+        assert "run_id" not in retry[1]
+    finally:
+        retry_waiting.set()
+        await env.close()

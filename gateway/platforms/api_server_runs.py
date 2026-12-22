@@ -970,7 +970,7 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
                 self._run_statuses, self._run_owners)
             return await _replay_or_conflict(self, request, outcome, record, gateway_session_key, _openai_error)
         self._run_idempotency_ids.add(run_id)
-    async with _pending_if_busy_gate(self, run_id, bool(idempotency_key and if_busy is not None)) as _busy_gate:
+    async with _pending_if_busy_gate(self, run_id, bool(idempotency_key)) as _busy_gate:
         launch = _RunLaunch(
             self, run_id, q, session_id, gateway_session_key, _declared_selected, user_message,
             conversation_history, session_history_delivery,
