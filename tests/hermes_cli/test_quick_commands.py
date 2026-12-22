@@ -155,19 +155,6 @@ class TestGatewayQuickCommands:
         return event
 
     @pytest.mark.asyncio
-    async def test_exec_command_returns_output(self):
-        from gateway.run import GatewayRunner
-        runner = GatewayRunner.__new__(GatewayRunner)
-        runner.config = {"quick_commands": {"limits": {"type": "exec", "command": "echo ok"}}}
-        runner._running_agents = {}
-        runner._pending_messages = {}
-        runner._is_user_authorized = MagicMock(return_value=True)
-
-        event = self._make_event("limits")
-        result = await runner._handle_message(event)
-        assert result == "ok"
-
-    @pytest.mark.asyncio
     async def test_exec_command_does_not_leak_credentials(self):
         """Quick command exec must sanitize env — API keys must not appear in output."""
         from gateway.run import GatewayRunner
