@@ -378,6 +378,8 @@ def normalize_finish_reason(raw: Any) -> Any:
     if not isinstance(raw, str) or not raw:
         return raw
     lowered = raw.lower()
+    if lowered.strip() in ("null", "none"):
+        return None  # JSON-null sent as a wire string = absent reason, never a terminal finish
     return _FINISH_REASON_ALIASES.get(lowered, lowered)
 
 
