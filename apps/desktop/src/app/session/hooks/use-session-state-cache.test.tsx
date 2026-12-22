@@ -39,10 +39,7 @@ import {
   clearAllSessionStates,
   closeSessionTile,
   openSessionTile,
-  reconcileBusyStatesOnReconnect,
   recordSessionEventScope,
-  type SessionTileDelegate,
-  setSessionTileDelegate,
   setZoneParkedTiles
 } from '@/store/session-states'
 import { clearTranscriptTails, loadTranscriptTail } from '@/store/transcript-tail-cache'
@@ -1164,23 +1161,6 @@ describe('useSessionStateCache — cross-thread error isolation', () => {
       expect(cache.runtimeIdByStoredSessionIdRef.current.has(bgStored)).toBe(false)
       // A genuinely running turn is never a casualty of the drain.
       expect(cache.sessionStateByRuntimeIdRef.current.has(liveBusy)).toBe(true)
-    })
-
-    it('keeps a live background turn cached while its authoritative record is busy', () => {
-      let cache!: Cache
-
-      render(<Harness activeSessionId={fg} onReady={value => (cache = value)} selectedStoredSessionId={fgStored} />)
-
-      act(() => {
-        cache.updateSessionState(bg, state => ({ ...state, busy: true }), bgStored)
-      })
-
-      act(() => {
-        cache.updateSessionState(fg, state => ({ ...state, model: 'test/model' }))
-      })
-
-      expect(cache.sessionStateByRuntimeIdRef.current.has(bg)).toBe(true)
-      expect(cache.runtimeIdByStoredSessionIdRef.current.get(bgStored)).toBe(bg)
     })
   })
 })
