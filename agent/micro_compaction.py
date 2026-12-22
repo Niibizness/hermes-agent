@@ -563,6 +563,11 @@ class MicroCompactionMixin:
         for msg in result:
             prev = merged[-1] if merged else None
             if prev is not None and _plain_user(msg) and _plain_user(prev):
+                # Merge into a copy: the spliced list is a shallow slice, so mutating ``prev`` in
+                # place also rewrote the caller's live transcript dicts — a rejected stale-generation
+                # sync then returned an original transcript with the duplicate merged user turn.
+                prev = dict(prev)
+                merged[-1] = prev
                 prev["content"] = "\n\n".join(c for c in (prev["content"], msg["content"]) if c)
                 drop_stale_api_content(prev)  # merged content invalidates the api_content sidecar
                 # The originals stay in display history as compacted rows; showing the join too
