@@ -139,6 +139,35 @@ def test_killed_runner_frees_its_slot(tmp_path):
         holder.wait()
 
 
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root opens a mode-000 file anyway")
+def test_a_scan_that_fails_midway_keeps_no_slot(tmp_path, monkeypatch):
+    mod = _slots_module()
+    pool = tmp_path / "pool"
+    pool.mkdir(mode=0o700)
+    (pool / "slot-2").touch(mode=0o000)
+    with pytest.raises(PermissionError):
+        mod._scan(pool, 4, 4, "scanner")
+    # flock conflicts across open file descriptions, in this process too.
+    for index in (0, 1):
+        fd = mod._try_lock(pool / f"slot-{index}")
+        assert fd is not None, f"slot-{index} is still locked by the failed scan"
+        os.close(fd)
+    # A full pool filesystem while recording the owner frees the kept slots too.
+    (pool / "slot-2").chmod(0o600)
+
+    def full_disk(*_args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(mod.os, "pwrite", full_disk)
+    with pytest.raises(OSError):
+        mod._scan(pool, 4, 2, "scanner")
+    monkeypatch.undo()
+    for index in range(4):
+        fd = mod._try_lock(pool / f"slot-{index}")
+        assert fd is not None, f"slot-{index} is still locked after a failed owner write"
+        os.close(fd)
+
+
 def _slots_module():
     spec = importlib.util.spec_from_file_location("worker_slots", REPO_ROOT / "scripts" / "worker_slots.py")
     module = importlib.util.module_from_spec(spec)
