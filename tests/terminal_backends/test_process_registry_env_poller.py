@@ -88,7 +88,6 @@ class TestEnvPollerIncrementalRead:
             complete = full[:n].decode("utf-8", "ignore").encode() == full[:n]
             assert (n - size) == 0 if complete else 0 < (n - size) <= 3
 
-
     @pytest.mark.skipif(not shutil.which("sh"), reason="needs a POSIX sh")
     def test_exited_burst_drains_bounded_utf8_pages_before_completion(self, tmp_path, registry, monkeypatch):
         body = "x" * 65535 + "🚀" + "y" * 70000 + "done"
