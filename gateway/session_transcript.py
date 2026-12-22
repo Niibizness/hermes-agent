@@ -363,11 +363,10 @@ class SessionTranscriptMixin(SessionStoreHost):
                         # queued message exactly like the ordinary success path below. Continuing
                         # without advancing re-appended the same message (duplicate transcript row).
                         with self._transcript_retry_lock:
-                            queue_empty = _ack_head()
-                            if not queue_empty:
-                                msg = pending[0]
-                        if queue_empty:
+                            next_msg = None if _ack_head() else pending[0]
+                        if next_msg is None:
                             return
+                        msg = next_msg
                         continue
                 with self._transcript_retry_lock:
                     failures = self._transcript_append_failures.get(session_id, 0) + 1
