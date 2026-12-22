@@ -230,6 +230,37 @@ def _rebalance_json_closers(raw: str) -> str | None:
     return "".join(out) + "".join(_JSON_CLOSERS[ch] for ch in reversed(stack))
 
 
+def _strip_trailing_commas(raw: str) -> str:
+    """Drop ``,`` directly before ``}``/``]`` OUTSIDE string values only: ``{"code": "a,]b",}``
+    keeps ``a,]b`` intact while the structural trailing comma is removed. A plain regex over the
+    raw text also ate commas inside quoted content — silent data corruption for tool args such as
+    write_file content (``"a,]b"`` became ``"a]b"``)."""
+    out: list[str] = []
+    in_string = False
+    i, n = 0, len(raw)
+    while i < n:
+        ch = raw[i]
+        if in_string:
+            if ch == "\\":
+                out.append(raw[i:i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == ",":
+            j = i + 1
+            while j < n and raw[j] in " \t\r\n":
+                j += 1
+            if j < n and raw[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _repair_tool_call_arguments(raw_args: str, tool_name: str = "?") -> str:
     """Repair malformed tool_call argument JSON (truncation, trailing commas, Python ``None``,
     control chars); ``"{}"`` if unrepairable so the request succeeds. Repairs log at WARNING."""
@@ -258,7 +289,7 @@ def _repair_tool_call_arguments(raw_args: str, tool_name: str = "?") -> str:
     # ({"code": "}"}) are not structure, and the closers land in stack order — a truncated
     # {"items": [{"n": 1}, {"n": 2 needs "}]}" appended, and a misnested
     # {"a": [{"b": 1}, {"c": 2}} needs "]" inserted before the misplaced "}".
-    fixed = re.sub(r",\s*([}\]])", r"\1", raw_stripped)
+    fixed = _strip_trailing_commas(raw_stripped)
     fixed = _rebalance_json_closers(fixed) or fixed
     for _ in range(50):
         if _loads_ok(fixed) or not (
