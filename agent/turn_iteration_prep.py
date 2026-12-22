@@ -453,8 +453,8 @@ class RetryRestartVerdict:
     api_call_count: Any
     _preflight_compression_blocked: Any
     _turn_exit_reason: Any
-    truncated_response_parts: Any = None
-    length_continue_retries: Any = None
+    truncated_response_parts: Any
+    length_continue_retries: Any
 
 
 def apply_retry_restarts(
@@ -463,7 +463,7 @@ def apply_retry_restarts(
     final_response: Any, retry_count: Any, max_retries: Any, api_call_count: Any,
     restart_count: Any, length_continue_retries: Any,
     _preflight_compression_blocked: Any, _turn_exit_reason: Any,
-    truncated_response_parts: Any = None,
+    truncated_response_parts: Any,
 ) -> RetryRestartVerdict:
     """Consume the ``TurnRetryState`` restart flags after the retry loop, in the original
     priority order. Refunds the iteration budget/count for restarts that produced no valid
@@ -516,10 +516,14 @@ def apply_retry_restarts(
         agent.iteration_budget.refund()
         _retry.restart_with_redirected_messages = False
         # An accepted redirect abandons the interrupted reply: end the length-continuation
-        # sequence here so the corrected answer is not stitched onto the abandoned fragment
-        # and does not inherit its continuation count.
+        # sequence here so the corrected answer is not stitched onto the abandoned fragment,
+        # and strip the continuation markers so a later collapse never deletes/stitches those rows.
         truncated_response_parts = []
         length_continue_retries = 0
+        for _marked in messages or ():
+            if isinstance(_marked, dict):
+                _marked.pop("_length_continuation_fragment", None)
+                _marked.pop("_length_continuation_nudge", None)
         return _verdict("continue")
 
     if interrupted:

@@ -29,6 +29,7 @@ def _apply(agent, flag: str | None, restart_count: int, response=None):
         final_response=None, retry_count=0, max_retries=MAX_RETRIES, api_call_count=1,
         restart_count=restart_count, length_continue_retries=0,
         _preflight_compression_blocked=True, _turn_exit_reason="unknown",
+        truncated_response_parts=[],
     )
 
 
@@ -120,8 +121,13 @@ def test_redirect_resets_the_length_continuation_sequence():
     agent = _agent()
     _retry = TurnRetryState()
     _retry.restart_with_redirected_messages = True
+    messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "abandoned fragment", "_length_continuation_fragment": True},
+        {"role": "user", "content": "continue", "_length_continuation_nudge": True},
+    ]
     verdict = apply_retry_restarts(
-        agent, _retry=_retry, response=None, interrupted=False, messages=[], conversation_history=[],
+        agent, _retry=_retry, response=None, interrupted=False, messages=messages, conversation_history=[],
         user_message="hi", api_kwargs={}, current_turn_user_idx=0, final_response=None, retry_count=0,
         max_retries=MAX_RETRIES, api_call_count=1, restart_count=0, length_continue_retries=2,
         _preflight_compression_blocked=True, _turn_exit_reason="unknown",
@@ -130,3 +136,8 @@ def test_redirect_resets_the_length_continuation_sequence():
     assert verdict.action == "continue"
     assert verdict.truncated_response_parts == []
     assert verdict.length_continue_retries == 0
+    # The abandoned fragment rows must not stay marked as continuation trail, or a later
+    # ceiling/retry-exhaustion collapse would delete them or stitch them back in.
+    assert not any(m.get("_length_continuation_fragment") or m.get("_length_continuation_nudge")
+                   for m in messages)
+    assert messages[1]["content"] == "abandoned fragment"

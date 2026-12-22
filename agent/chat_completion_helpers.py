@@ -3045,7 +3045,8 @@ class _StreamingCall(StreamingWaitMonitor):
                 _diag, chunk, model_name, response_id, upstream_provider)
             if not chunk.choices:
                 usage, finish_reason = self._choiceless_chunk(_diag, chunk, finish_reason)
-                usage_obj, usage_terminal = (usage, True) if usage and (usage_obj is None or has_chat_usage_counts(usage)) else (usage_obj, usage_terminal)  # choiceless usage chunk = terminal receipt
+                usage_terminal = True if usage else usage_terminal  # choiceless usage chunk = terminal receipt
+                usage_obj = usage if usage and (usage_obj is None or has_chat_usage_counts(usage)) else usage_obj  # {} never replaces counts
                 continue
 
             choice = chunk.choices[0]
