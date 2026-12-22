@@ -905,6 +905,24 @@ function hasLiveClaim(state: ClientSessionState | undefined) {
   return state && (state.busy || state.turnLive || state.needsInput || state.awaitingResponse)
 }
 
+/** Whether a live-status row says something the renderer mirror does not. An idle row this
+ *  window holds no state for carries nothing: no state already reads as idle. The snapshot lists
+ *  every session the gateway holds (thousands of idle cron rows on a big state.db), and publishing
+ *  a state per idle row re-spread the whole map and re-ran every status computed each time, which
+ *  froze the renderer a few seconds after launch (#173708). */
+function snapshotDiffers(
+  existing: ClientSessionState | undefined,
+  storedSessionId: string,
+  busy: boolean,
+  needsInput: boolean
+): boolean {
+  if (!existing) {
+    return busy || needsInput
+  }
+
+  return existing.storedSessionId !== storedSessionId || existing.busy !== busy || existing.needsInput !== needsInput
+}
+
 /** Restore sidebar liveness after a renderer/backend reconnect. Stream events
  * normally own these states, but events emitted while Desktop was disconnected
  * cannot be replayed. `session.active_list` is the authoritative in-memory
@@ -976,12 +994,7 @@ export function rehydrateLiveSessionStatuses(
     // Avoid re-arming the watchdog on every poll. Publish only when the
     // authoritative live snapshot differs from the renderer mirror; normal
     // gateway events continue to own subsequent transitions.
-    if (
-      !existing ||
-      existing.storedSessionId !== storedSessionId ||
-      existing.busy !== busy ||
-      existing.needsInput !== needsInput
-    ) {
+    if (snapshotDiffers(existing, storedSessionId, busy, needsInput)) {
       const update = (state: ClientSessionState) => ({ ...state, busy, needsInput, storedSessionId })
 
       if (!sessionTileDelegate()?.updateHeldSession?.(runtimeSessionId, update, storedSessionId)) {
