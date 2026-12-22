@@ -35,6 +35,7 @@ def _make_stream_response(content: bytes = b"\xff\xd8\xff fake media"):
     in one chunk — matching how ``read_httpx_body_with_limit`` consumes it.
     """
     resp = MagicMock()
+    resp.status_code = 200
     resp.raise_for_status = MagicMock()
     resp.headers = {}
 
@@ -365,9 +366,10 @@ class TestSlackDownloadSlackFile:
         monkeypatch.setattr("gateway.platforms.base.IMAGE_CACHE_DIR", tmp_path / "img")
         adapter = _make_slack_adapter()
 
-        response = _make_stream_response(b"\x89PNG\r\n\x1a\n fake png")
-        response.headers = {"content-type": "image/png"}
-        mock_client = _make_stream_client(responses=[response])
+        fake_response = _make_stream_response(b"\x89PNG\r\n\x1a\n fake png")
+        fake_response.headers = {"content-type": "image/png"}
+
+        mock_client = _make_stream_client(responses=[fake_response])
 
         async def run():
             with patch("httpx.AsyncClient", return_value=mock_client):
@@ -384,9 +386,10 @@ class TestSlackDownloadSlackFile:
         monkeypatch.setattr("gateway.platforms.base.IMAGE_CACHE_DIR", tmp_path / "img")
         adapter = _make_slack_adapter()
 
-        response = _make_stream_response(b"<!DOCTYPE html><html><title>Slack</title></html>")
-        response.headers = {"content-type": "text/html; charset=utf-8"}
-        mock_client = _make_stream_client(responses=[response])
+        fake_response = _make_stream_response(b"<!DOCTYPE html><html><title>Slack</title></html>")
+        fake_response.headers = {"content-type": "text/html; charset=utf-8"}
+
+        mock_client = _make_stream_client(responses=[fake_response])
 
         async def run():
             with patch("httpx.AsyncClient", return_value=mock_client):
@@ -415,9 +418,10 @@ class TestSlackDownloadSlackFileBytes:
         """Successful download returns raw bytes."""
         adapter = _make_slack_adapter()
 
-        response = _make_stream_response(b"raw bytes here")
-        response.headers = {"content-type": "application/pdf"}
-        mock_client = _make_stream_client(responses=[response])
+        fake_response = _make_stream_response(b"raw bytes here")
+        fake_response.headers = {"content-type": "application/pdf"}
+
+        mock_client = _make_stream_client(responses=[fake_response])
 
         async def run():
             with patch("httpx.AsyncClient", return_value=mock_client):
