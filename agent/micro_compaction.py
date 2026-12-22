@@ -574,10 +574,9 @@ class MicroCompactionMixin:
                 # would paint every merged input twice on resume.
                 prev["display_metadata"] = {**(prev.get("display_metadata") or {}),
                                             MODEL_ONLY_DISPLAY_METADATA_KEY: True}
-                # The merge rewrites a live dict that may carry _db_persisted: pop the stamp
-                # and flag the finalizer to invalidate the bounded flush-scan cursor, or the
-                # merged text is identity-skipped and never reaches state.db. Same contract
-                # as the defrag rewrite site above.
+                # The merge works on a copy of prev; pop the persisted stamp on the copy and flag the
+                # finalizer to invalidate the bounded flush-scan cursor, or the replaced entry is
+                # identity-skipped and never reaches state.db. Same contract as the defrag site above.
                 prev.pop(_cc()._DB_PERSISTED_MARKER, None)
                 self._flush_scan_cursor_invalidated = True
                 record_absorbed_message(prev, msg)  # merge witness: prev keeps its uid, records msg's
