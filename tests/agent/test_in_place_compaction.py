@@ -20,7 +20,6 @@ from tests.fixtures.storage_seed import seed_messages, seed_session
 from persistence_assembly import open_persistence, profile_scope
 
 
-
 def _make_agent(session_db, session_id, *, in_place):
     with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
         from run_agent import AIAgent

@@ -27,6 +27,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
+from agent import compression_lock_attestation
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
 from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import CompactionProgressText, automatic_compaction_status_message, sanitize_memory_context
@@ -199,29 +200,27 @@ _COMPRESSOR_ATTEMPT_STATE_FIELDS = (
     "_ineffective_compression_count", "_anti_thrash_recovery_deadline", "_fallback_compression_streak",
     "_verify_compaction_cleared_threshold", "_last_compression_made_progress", "_summary_failure_cooldown_until",
     "_cooldown_persist_failed", "_last_summary_error", "_consecutive_timeout_failures", "_consecutive_truncation_failures",
-    "_last_summary_dropped_count",
-    "_last_summary_fallback_used", "_last_compress_aborted", "_last_summary_auth_failure",
+    "_last_summary_dropped_count", "_last_summary_fallback_used", "_last_compress_aborted", "_last_summary_auth_failure",
     "_last_summary_network_failure", "_last_summary_empty_content_failure", "_last_summary_truncated_failure",
-    "_last_summary_overload_failure", "_last_summary_server_failure", "_consecutive_overload_aborts", "_last_summary_overload_degraded",
-    "_last_aux_model_failure_error", "_last_aux_model_failure_model", "_last_aux_resolved_model",
-    "_summary_model_fallen_back", "summary_model",
-    "_last_compression_telemetry", "_active_compression_telemetry", "_compression_telemetry_seed",
+    "_last_summary_overload_failure", "_last_summary_server_failure", "_consecutive_overload_aborts",
+    "_last_summary_overload_degraded", "_last_aux_model_failure_error", "_last_aux_model_failure_model",
+    "_last_aux_resolved_model", "_summary_model_fallen_back", "summary_model", "_last_compression_telemetry",
+    "_active_compression_telemetry", "_compression_telemetry_seed",
 )
 
 _COMPRESSOR_COOLDOWN_STATE_FIELDS = ("_summary_failure_cooldown_until", "_last_summary_error", "_cooldown_persist_failed")
 
 
 def _snapshot_compressor_attempt_state(compressor: Any) -> dict[str, Any]:
-    """Copy only the mutable bookkeeping owned by one compression attempt.
-    The allow-list avoids copying clients, DB handles, locks and plugin resources; missing fields are ignored
-    so legacy/third-party compressors keep working."""
+    """Copy only the mutable bookkeeping owned by one compression attempt: the allow-list avoids copying
+    clients, DB handles, locks and plugin resources; missing fields are ignored so legacy compressors work."""
     try:
         values = vars(compressor)
     except TypeError:
         return {}
     selected = {name: values[name] for name in _COMPRESSOR_ATTEMPT_STATE_FIELDS if name in values}
-    # Copy the collection as one object so aliases between fields (notably
-    # _active_compression_telemetry and _last_compression_telemetry) survive.
+    # Copy collections as one object so aliases between fields (notably _active_compression_telemetry
+    # and _last_compression_telemetry) survive.
     return copy.deepcopy(selected)
 
 
@@ -1349,8 +1348,7 @@ def _restore_messages_snapshot(messages: list, snapshot: Optional[list]) -> None
 
 def _restore_transcript_state(compressor: Any, snapshot: dict) -> None:
     """Keep the original transcript's summaries and prune runway, retaining failure diagnostics and strikes."""
-    for key in (k for k in _TRANSCRIPT_STATE_FIELDS if k in snapshot):
-        setattr(compressor, key, snapshot[key])
+    for key in (k for k in _TRANSCRIPT_STATE_FIELDS if k in snapshot): setattr(compressor, key, snapshot[key])
 
 
 def compression_skipped_due_to_lock(agent: Any) -> bool:
@@ -2381,10 +2379,8 @@ def finalize_context_engine_compression_notification(agent: Any, *, committed: b
 
 
 class _CompressionLease:
-    """The per-attempt durable compression lock plus its lifecycle plumbing.
-    ``holder`` is None when no durable lock is owned (legacy DB, no session db); ``watermark`` is the highest
-    active row the compaction already represents: MAX(id) at lease start, advanced to the newest row of an
-    adopted durable snapshot (None = archive everything, no concurrent-tail preservation this cycle)."""
+    """Durable lock (holder=None if unlocked). Watermark advances from initial MAX(id) to the adopted
+    snapshot; None means archive everything, with no concurrent-tail protection."""
 
     def __init__(
         self, agent: Any, *, db: Any, sid: str, ttl: float, refresh_interval: Any,
@@ -2400,11 +2396,11 @@ class _CompressionLease:
         self._lifecycle = lifecycle
         self.holder: Optional[str] = None
         self.watermark: Optional[int] = None
+        self.attest_bound: Optional[compression_lock_attestation.LeaseBound] = None
         self._refresher: Optional[_CompressionLockLeaseRefresher] = None
         self._released = False
         self._release_guard = threading.Lock()
-        # Fence lock acquisition + release-hook publication together so a host timeout
-        # cannot win between acquiring the lock and having a way to release it.
+        # Fence acquisition through release-hook publication against host timeout.
         self._lock_setup_entered = False
 
     @property
@@ -2429,20 +2425,27 @@ class _CompressionLease:
             return
         candidate = _CompressionLockLeaseRefresher(
             self.db, self.sid, self.holder, self.ttl, self._refresh_interval, store=self.store)
-        # Cancellation may release the holder between hook publication and this
-        # start; serialize with the release path so no refresher starts on a freed lock.
+        # Serialize with cancellation so a released lock never starts a refresher.
         with self._release_guard:
             if not self._released:
                 self._refresher = candidate.start()
 
+    def attest_in_place_fenced(self) -> None:
+        """Register under the release guard so a concurrent release cannot leave stale credit."""
+        with self._release_guard:
+            bound = self.attest_bound  # None unless this lease claimed the lock itself
+            if not self._released and self.holder is not None and self.watermark is not None and bound is not None:
+                compression_lock_attestation.attest_in_place_fenced(self.holder, bound)
+
     def release_holder_only(self) -> None:
-        """Stop this holder's refresher and release only its durable lock.
-        Holder-qualified and idempotent: safe for the host after a timeout because a newer holder's lease can
-        never be deleted by this stale release."""
+        """Stop this holder's refresher and release only its durable lock. Holder-qualified and idempotent:
+        safe for the host after a timeout, since a stale release can never delete a newer holder's lease."""
         with self._release_guard:
             if self._released:
                 return
             self._released = True
+            if self.holder is not None:
+                compression_lock_attestation.withdraw(self.holder)
             if getattr(self._agent, "_active_compression_lock_holder", None) == self.holder:
                 self._agent._active_compression_lock_holder = None
             if self._refresher is not None:
@@ -2509,9 +2512,9 @@ def _abort_lease(
 def _try_acquire_durable_lock(lease: _CompressionLease, try_acquire: Any, commit_fence: Any) -> bool:
     """Acquire the durable lock for ``lease.holder`` and capture the start watermark.
     Watermark = MAX(id) of active rows at START: appends aren't blocked during summary; later rows are
-    concurrent tail that archive_and_compact re-sequences. Capture is safety-additive (fallback archives
-    everything), so its failure never aborts. An acquire that raises is not version skew: fail closed and
-    release holder-qualified best-effort (safe if never acquired)."""
+    concurrent tail that archive_and_compact re-sequences; its failure never aborts (fallback archives everything).
+    An acquire that raises fails closed, releasing best-effort. The attestation bound is read before the claim."""
+    lease.attest_bound = compression_lock_attestation.lease_bound(lease.ttl)
     try:
         acquired = try_acquire(lease.sid, lease.holder, ttl_seconds=lease.ttl)
         if acquired:
@@ -2575,29 +2578,22 @@ def _acquire_compression_lease(
     agent: Any, *, commit_fence: Optional[CompressionCommitFence], lifecycle: CompactionLifecycle,
     system_message: str, approx_tokens: Optional[int], attempt: _Attempt,
 ) -> tuple[Optional[_CompressionLease], Optional[str]]:
-    """Take the per-session compression lock; ``(None, prompt)`` means sit out.
-    Two AIAgents sharing a session_id (e.g. background review fork) would both rotate and orphan a child.
-    Keyed on the OLD id (what rivals read from SessionEntry). Loser sits out: messages unchanged, caller sees
-    no-op. Only structural absence of the lock API (version skew) fails open; once resolved, any exception
-    fails closed since unlocked runs can fork lineage."""
+    """Lock the original session ID so competing agents cannot rotate it twice. Losers return
+    (None, prompt) without changing messages. Only a missing lock API fails open; errors fail closed."""
     _lock_db = getattr(agent, "_session_db", None)
     from agent.agent_init_session import agent_interface
     _lock_store = agent_interface(agent)
     _lock_sid = agent.session_id or ""
-    # Clear stale lock-skip so this call's outcome alone is visible; else a manual
-    # /compress after an auto lock-skip falsely reports "already in progress".
+    # An earlier auto-skip must not make manual /compress report a stale lock.
     agent._compression_skipped_due_to_lock = None
     _try_acquire_lock, _lock_lookup_error = _resolve_lock_api(_lock_db, _lock_store)
-    lease = _CompressionLease(
-        agent, db=_lock_db, sid=_lock_sid, ttl=300.0,
-        refresh_interval=getattr(agent, "_compression_lock_refresh_interval", None), commit_fence=commit_fence,
-        lifecycle=lifecycle, store=_lock_store,
-    )
+    lease = _CompressionLease(agent, db=_lock_db, sid=_lock_sid, ttl=300.0, lifecycle=lifecycle, store=_lock_store,
+                              refresh_interval=getattr(agent, "_compression_lock_refresh_interval", None),
+                              commit_fence=commit_fence)
     if _lock_db is not None and _lock_sid:
         lease.holder = _compression_lock_holder(agent)
         if _lock_lookup_error is not None:
-            # Attribute lookup itself failed for a reason other than a missing
-            # lock API. It is unsafe to proceed without a lock in that case.
+            # A broken lookup, unlike a missing API, must fail closed.
             lease.holder = None
             logger.warning(
                 "compression lock lookup raised unexpectedly for session=%s (%s: %s) — skipping compression this cycle",
@@ -2605,8 +2601,7 @@ def _acquire_compression_lease(
             )
             _lock_acquired = False
         elif _try_acquire_lock is None:
-            # Lock API absent on this instance: log once, proceed unlocked so version skew
-            # cannot stall the outer auto-compression loop forever.
+            # Log version skew once; do not stall auto-compression forever.
             lease.holder = None
             if getattr(agent, "_last_compression_lock_error_sid", None) != _lock_sid:
                 agent._last_compression_lock_error_sid = _lock_sid
@@ -2630,7 +2625,7 @@ def _acquire_compression_lease(
                 agent, lease, lifecycle, system_message, approx_tokens, attempt
             )
     if lease.holder is not None:
-        agent._active_compression_lock_holder = lease.holder
+        agent._active_compression_lock_acquired_at, agent._active_compression_lock_holder = time.monotonic(), lease.holder  # stamped first: a reader of this holder gets a time no earlier than its acquire
         if commit_fence is not None and commit_fence.register_cancelled_lock_release(lease.release_holder_only):
             # Cancellation won during lock setup (hook ran synchronously, lease gone): abort before any summary work.
             logger.info(
@@ -2937,13 +2932,12 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
 
 def _boundary_snapshot(agent: Any) -> dict:
     """Keep the original prompt and tool objects if the session transaction rolls back."""
-    fields = (
+    state = vars(agent)
+    snapshot = {key: state[key] for key in (
         "_cached_system_prompt", "_cached_system_prompt_static", "_plugin_system_prompt_sections_snapshot",
         "_plugin_system_prompt_sections_previous", "tools", "valid_tool_names", "_tool_snapshot_generation",
         "_delegation_backend", "_tool_snapshot_selection", "_context_engine_tool_names",
-    )
-    state = vars(agent)
-    snapshot = {key: state[key] for key in fields if key in state}
+    ) if key in state}
     if isinstance(names := snapshot.get("_context_engine_tool_names"), set):
         snapshot["_context_engine_tool_names"] = names.copy()
     return snapshot
@@ -2956,8 +2950,7 @@ def _restore_boundary(agent: Any, snapshot: dict) -> None:
     for key, value in snapshot.items():
         setattr(agent, key, value)
     if tools_changed:
-        from agent.tool_snapshot import persist_agent_tool_names
-        persist_agent_tool_names(agent)
+        from agent.tool_snapshot import persist_agent_tool_names; persist_agent_tool_names(agent)
 
 
 def _rebuild_system_prompt_at_boundary(agent: Any, system_message: str) -> str:
@@ -3066,6 +3059,19 @@ def _salvage_or_refuse_grown_transcript(
         _restore_transcript_state(agent.context_compressor, attempt.snapshot)
         return None
     return compressed
+
+
+def _salvage_session_transcript_step(agent: Any, messages: list, before: Optional[list], compressed: list, *,
+                                     attempt: _Attempt, system_message: str) -> tuple[list, Optional[tuple[list, str]]]:
+    """Session-db salvage/refusal pass; returns (compressed, early_exit) — early_exit is a (messages, prompt)
+    pair to return when the grown transcript was refused (live list restored from snapshot first), else None."""
+    if not agent._session_db:
+        return compressed, None
+    salvaged = _salvage_or_refuse_grown_transcript(agent, before, compressed, attempt=attempt)
+    if salvaged is None:
+        _restore_messages_snapshot(messages, before)
+        return compressed, (messages, _existing_system_prompt(agent, system_message))
+    return salvaged, None
 
 
 def _carry_session_state_to_child(agent: Any, old_session_id: str, old_title: Any) -> None:
@@ -3470,9 +3476,8 @@ def _commit_compaction(
         split_status = "pending"
         try:
             original_messages = messages_before_compression if messages_before_compression is not None else messages
-            # Publish memory only after every refusal gate, from the immutable pre-compression snapshot.
-            # The engine's session-end reset nulls the in-flight attempt telemetry the success emit
-            # still needs (#118580), so hold it across the call.
+            # Publish memory only after every refusal gate, from the immutable pre-compression snapshot: the
+            # engine's session-end reset nulls the in-flight attempt telemetry the success emit still needs (#118580).
             with _hold_attempt_telemetry(agent.context_compressor):
                 agent.commit_memory_session(original_messages)
             from agent.context_compressor import PROACTIVE_PRUNE_MODEL_CONFIG_CLEAR, stamp_db_persisted_markers
@@ -3899,8 +3904,8 @@ def compress_context(
             task_id=task_id, force=force,
         )
 
-    # All automatic entrypoints honor compressor cooldown/breaker state; hygiene's
-    # fresh AIAgent loads the persisted streak via bind_session_state() first.
+    # Automatic entrypoints honor cooldown/breaker state; hygiene's fresh AIAgent loads the persisted
+    # streak via bind_session_state() first. lift_structural_backoff clears a stale structural backoff.
     lift_structural_backoff(agent.context_compressor, messages)
     if not force and (block_reason := _automatic_compression_gate_blocks(agent, bypass_cooldown)):
         _emit_blocked_attempt_telemetry(agent, attempt.started_at, approx_tokens, attempt.seed, block_reason)
@@ -3934,6 +3939,8 @@ def compress_context(
     )
     if lease is None:
         return messages, _abort_prompt if _abort_prompt is not None else system_message
+    if in_place:  # this attempt's mode, fixed above; the commit below takes the same flag
+        lease.attest_in_place_fenced()
 
     # Publish the holder-qualified release hook before a timeout can win the
     # fence. If no durable lock was acquired there is no hook to publish.
@@ -4050,11 +4057,11 @@ def compress_context(
         _fold_todo_snapshot(agent, compressed)
         compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
         before_salvage = compressed
-        if agent._session_db:
-            compressed = _salvage_or_refuse_grown_transcript(agent, messages_before_compression, compressed, attempt=attempt)
-            if compressed is None:
-                _restore_messages_snapshot(messages, messages_before_compression)
-                return messages, _existing_system_prompt(agent, system_message)
+        compressed, refused = _salvage_session_transcript_step(
+            agent, messages, messages_before_compression, compressed, attempt=attempt, system_message=system_message,
+        )
+        if refused is not None:
+            return refused
         from agent.conversation_compression_archive import carried_tail
         tail_count, carries = carried_tail(compressed, before_salvage, reinserted_reply)
         boundary = _boundary_snapshot(agent)
