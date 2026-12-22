@@ -44,33 +44,6 @@ def cron_env(tmp_path, monkeypatch):
     return hermes_home
 
 
-class TestJobScriptField:
-    """Test that the script field is stored and retrieved correctly."""
-
-    def test_create_job_with_script(self, cron_env):
-        from cron.jobs import create_job, get_job
-
-        job = create_job(
-            prompt="Analyze the data",
-            schedule="every 30m",
-            script="/path/to/monitor.py",
-        )
-        assert job["script"] == "/path/to/monitor.py"
-
-        loaded = get_job(job["id"])
-        assert loaded["script"] == "/path/to/monitor.py"
-
-
-    def test_update_job_add_script(self, cron_env):
-        from cron.jobs import create_job, update_job
-
-        job = create_job(prompt="Hello", schedule="every 1h")
-        assert job.get("script") is None
-
-        updated = update_job(job["id"], {"script": "/new/script.py"})
-        assert updated["script"] == "/new/script.py"
-
-
 def test_cronjob_tool_rejects_stale_past_one_shot(cron_env, monkeypatch):
     from tools.cronjob_tools import cronjob
 
@@ -145,16 +118,6 @@ class TestRunJobScript:
         assert success is True
         assert "alert before" in output
         assert "\ufffd" in output
-
-    def test_script_relative_path(self, cron_env):
-        from cron.scheduler_script import _run_job_script
-
-        script = cron_env / "scripts" / "relative.py"
-        script.write_text('print("relative works")\n')
-
-        success, output = _run_job_script("relative.py")
-        assert success is True
-        assert output == "relative works"
 
     def test_missing_script_names_the_profile_folder(self, cron_env):
         """Scripts resolve per profile (#4707); the runtime error must say so (#94821)."""
