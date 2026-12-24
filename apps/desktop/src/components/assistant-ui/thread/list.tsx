@@ -763,11 +763,9 @@ function useThreadScrollStorageKey(sessionKey: string | null | undefined, scroll
 // bare `row:<n>` key carries into another session's rows.
 function useSessionRowKeyLedger(sessionKey: string | null | undefined): TranscriptRowKeys {
   const [owner, setOwner] = useState(() => ({ sessionKey, ledger: new TranscriptRowKeys(sessionKey ?? '') }))
-
   if (owner.sessionKey !== sessionKey) {
     setOwner({ sessionKey, ledger: new TranscriptRowKeys(sessionKey ?? '') })
   }
-
   return owner.ledger
 }
 
