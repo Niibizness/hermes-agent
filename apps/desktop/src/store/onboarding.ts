@@ -48,6 +48,7 @@ import { dismissNotification, notify, notifyError } from '@/store/notifications'
 import { $setupGuidePhase } from '@/store/onboarding-phase'
 import { afterOnboardingSurfaceClear, onboardingSurfaceOpen } from '@/store/onboarding-presence'
 import { captureOnboardingScope, type OnboardingScope } from '@/store/onboarding-scope'
+import { credentialOwnerKey, credentialScope, type CredentialOwner } from '@/store/credential-scope'
 import { $activeGatewayProfile } from '@/store/profile'
 import { requestRoute } from '@/store/recovery-requests'
 import { setModelPickerOpen } from '@/store/session'
@@ -801,23 +802,6 @@ export function requestDesktopOnboarding(reason = DEFAULT_ONBOARDING_REASON, own
  *  chat, where the submit path consumes it and opens onboarding before the
  *  doomed send. A healthy snapshot clears only its own backend profile. */
 const pendingCredentialWarnings = new Map<string, string>()
-
-type CredentialOwner = string | null | (OnboardingScope & { targetProfile?: string })
-
-function credentialScope(owner?: CredentialOwner): OnboardingScope {
-  // A bare profile identifies a profile-only socket even when a registry connection is in front.
-  if (typeof owner === 'string') {
-    return { connectionId: null, profile: owner }
-  }
-  return owner
-    ? { connectionId: owner.connectionId ?? null, profile: owner.targetProfile || owner.profile }
-    : { connectionId: activeGatewayConnectionId(), profile: $activeGatewayProfile.get() }
-}
-
-function credentialOwnerKey(owner?: CredentialOwner) {
-  const { connectionId, profile } = credentialScope(owner)
-  return backendScopeKey(connectionId, profile)
-}
 
 export function requestDesktopOnboardingForCredentialWarning(reason: null | string | undefined, owner?: CredentialOwner) {
   const warning = reason?.trim()

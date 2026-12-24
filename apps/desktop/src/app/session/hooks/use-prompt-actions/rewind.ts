@@ -855,6 +855,21 @@ function userPromptAt(messages: ChatMessage[], index: number): ChatMessage | und
 }
 
 
+function reloadSubmissionPlan(
+  messages: ChatMessage[],
+  userIndex: number,
+  targetAssistant: ChatMessage | undefined,
+  isFailedTurn: boolean
+): Pick<ReloadPlan, 'replacesFailure' | 'submissionId'> {
+  const replacesFailure =
+    targetAssistant?.errorSurface?.code === 'free_plan_limit' ||
+    isAdmittedFailedTurn(messages, userIndex) ||
+    (isFailedTurn && Boolean(messages[userIndex]?.submissionId))
+  const hydrated = Boolean(messages[userIndex]?.parts?.some(part => part.sourceRowId !== undefined))
+  return { replacesFailure, ...(replacesFailure || hydrated ? { submissionId: randomUuid() } : {}) }
+}
+
+
 export function planReload(messages: ChatMessage[], parentId: null | string): null | ReloadPlan {
   const parentIndex = parentId ? messages.findIndex(m => m.id === parentId) : messages.length - 1
 
@@ -888,16 +903,7 @@ export function planReload(messages: ChatMessage[], parentId: null | string): nu
   // Failed turn: the user msg never reached the gateway, so any truncation
   // address would mis-aim (#86573/#86623) — resubmit plainly instead.
   const isFailedTurn = isFailedUserTurn(messages, userIndex)
-  // A stored prompt whose turn failed (free-plan refusal, rejected key, ...): the
-  // retry is a new admission that replaces it, not another candidate answer.
-  const replacesFailure =
-    targetAssistant?.errorSurface?.code === 'free_plan_limit' ||
-    isAdmittedFailedTurn(messages, userIndex) ||
-    (isFailedTurn && Boolean(messages[userIndex]?.submissionId))
-  // A hydrated user bubble carries the old row id on its text parts; its optimistic
-  // replacement must drop it and take a fresh submission identity.
-  const hydrated = Boolean(userMessage?.parts?.some(part => part.sourceRowId !== undefined))
-  const submissionId = replacesFailure || hydrated ? randomUuid() : undefined
+  const reloadIdentity = reloadSubmissionPlan(messages, userIndex, targetAssistant, isFailedTurn)
 
   return {
     branchGroupId: targetAssistant?.branchGroupId ?? branchGroupForUser(userMessage),
@@ -906,8 +912,7 @@ export function planReload(messages: ChatMessage[], parentId: null | string): nu
     // the hydrated bubble carries them in `attachmentRefs`. Rebuild that wire
     // text so an attachment-only turn still has a durable content key.
     sourceText: retryWireText(text, attachmentRefs, false),
-    replacesFailure,
-    ...(submissionId ? { submissionId } : {}),
+    ...reloadIdentity,
     text,
     ...sourceAttachmentRefs(userMessage),
     truncateOrdinal: isFailedTurn ? undefined : visibleUserOrdinal(messages, userIndex),
@@ -1044,6 +1049,14 @@ const sourceAttachmentRefs = ({ attachmentRefs, mediaClips }: ChatMessage) => ({
   ...(mediaClips?.length ? { mediaClips } : {})
 })
 
+function restoreSubmissionIdentity(source: ChatMessage): Partial<RestorePlan> {
+  const submissionId = source.rowId !== undefined || source.submissionId ? randomUuid() : undefined
+  return submissionId
+    ? { restoredMessage: { ...source, id: `user-${submissionId}`, submissionId }, submissionId }
+    : {}
+}
+
+
 /** Resolve the user turn to rewind to; throws with a user-facing reason. */
 export function planRestore(messages: ChatMessage[], messageId: string, target?: RestoreTarget): RestorePlan {
   const idIndex = messages.findIndex(m => m.id === messageId && m.role === 'user')
@@ -1080,13 +1093,9 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
       ? visibleUserOrdinal(messages, sourceIndex)
       : target.userOrdinal
 
-  const submissionId = source.rowId !== undefined || source.submissionId ? randomUuid() : undefined
-
   return {
     ...sourceAttachmentRefs(source),
-    ...(submissionId
-      ? { restoredMessage: { ...source, id: `user-${submissionId}`, submissionId }, submissionId }
-      : {}),
+    ...restoreSubmissionIdentity(source),
     sourceIndex,
     sourceText: sourceText || text,
     text,
