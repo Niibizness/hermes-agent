@@ -509,6 +509,13 @@ class Shell:
             return segments[1:-1], None, result
 
 
+def _native_read_line_endings(text: str) -> str:
+    """Native Windows reads normalize CRLF; POSIX text is already LF."""
+    return text.replace("
+", "
+") if _IS_WINDOWS else text
+
+
 class ShellFileOperations(FileOperations):
     """File operations over any terminal backend exposing ``execute(command, cwd)``
     returning ``{"output": str, "returncode": int}``.
@@ -1258,8 +1265,7 @@ class ShellFileOperations(FileOperations):
             page.append(bytes(kept) + b"\n")
 
         read_output = _strip_terminal_fence_leaks(b"".join(page).decode("utf-8", errors="replace"))
-        if _IS_WINDOWS:
-            read_output = read_output.replace("\r\n", "\n")
+        read_output = _native_read_line_endings(read_output)
         result = self._assemble_read_result(
             read_output, offset=offset, end_line=end_line, total_lines=total_lines,
             file_size=file_size,
