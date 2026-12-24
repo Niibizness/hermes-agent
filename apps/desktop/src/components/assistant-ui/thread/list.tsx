@@ -768,7 +768,6 @@ function useSessionRowKeyLedger(sessionKey: string | null | undefined): Transcri
   }
   return owner.ledger
 }
-
 // The two signatures the transcript splits on (see ThreadMessageListInner) plus
 // the identity signature the row keys resolve from — one hook so the capped
 // component does not carry their three subscriptions.
