@@ -4057,11 +4057,23 @@ def compress_context(
             tail_tagged_ids=tail_tagged_ids, compressed_user_turn_outcome=compressed_user_turn_outcome,
             messages_before_compression=messages_before_compression, made_progress=_compression_made_progress,
             attempt=attempt, verbatim_tail=verbatim_tail,
-            carried_messages=carries,
+            carried_messages=reinserted_reply,
         )
         new_system_prompt = request_state.settle(commit.rolled_back, new_system_prompt, system_message)
         compressed = publish_selected_candidate(messages, commit.compressed, attempt.selected_in_place)  # the one write
         split_status = commit.split_status
+        _compressed_est = _finish_compaction_boundary(
+            agent, compressed, new_system_prompt=new_system_prompt, old_session_id=commit.old_session_id,
+            in_place=in_place, compacted_in_place=commit.compacted_in_place,
+            session_commit_succeeded=commit.session_commit_succeeded,
+            defer_context_engine_notification=defer_context_engine_notification,
+            compression_made_progress=commit.made_progress, compression_used_fallback=_compression_used_fallback,
+            compression_feasibility_skip=_compression_feasibility_skip,
+        )
+        logger.info(
+            "context compression done: session=%s messages=%d->%d rough_tokens=~%s awaiting_real_usage=true",
+            agent.session_id or "none", _pre_msg_count, len(compressed), f"{_compressed_est:,}",
+        )
         lifecycle.commit_status = (
             "committed" if split_status in {"not_applicable", "in_place_committed", "rotated_committed"} else "aborted"
         )
@@ -4072,23 +4084,8 @@ def compress_context(
         agent._last_compression_outcome = (
             committed_outcome if lifecycle.history_kept or commit.old_session_id else CompressionOutcome("commit_failed"))
         if lifecycle.history_kept:
-            _compressed_est = _finish_compaction_boundary(
-                agent, compressed, new_system_prompt=new_system_prompt, old_session_id=commit.old_session_id,
-                in_place=in_place, compacted_in_place=commit.compacted_in_place,
-                session_commit_succeeded=commit.session_commit_succeeded,
-                defer_context_engine_notification=defer_context_engine_notification,
-                compression_made_progress=commit.made_progress, compression_used_fallback=_compression_used_fallback,
-                compression_feasibility_skip=_compression_feasibility_skip,
-            )
-            logger.info(
-                "context compression done: session=%s messages=%d->%d rough_tokens=~%s awaiting_real_usage=true",
-                agent.session_id or "none", _pre_msg_count, len(compressed), f"{_compressed_est:,}",
-            )
             _reset_read_dedup_caches(task_id, session_id=agent.session_id or "")
             _record_committed_attempt_effect(agent, effect_messages_before, compressed, verbatim_tail, split_status)
-        else:
-            _restore_boundary(agent, boundary)
-            new_system_prompt = _existing_system_prompt(agent, system_message)
         _emit_compression_attempt_telemetry(
             agent, started_at=attempt.started_at, commit_status=lifecycle.commit_status, split_status=split_status,
             failure_class=("session_split_failed" if split_status in {"failed_not_indexed", "aborted"} else None),
