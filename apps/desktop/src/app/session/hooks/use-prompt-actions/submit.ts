@@ -942,6 +942,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         mediaClips: sources.flatMap(({ kind, path, mime, attachedSessionId }) =>
           isMediaAttachmentKind(kind) && path ? [{ kind, path, mime, local: !attachedSessionId }] : []
         ),
+        submissionId,
         // Said aloud as an aside's follow-up: the row the backend stores carries the same flag.
         ...(options?.voiceAside && { voiceAside: true as const }),
         // The quote header paints immediately; the stored row carries the same metadata.

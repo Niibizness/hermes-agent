@@ -61,6 +61,7 @@ import type {
   SessionRedirectResponse
 } from '../../../types'
 import type { CreateBackendSessionForSend } from '../use-session-actions/create-overrides'
+import { bindAcceptedCorrection } from '../use-session-actions/optimistic-user-dedup'
 import type { BranchTarget } from '../use-session-actions/options'
 
 import { uploadComposerMedia } from './attach-media'
@@ -1050,6 +1051,10 @@ export function usePromptActions({
             return true
           }
 
+          if (result?.status === 'redirected' || result?.status === 'queued') {
+            updateSessionState(id, state => bindAcceptedCorrection(state, messageId, result.submission_id))
+          }
+
           if (result?.status === 'redirected') {
             noteDesktopChatSession(id)
 
@@ -1393,7 +1398,7 @@ export function usePromptActions({
       setBusy(true)
       setAwaitingResponse(true)
       updateSessionState(sessionId, state =>
-        applyRewindOptimistic({ ...state, messages }, plan.sourceIndex, undefined, plan.submissionId)
+        applyRewindOptimistic({ ...state, messages }, plan.sourceIndex, plan.restoredMessage, plan.submissionId)
       )
 
       try {

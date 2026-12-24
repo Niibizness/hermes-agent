@@ -43,7 +43,6 @@ import {
   isAdmittedFailedTurn,
   isFailedUserTurn,
   isSessionBusyError,
-  isVisibleUserMessage,
   readImageForRemoteAttach,
   submitWithAgentNoteFallback,
   visibleUserIndexAtOrdinal,
@@ -829,7 +828,7 @@ export interface ReloadPlan {
   /** Original persisted text of the turn — the durable-row-id content key. */
   sourceText: string
   replacesFailure: boolean
-  submissionId: string
+  submissionId?: string
   text: string
   /** The source user turn's `@file:` / `@image:` refs, resent with the prompt. */
   attachmentRefs?: string[]
@@ -839,19 +838,34 @@ export interface ReloadPlan {
   userIndex: number
 }
 
-/** The user turn to re-run for a reload from `parentId` (or the last turn). */
+// A turn a delivered result started (a system notice carrying `asyncResult`) has no prompt
+// of the user's to resend: the human prompt before it belongs to an earlier turn, and a resend of
+// the result itself would be stored as the user's message. The controls are off (`answersDeliveredResult`).
+function startsTurn(m: ChatMessage): boolean {
+  return m.role === 'user' || (m.role === 'system' && m.asyncResult !== undefined)
+}
+
+/** A later turn a cut archives in front of the user: their own prompt's, or a delivered result's. */
+const startsVisibleTurn = (m: ChatMessage): boolean => !m.hidden && startsTurn(m)
+
+function userPromptAt(messages: ChatMessage[], index: number): ChatMessage | undefined {
+  const message = messages[index]
+
+  return message?.role === 'user' ? message : undefined
+}
+
+
 export function planReload(messages: ChatMessage[], parentId: null | string): null | ReloadPlan {
   const parentIndex = parentId ? messages.findIndex(m => m.id === parentId) : messages.length - 1
 
-  const userBack =
-    parentIndex >= 0 ? [...messages.slice(0, parentIndex + 1)].reverse().findIndex(m => m.role === 'user') : -1
+  const userBack = parentIndex >= 0 ? [...messages.slice(0, parentIndex + 1)].reverse().findIndex(startsTurn) : -1
 
   if (userBack < 0) {
     return null
   }
 
   const userIndex = parentIndex - userBack
-  const userMessage = messages[userIndex]
+  const userMessage = userPromptAt(messages, userIndex)
   const text = userMessage ? chatMessageText(userMessage).trim() : ''
   const attachmentRefs = userMessage?.attachmentRefs ?? []
 
@@ -859,8 +873,8 @@ export function planReload(messages: ChatMessage[], parentId: null | string): nu
     return null
   }
 
-  const nextUserOffset = messages.slice(userIndex + 1).findIndex(m => m.role === 'user')
-  const turnEnd = nextUserOffset >= 0 ? userIndex + 1 + nextUserOffset : messages.length
+  const nextTurnOffset = messages.slice(userIndex + 1).findIndex(startsTurn)
+  const turnEnd = nextTurnOffset >= 0 ? userIndex + 1 + nextTurnOffset : messages.length
 
   if (messages.slice(userIndex + 1, turnEnd).some(m => m.role === 'assistant' && m.errorSurface?.toolsMayHaveRun)) {
     return null
@@ -877,7 +891,13 @@ export function planReload(messages: ChatMessage[], parentId: null | string): nu
   // A stored prompt whose turn failed (free-plan refusal, rejected key, ...): the
   // retry is a new admission that replaces it, not another candidate answer.
   const replacesFailure =
-    targetAssistant?.errorSurface?.code === 'free_plan_limit' || isAdmittedFailedTurn(messages, userIndex)
+    targetAssistant?.errorSurface?.code === 'free_plan_limit' ||
+    isAdmittedFailedTurn(messages, userIndex) ||
+    (isFailedTurn && Boolean(messages[userIndex]?.submissionId))
+  // A hydrated user bubble carries the old row id on its text parts; its optimistic
+  // replacement must drop it and take a fresh submission identity.
+  const hydrated = Boolean(userMessage?.parts?.some(part => part.sourceRowId !== undefined))
+  const submissionId = replacesFailure || hydrated ? randomUuid() : undefined
 
   return {
     branchGroupId: targetAssistant?.branchGroupId ?? branchGroupForUser(userMessage),
@@ -887,7 +907,7 @@ export function planReload(messages: ChatMessage[], parentId: null | string): nu
     // text so an attachment-only turn still has a durable content key.
     sourceText: retryWireText(text, attachmentRefs, false),
     replacesFailure,
-    submissionId: randomUuid(),
+    ...(submissionId ? { submissionId } : {}),
     text,
     ...sourceAttachmentRefs(userMessage),
     truncateOrdinal: isFailedTurn ? undefined : visibleUserOrdinal(messages, userIndex),
@@ -927,7 +947,7 @@ export async function planConfirmedReload(
 }
 
 /**
- * A cut at *anchorIndex* that keeps a later user turn archives it: ask first and mark the plan
+ * A cut at *anchorIndex* with a later turn after it archives that turn: ask first and mark the plan
  * confirmed, or null when declined. A plan with no truncation address (failed turn) cuts nothing.
  */
 async function confirmIfDeepCut<P extends { truncateOrdinal: number | undefined }>(
@@ -936,7 +956,7 @@ async function confirmIfDeepCut<P extends { truncateOrdinal: number | undefined 
   anchorIndex: number,
   confirmDeep: () => Promise<boolean>
 ): Promise<null | (P & { confirmDeepTruncate: boolean })> {
-  if (plan.truncateOrdinal === undefined || !messages.some((m, i) => i > anchorIndex && isVisibleUserMessage(m))) {
+  if (plan.truncateOrdinal === undefined || !messages.some((m, i) => i > anchorIndex && startsVisibleTurn(m))) {
     return { ...plan, confirmDeepTruncate: false }
   }
 
@@ -955,21 +975,28 @@ function replacementUser(source: ChatMessage, submissionId: string): ChatMessage
   }
 }
 
-/** Optimistic reload state: keep the user turn, hide the branch's assistants. */
+/** Optimistic reload state: keep the user turn, hide the branch's assistants. Later turns, a delivered
+ *  result's included, leave with the backend cut. */
 export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPlan): ClientSessionState {
-  const nextUserIndex = state.messages.findIndex((m, i) => i > plan.userIndex && m.role === 'user')
-  const end = nextUserIndex < 0 ? state.messages.length : nextUserIndex
+  const nextTurnIndex = state.messages.findIndex((m, i) => i > plan.userIndex && startsTurn(m))
+  const end = nextTurnIndex < 0 ? state.messages.length : nextTurnIndex
   // The completion receipt binds the replacement by submission id, never by the archived row.
   const messages = state.messages.slice(0, plan.userIndex + 1)
 
-  messages[plan.userIndex] = replacementUser(messages[plan.userIndex], plan.submissionId)
+  if (plan.submissionId) {
+    messages[plan.userIndex] = replacementUser(messages[plan.userIndex], plan.submissionId)
+  } else {
+    const target = messages[plan.userIndex]
+    if (target && target.rowId === undefined && target.submissionId) {
+      messages[plan.userIndex] = { ...target, submissionId: undefined }
+    }
+  }
   if (!plan.replacesFailure) {
     for (let i = plan.userIndex + 1; i < end; i++) {
       const m = state.messages[i]
       messages.push(m.role === 'assistant' ? { ...m, branchGroupId: plan.branchGroupId, hidden: true } : m)
     }
   }
-
   return {
     ...state,
     awaitingResponse: true,
@@ -997,13 +1024,14 @@ export interface RestoreTarget {
 }
 
 export interface RestorePlan {
-  submissionId?: string
   mediaClips?: MediaClip[]
   /** The turn's `@file:` / `@image:` refs, resent with its text (an image is staged again). */
   attachmentRefs?: string[]
+  restoredMessage?: ChatMessage
   sourceIndex: number
   /** Original persisted text of the turn — the durable-row-id content key. */
   sourceText: string
+  submissionId?: string
   text: string
   truncateOrdinal: number | undefined
   truncateMessageId?: string
@@ -1052,9 +1080,13 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
       ? visibleUserOrdinal(messages, sourceIndex)
       : target.userOrdinal
 
+  const submissionId = source.rowId !== undefined || source.submissionId ? randomUuid() : undefined
+
   return {
     ...sourceAttachmentRefs(source),
-    submissionId: source.rowId !== undefined ? randomUuid() : undefined,
+    ...(submissionId
+      ? { restoredMessage: { ...source, id: `user-${submissionId}`, submissionId }, submissionId }
+      : {}),
     sourceIndex,
     sourceText: sourceText || text,
     text,
@@ -1069,7 +1101,6 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
 // ---------------------------------------------------------------------------
 
 export interface EditPlan {
-  submissionId?: string
   mediaClips?: MediaClip[]
   /** The edited turn's `@file:` / `@image:` refs: an edit changes the text, not the attachments. */
   attachmentRefs?: string[]
@@ -1078,6 +1109,7 @@ export interface EditPlan {
   sourceIndex: number
   /** Original persisted text of the edited turn — the durable-row-id content key. */
   sourceText: string
+  submissionId?: string
   text: string
   truncateOrdinal: number | undefined
   truncateMessageId?: string
@@ -1108,14 +1140,19 @@ export function planEdit(messages: ChatMessage[], edited: AppendMessage): EditPl
   // Failed turn: the optimistic user msg never reached the gateway, so a
   // truncate-by-ordinal would 422 — resubmit plainly instead.
   const isFailedTurn = isFailedUserTurn(messages, sourceIndex)
+  const submissionId = source.rowId !== undefined || source.submissionId ? randomUuid() : undefined
 
   return {
     ...sourceAttachmentRefs(source),
-    submissionId: source.rowId !== undefined ? randomUuid() : undefined,
-    editedMessage: { ...source, parts: [textPart(text)] },
+    editedMessage: {
+      ...source,
+      ...(submissionId ? { id: `user-${submissionId}`, submissionId } : {}),
+      parts: [textPart(text)]
+    },
     isFailedTurn,
     sourceIndex,
     sourceText: chatMessageText(source).trim(),
+    ...(submissionId ? { submissionId } : {}),
     text,
     truncateOrdinal: isFailedTurn ? undefined : visibleUserOrdinal(messages, sourceIndex),
     truncateMessageId: isFailedTurn ? undefined : source.id,
@@ -1138,9 +1175,9 @@ export async function planConfirmedEdit(
   return plan && confirmIfDeepCut(messages, plan, plan.sourceIndex, confirmDeep)
 }
 
-/** Visible user turns after *index*: what a cut there archives, and what a deep confirm covered. */
-export const laterVisibleUserTurns = (messages: ChatMessage[], index: number) =>
-  messages.filter((m, i) => i > index && isVisibleUserMessage(m)).length
+/** Visible turns after *index*, a delivered result's included: what a cut there archives, and what a deep confirm covered. */
+export const laterVisibleTurns = (messages: ChatMessage[], index: number) =>
+  messages.filter((m, i) => i > index && startsVisibleTurn(m)).length
 
 /**
  * After an awaited confirm, an edit plan still holds when the same turn is the target in the
@@ -1155,13 +1192,13 @@ export function revalidateEditPlan<P extends EditPlan>(
 ): P | null {
   const fresh = planEdit(current, edited)
 
-  // A new later user turn landed during the confirm: the user never answered for archiving it.
+  // A new later turn landed during the confirm: the user never answered for archiving it.
   if (
     !fresh ||
     fresh.truncateMessageId !== plan.truncateMessageId ||
     fresh.truncateRowId !== plan.truncateRowId ||
     fresh.truncateOrdinal !== plan.truncateOrdinal ||
-    laterVisibleUserTurns(current, fresh.sourceIndex) !== laterVisibleUserTurns(planned, plan.sourceIndex)
+    laterVisibleTurns(current, fresh.sourceIndex) !== laterVisibleTurns(planned, plan.sourceIndex)
   ) {
     return null
   }
@@ -1215,7 +1252,7 @@ export function retryKeepsDeepConfirm(
   return (
     plan.confirmDeepTruncate &&
     retryPlan !== null &&
-    laterVisibleUserTurns(refreshed, retryPlan.sourceIndex) === laterVisibleUserTurns(planned, plan.sourceIndex)
+    laterVisibleTurns(refreshed, retryPlan.sourceIndex) === laterVisibleTurns(planned, plan.sourceIndex)
   )
 }
 
