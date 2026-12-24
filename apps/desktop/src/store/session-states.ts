@@ -36,6 +36,7 @@ import { resolveRememberedActivePane, workspaceScopeKey } from '@/components/pan
 import type { WorkspaceMode } from '@/contrib/types'
 import { dropBrowserProfilePrefs, migrateBrowserProfilePrefs } from '@/lib/browser-profile-prefs'
 import { finalizeInterruptedMessages, sealOpenToolParts } from '@/lib/chat-messages'
+import { createClientSessionState } from '@/lib/chat-runtime'
 import { tileFocusStampOnFocusChange } from '@/lib/session-timer-since'
 import { stableArray } from '@/lib/stable-array'
 import { readJson, writeJson } from '@/lib/storage'
@@ -106,6 +107,7 @@ import {
   deleteRuntimeSessionOwner,
   forgetProfileOnlyRuntimeOwners,
   getRuntimeSessionOwner,
+  liveSnapshotScope,
   recordRuntimeSessionEventScope,
   runtimeSessionOwner,
   sessionEventScopeFor
@@ -407,29 +409,39 @@ async function checkLiveTurn(runtimeId: string): Promise<LiveTurnVerdict> {
   }
 }
 
-/** Write through the wiring cache when it holds the runtime, so the cache,
- *  the focused view, and tile mirrors agree (#93059); otherwise the mirror. */
-export function writeSessionState(runtimeId: string, updater: (state: ClientSessionState) => ClientSessionState) {
-  if (sessionTileDelegate()?.updateHeldSession?.(runtimeId, updater)) {
-    return
+type StateUpdate = (state: ClientSessionState) => ClientSessionState
+
+/** Write through a matching held runtime first; skip a conflicting binding. */
+export function writeSessionState(runtimeId: string, updater: StateUpdate, ...binding: [storedId?: string | null]) {
+  const held = sessionTileDelegate()?.updateHeldSession?.(runtimeId, updater, ...binding)
+
+  if (held) {
+    return held !== 'mismatch'
   }
 
+  const [storedId] = binding
   const current = $sessionStates.get()[runtimeId]
+  const state = storedId && current?.storedSessionId !== storedId ? createClientSessionState(storedId) : current
 
-  if (current) {
-    publishSessionState(runtimeId, updater(current))
+  if (state) {
+    publishSessionState(runtimeId, updater(state))
   }
+
+  return Boolean(state)
 }
 
 /** The backend reported the turn over and its end events never arrived. Settle
  *  it like the running=false edge: nothing is interrupted, the kept stream
  *  bubble is remembered so a late message.complete settles onto it. */
-export function settleEndedLiveTurn(runtimeId: string, source: 'watchdog' | 'poll' | 'reconnect') {
+export function settleEndedLiveTurn(
+  runtimeId: string,
+  source: 'watchdog' | 'poll' | 'reconnect',
+  ...binding: [storedId?: string]
+) {
   const occurredAt = Date.now() / 1000
-
-  writeSessionState(runtimeId, state => {
+  const settle: StateUpdate = state => {
     const parked = source === 'reconnect' && (state.streamId || state.messages.some(message => message.pending))
-    if (!parked && !isLiveTurnAwaitingEvents(state) && !(source === 'poll' && state.needsInput)) {
+    if (!parked && !isLiveTurnAwaitingEvents(state) && !(source !== 'watchdog' && state.needsInput)) {
       return state
     }
 
@@ -448,7 +460,9 @@ export function settleEndedLiveTurn(runtimeId: string, source: 'watchdog' | 'pol
       turnLive: false,
       turnStartedAt: null
     }
-  })
+  }
+
+  return writeSessionState(runtimeId, settle, ...binding)
 }
 
 /** Stamp the retry card on an ended turn that has no reply, never an intentional
@@ -760,17 +774,10 @@ function handleTransition(previous: ClientSessionState | null, next: ClientSessi
   } else if (!next.busy && wasWorking) {
     markSettled(storedId)
 
-    // A PRIMARY reconnect reconcile is not a terminal event: it downgrades
-    // EVERY busy claim on the socket, live turns included, so lighting the dot
-    // here is the false green of #113029. Park the completion until the
-    // post-reconnect `session.active_list` snapshot confirms the turn is gone
-    // (or a re-assert proves it alive). A SCOPED (secondary/background-profile)
-    // reconcile lights immediately: the active profile's poll never lists that
-    // socket's runtimes, so a parked completion there would have no confirm
-    // producer and a turn that ended while the socket was down would never
-    // earn its dot.
-    if (deferringReconcileUnread) {
-      unconfirmedReconnectSettles.set(storedId, runtimeId)
+    // A primary reconnect downgrades live turns too. Wait for the owner's
+    // snapshot before lighting unread (#113029).
+    if (deferringReconcileUnread && previous) {
+      unconfirmedReconnectSettles.set(storedId, { runtimeId, snapshotScope: liveSnapshotScope(previous) })
 
       return
     }
@@ -779,25 +786,36 @@ function handleTransition(previous: ClientSessionState | null, next: ClientSessi
   }
 }
 
-/** Keep the runtime id for transcript settlement and the socket-proven unread bucket. */
-const unconfirmedReconnectSettles = new Map<string, string>()
+/** A PRIMARY reconnect settle awaiting a list, and which backend's list had reported the turn before it. */
+export type ParkedReconnect = { runtimeId: string; snapshotScope: string | undefined }
+type ParkedOwner = (parked: ParkedReconnect) => boolean
+
+const unconfirmedReconnectSettles = new Map<string, ParkedReconnect>()
+export const parkedReconnects: ReadonlyMap<string, ParkedReconnect> = unconfirmedReconnectSettles
 let deferringReconcileUnread = false
 
-/** A parked turn may never have been polled. Without a snapshot (old gateway),
- *  only restore its unread dot. A newer event defers a stale snapshot's verdict. */
+export function matchesParkedReconnect(runtimeId: string, storedId: string, owns: ParkedOwner): boolean {
+  return [...unconfirmedReconnectSettles].every(
+    ([id, entry]) => (id !== storedId && entry.runtimeId !== runtimeId) || owns(entry)
+  )
+}
+
+/** Without a list (old gateway), restore unread only. Newer events defer a snapshot's verdict. */
 export function confirmReconnectSettlesExcept(
   workingStoredIds: ReadonlySet<string>,
+  owns: ParkedOwner,
   stateAtRequest?: Readonly<Record<string, ClientSessionState>>
 ) {
-  for (const [storedId, runtimeId] of unconfirmedReconnectSettles) {
+  for (const [storedId, parked] of unconfirmedReconnectSettles) {
+    const { runtimeId } = parked
     const current = $sessionStates.get()[runtimeId]
-    if (workingStoredIds.has(storedId) || (stateAtRequest && current !== stateAtRequest[runtimeId])) {
+    if (!owns(parked) || workingStoredIds.has(storedId) || (stateAtRequest && current !== stateAtRequest[runtimeId])) {
       continue
     }
 
     unconfirmedReconnectSettles.delete(storedId)
     if (stateAtRequest && current?.storedSessionId === storedId) {
-      settleEndedLiveTurn(runtimeId, 'reconnect')
+      settleEndedLiveTurn(runtimeId, 'reconnect', storedId)
     }
     lightUnreadCompletion(storedId, runtimeSessionOwner(runtimeId))
   }
@@ -943,12 +961,8 @@ export function clearAllSessionStates() {
 
 /** Downgrade cached busy/awaiting states after a gateway reconnect.
  *
- *  A respawned backend re-mints runtime ids (the same fact that drives
- *  resetTileRuntimeBindings), so a pre-reconnect `busy` can never receive its
- *  terminal `busy: false` publish — the runtime id it would arrive under is
- *  dead. Left alone, that state keeps its session in $workingSessionIds
- *  forever: the sidebar running arc and agents-panel "running" chrome lie for
- *  hours after the turn actually ended (#53902, #73082 — stale-flag half).
+ *  A respawned backend re-mints runtime ids. Without a terminal event for
+ *  the old id, its sidebar spinner would stay on forever (#53902, #73082).
  *
  *  `scope` picks which socket's sessions to reconcile, keyed by the event-
  *  source scope recorded at fan-in: a SECONDARY (registry or local secondary)
@@ -962,15 +976,9 @@ export function clearAllSessionStates() {
  *  before finalizing messages and lighting unread (#113029). Scoped sockets
  *  have no such poll, so their unread dot lights immediately.
  *
- *  The downgrade goes through the delegate's `retireBusyClaim` (the wiring
- *  cache's updateSessionState), not straight into this mirror: the claim has
- *  four holders — wiring cache, mirror, the focused view's draft latches,
- *  busyRef — and retiring only the mirror left Send silently no-oping behind
- *  a stale busy until restart (#93059). The mirror publish stays as the
- *  fallback for runtimes the cache never held (background-sync rows, no
- *  wiring mounted). A PRIMARY reconcile also clears the focused draft
- *  latches, which outlive the state they mirrored; a scoped one leaves them
- *  alone — a background socket says nothing about the primary composer. */
+ *  Retire through the wiring cache so stale busy cannot block Send (#93059).
+ *  Unheld runtimes fall back to the mirror. Only a primary reconnect clears
+ *  the focused composer's draft latches. */
 export function reconcileBusyStatesOnReconnect(scope?: ReconcileBusyReconnectScope) {
   const states = $sessionStates.get()
   const focusedRuntimeId = $activeSessionId.get()
@@ -2042,21 +2050,11 @@ export interface SessionTileDelegate {
     storedSessionId: string,
     options?: { authoritativeSnapshot?: boolean; fresh?: boolean; refreshTranscript?: boolean; requireTranscript?: boolean }
   ): Promise<string>
-  /** Retire one runtime's busy/awaiting claim through the wiring cache
-   *  (updateSessionState), so cache, focused view, busyRef, and tile mirrors
-   *  settle together. Returns false when the cache holds no busy state for
-   *  it — the caller downgrades the mirror itself. Reconnect-time twin of
-   *  invalidateRuntimeBindings (#93059). */
+  /** On reconnect retire busy/awaiting through the cache, focused view and tiles
+   *  together (#93059). False leaves the mirror downgrade to the caller. */
   retireBusyClaim?(runtimeId: string): boolean
-  /** Apply `updater` through the wiring cache when it holds `runtimeId`, so
-   *  cache, focused view, and tile mirrors settle together. Returns false
-   *  without writing when the cache never held it (no phantom entries); the
-   *  caller writes the mirror itself. */
-  updateHeldSession?(
-    runtimeId: string,
-    updater: (state: ClientSessionState) => ClientSessionState,
-    storedSessionId?: string
-  ): boolean
+  /** False when unheld, `'mismatch'` when held for another stored session. */
+  updateHeldSession?(runtimeId: string, updater: StateUpdate, storedId?: string | null): boolean | 'mismatch'
   /**
    * Resolves with the EXACT identity that ACCEPTED the prompt. A
    * session-not-found recovery can rebind the runtime, so the accepted runtime
@@ -2067,7 +2065,7 @@ export interface SessionTileDelegate {
   submitToSession(runtimeId: string, text: string): Promise<AcceptedSessionIdentity>
   /** THE session-state write path — routes through the wiring cache so the
    *  cache, the primary view (when active), and every tile mirror agree. */
-  updateSession(runtimeId: string, updater: (state: ClientSessionState) => ClientSessionState): ClientSessionState
+  updateSession(runtimeId: string, updater: StateUpdate): ClientSessionState
 }
 
 /** Exact identity a prompt was accepted into: live runtime id + durable stored id. */

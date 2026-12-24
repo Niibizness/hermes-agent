@@ -650,12 +650,18 @@ export function useSessionTileDelegate({
 
         return true
       },
-      updateHeldSession: (runtimeId, updater, storedSessionId) => {
-        if (!sessionStateByRuntimeIdRef.current.has(runtimeId)) {
+      updateHeldSession: (runtimeId, updater, storedId) => {
+        const held = sessionStateByRuntimeIdRef.current.get(runtimeId)
+
+        if (!held) {
           return false
         }
 
-        updateSessionState(runtimeId, updater, storedSessionId)
+        if (storedId && held.storedSessionId && held.storedSessionId !== storedId) {
+          return 'mismatch'
+        }
+
+        updateSessionState(runtimeId, updater, storedId ?? undefined)
 
         return true
       },

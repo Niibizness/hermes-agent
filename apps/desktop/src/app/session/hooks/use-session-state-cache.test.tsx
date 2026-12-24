@@ -2,7 +2,7 @@ import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { type MutableRefObject, useLayoutEffect, useRef } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { rehydrateLiveSessionStatuses } from '@/app/contrib/hooks/use-background-sync'
+import { rehydrateLiveSessionStatuses, resetLiveRuntimeTracking } from '@/app/contrib/hooks/use-background-sync'
 import { group } from '@/components/pane-shell/tree/model'
 import { $layoutTree, noteActiveTreeGroup } from '@/components/pane-shell/tree/store'
 import type { ChatMessage } from '@/lib/chat-messages'
@@ -39,7 +39,10 @@ import {
   clearAllSessionStates,
   closeSessionTile,
   openSessionTile,
+  reconcileBusyStatesOnReconnect,
   recordSessionEventScope,
+  type SessionTileDelegate,
+  setSessionTileDelegate,
   setZoneParkedTiles
 } from '@/store/session-states'
 import { clearTranscriptTails, loadTranscriptTail } from '@/store/transcript-tail-cache'
@@ -1335,6 +1338,7 @@ describe('useSessionStateCache — reconnect busy reconcile (#93059)', () => {
   afterEach(() => {
     cleanup()
     setSessionTileDelegate(inertDelegate)
+    resetLiveRuntimeTracking()
     clearAllSessionStates()
     setActiveSessionId(null)
   })
@@ -1350,8 +1354,9 @@ describe('useSessionStateCache — reconnect busy reconcile (#93059)', () => {
     })
     setSessionTileDelegate(
       asDelegate({
-        updateHeldSession(runtimeId, updater) {
-          cache.updateSessionState(runtimeId, updater)
+        updateHeldSession(runtimeId, updater, storedId) {
+          expect(storedId).toBe(session.session_key)
+          cache.updateSessionState(runtimeId, updater, storedId)
 
           return true
         }
