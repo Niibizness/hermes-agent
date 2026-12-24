@@ -1348,6 +1348,10 @@ def _restore_messages_snapshot(messages: list, snapshot: Optional[list]) -> None
         messages[:] = copy.deepcopy(snapshot)
 
 
+def _restore_prune_rearm_tokens(compressor: Any, snapshot: dict) -> None:
+    for key in (k for k in ("_proactive_prune_rearm_tokens", "_proactive_prune_cold_credit") if k in snapshot): setattr(compressor, key, snapshot[key])
+
+
 def _restore_transcript_state(compressor: Any, snapshot: dict) -> None:
     """Keep the original transcript's summaries and prune runway, retaining failure diagnostics and strikes."""
     for key in (k for k in _TRANSCRIPT_STATE_FIELDS if k in snapshot): setattr(compressor, key, snapshot[key])

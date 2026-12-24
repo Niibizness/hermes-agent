@@ -19,6 +19,7 @@ from persistence.conversation.messages import NewMessage, TranscriptRead, Transc
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation, session_row, transcript_rows
 from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from persistence_assembly import open_persistence, profile_scope
 
 
