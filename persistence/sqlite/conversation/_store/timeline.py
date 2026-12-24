@@ -15,12 +15,13 @@ from persistence.sqlite.conversation._store.compaction_display import (
 )
 from persistence.sqlite.conversation._store.messages import (
     _decode_content, _decode_display_metadata, _dedupe_display_generations, _encode_content,
-    _resume_lineage_ids, _row_to_message_dict,
+    _REMOVED_IDENTITY_COLUMNS, _resume_lineage_ids, _row_to_message_dict,
 )
 from persistence.sqlite.conversation._store.messages_sql import (
-    DISPLAY_VISIBLE_SQL,
+    _DISPLAY_ACTIVE_CLAUSE, DISPLAY_VISIBLE_SQL,
 )
 from persistence.sqlite.conversation._store.lineage_projection import read_identities
+from persistence.sqlite.conversation._store.rare_rows import ABSORBED, USER, rare_ids_query, rare_ids_sql
 from persistence.sqlite.conversation._store.sql_common import _in_one_read, _placeholders
 from persistence.sqlite.conversation._store.uid_projection import shown_id_sql, slot_sql, uid_admit_sql, with_earliest_timestamps, with_timestamp
 from persistence.sqlite.conversation._store.tool_preview import (
@@ -99,6 +100,8 @@ def _display_rows_sql(conn, session_id, *, users_only=False):
     prompts = " AND NOT timeline_steer_without_marker({0}content, {0}display_kind)" if users_only else ""
     # One message per uid (uid_projection): only its first occurrence takes a slot, showing its live row.
     copies = legacy_copy_filter(conn, users_only=users_only)
+    # The prompts are found through rare_rows: the session index would read every row of the chat for its role.
+    of_session = f"m.id IN ({rare_ids_query(conn, ':sid', USER)[0]}) AND +m.session_id = :sid" if users_only else "m.session_id = :sid"
     admit = partial(uid_admit_sql, conn, sid=":sid", users_only=users_only, indexed=indexed)
     if indexed and copies:
         return f"""WITH display_slots AS (
@@ -108,7 +111,7 @@ def _display_rows_sql(conn, session_id, *, users_only=False):
                       AND (candidate.active = 1 OR candidate.compacted = 1){DISPLAY_VISIBLE_SQL}{not_a_later_copy_sql('candidate', users_only=users_only)}{admit('candidate')}{prompts.format('candidate.')}
                     ORDER BY {display_copy_order_sql('candidate')} LIMIT 1) AS slot_id,
                    {slot_sql("m")} AS sort_id
-            FROM messages m WHERE session_id = :sid AND (active = 1 OR compacted = 1){filters}{not_a_later_copy_sql('m', users_only=users_only)}{admit('m')}
+            FROM messages m WHERE {of_session} AND (active = 1 OR compacted = 1){filters}{not_a_later_copy_sql('m', users_only=users_only)}{admit('m')}
             GROUP BY sort_id
         ), display_rows AS (SELECT {shown_id_sql('display_slots.slot_id', users_only=users_only)} AS row_id, sort_id FROM display_slots)"""
     # Pre-UID stores retain payload ranking and direct physical row ids.
@@ -119,11 +122,17 @@ def _display_rows_sql(conn, session_id, *, users_only=False):
     return f"""WITH ranked AS (
         SELECT id, MIN(id) OVER identity AS sort_id,
                ROW_NUMBER() OVER (identity ORDER BY active DESC, id DESC) AS preference
-        FROM messages WHERE session_id = :sid AND (active = 1 OR compacted = 1){filters}{copies}{prompts.format('')}
+        FROM messages WHERE {of_session.replace('m.', '')} AND (active = 1 OR compacted = 1){filters}{copies}{prompts.format('')}
         WINDOW identity AS (PARTITION BY {"id, " if copies else ""}role,
             CASE WHEN role = 'user' THEN timeline_identity_content(content, display_kind) ELSE content END,
             timestamp{tools})
     ), display_rows AS (SELECT {shown} AS row_id, sort_id FROM ranked WHERE preference = 1)"""
+
+
+_DEDUPE_COLUMNS = ("id, session_id, role, content, timestamp, tool_call_id, tool_calls, tool_name, display_kind, "
+                   "display_metadata, display_identity, display_order, active, compacted, message_uid, "
+                   "absorbed_message_uids, _compressed_summary, "
+                   f"CASE WHEN display_kind = '{STEER_DISPLAY_KIND}' THEN api_content END AS api_content")
 
 
 def _lineage_display_rows(db, lineage, *, users_only=False):
@@ -131,10 +140,22 @@ def _lineage_display_rows(db, lineage, *, users_only=False):
     its message's first durable row id (the cursor no compaction or rotation moves). Per-segment
     ``display_order`` is not comparable across segments, so the single-segment SQL cannot serve a lineage."""
     first_ids = {}
-    identities = _in_one_read(db, lambda conn: read_identities(
-        db, conn, lineage, display=True, active_clause="", users_only=users_only))
-    rows = _dedupe_display_generations(db, identities, drop_removed=True, projected=True, first_ids=first_ids)
+    shown = (_in_one_read(db, partial(_lineage_user_rows, lineage)) if users_only
+             else _in_one_read(db, lambda conn: read_identities(
+                 db, conn, lineage, display=True, active_clause="")))
+    rows = _dedupe_display_generations(db, shown, drop_removed=True, projected=True, first_ids=first_ids)
     return [(row, first_ids.get(row["id"], row["id"])) for row in rows]
+
+
+def _lineage_user_rows(lineage, conn):
+    """The lineage's user rows, with the removed rows that can hide one: a removed user row, or one that absorbed it."""
+    ids, params = rare_ids_sql(conn, lineage, USER, ABSORBED)
+    of_lineage = f"FROM messages WHERE id IN ({ids}) AND +session_id IN ({_placeholders(lineage)})"
+    users = conn.execute(f"SELECT {_DEDUPE_COLUMNS} {of_lineage}{_DISPLAY_ACTIVE_CLAUSE} AND role = 'user'",
+                         (*params, *lineage)).fetchall()
+    removed = conn.execute(f"SELECT {_REMOVED_IDENTITY_COLUMNS} {of_lineage} AND active = 0 AND compacted = 0",
+                           (*params, *lineage)).fetchall()
+    return sorted([*users, *removed], key=lambda row: row["id"])
 
 
 def _row_preview(db, row):
