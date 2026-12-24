@@ -170,18 +170,6 @@ function keepCollectedPage(state: OverlapWalkState, refreshedTail: ChatMessage[]
   return state.shared && state.olderPages.length > 0 ? collectOlderPages(state, refreshedTail) : refreshedTail
 }
 
-function oldestDurableRowId(messages: ChatMessage[]): number | undefined {
-  let oldest: number | undefined
-
-  for (const message of messages) {
-    if (message.rowId !== undefined && (oldest === undefined || message.rowId < oldest)) {
-      oldest = message.rowId
-    }
-  }
-
-  return oldest
-}
-
 function pageHasOnlySeenRows(older: ChatMessage[], seenRowIds: Set<number>): boolean {
   const rowIds = older.flatMap((message) => (message.rowId === undefined ? [] : [message.rowId]))
 
@@ -198,10 +186,6 @@ function notePageRows(older: ChatMessage[], seenRowIds: Set<number>): void {
 
 function placesSend(page: ChatMessage[], send: string | undefined): boolean {
   return send === undefined || holdsStoredSend(page, send)
-}
-
-function passedOlderWindow(state: OverlapWalkState, pageOldest: number | undefined, oldestPrevious: number): boolean {
-  return !state.shared && pageOldest !== undefined && pageOldest < oldestPrevious
 }
 
 /** Fold one older page into the walk; resolves the window when its overlap is whole. */
@@ -278,7 +262,6 @@ export async function extendRefreshPageToOverlap(
     return state.overlap
   }
 
-  const oldestPrevious = Math.min(...previousRowIds)
   const maxPages = options?.maxPages ?? REFRESH_OVERLAP_PAGE_LIMIT
   const seenRowIds = new Set(durableRowIds(refreshedTail))
 
@@ -319,15 +302,13 @@ export async function extendRefreshPageToOverlap(
     }
 
     notePageRows(older, seenRowIds)
-    const pageOldest = oldestDurableRowId(older)
     const settled = foldOlderPage(state, older, { previous, refreshedTail, send, sharesPrevious })
 
     if (settled) {
       return settled
     }
-    if (passedOlderWindow(state, pageOldest, oldestPrevious)) {
-      break
-    }
+    // A copied/compacted head can carry a HIGHER row id after lower-numbered middle
+    // rows: a page below the previous window's oldest id is not proof of no overlap.
   }
 
   return bestCollectedPage(state, refreshedTail)
