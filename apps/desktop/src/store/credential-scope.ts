@@ -3,7 +3,7 @@ import { activeGatewayConnectionId } from '@/store/gateway'
 import type { OnboardingScope } from '@/store/onboarding-scope'
 import { $activeGatewayProfile } from '@/store/profile'
 
-export export type CredentialOwner = string | null | (OnboardingScope & { targetProfile?: string })
+export type CredentialOwner = string | null | (OnboardingScope & { targetProfile?: string })
 
 export function credentialScope(owner?: CredentialOwner): OnboardingScope {
   // A bare profile identifies a profile-only socket even when a registry connection is in front.
