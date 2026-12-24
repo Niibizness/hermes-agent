@@ -511,9 +511,7 @@ class Shell:
 
 def _native_read_line_endings(text: str) -> str:
     """Native Windows reads normalize CRLF; POSIX text is already LF."""
-    return text.replace("
-", "
-") if _IS_WINDOWS else text
+    return text.replace("\r\n", "\n") if _IS_WINDOWS else text
 
 
 class ShellFileOperations(FileOperations):
