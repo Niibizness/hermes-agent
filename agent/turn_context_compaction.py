@@ -19,7 +19,7 @@ from agent.conversation_compression import (
     IDLE_COMPACTION_STATUS_TEMPLATE, PREFLIGHT_COMPRESSION_STATUS_TEMPLATE,
     compression_skipped_due_to_lock, conversation_history_after_compression,
 )
-from agent.conversation_compression_feasibility import lift_structural_backoff
+from agent.compaction.conversation_compression_feasibility import lift_structural_backoff
 from agent.prepared_compaction import defer_for_running_prepared
 from agent.turn_interrupt_exit import is_interrupt_requested
 
