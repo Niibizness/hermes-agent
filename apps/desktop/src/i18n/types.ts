@@ -44,6 +44,7 @@ import type {
   PluginUpdateTranslations
 } from './types_plugin_update'
 import type { SidebarProjectsTranslations } from './types_projects'
+import type { PromptCacheCopy } from './types_prompt_cache'
 import type { RightSidebarTranslations } from './types_right_sidebar'
 import type { SandboxCopy } from './types_sandbox'
 import type { SharedMetricsTranslations } from './types_shared_metrics'
@@ -4038,11 +4039,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       toggleApprovalMode: string
       toggleBackendVersion: string
       toggleCacheHitRate: string
-      promptCacheLive: string
-      promptCacheCold: string
-      promptCacheLiveTitle: (until: string) => string
-      promptCacheColdTitle: string
-      togglePromptCache: string
+      promptCache: PromptCacheCopy
       toggleCommandCenter: string
       toggleContextUsage: string
       toggleRunningTimer: string
@@ -4644,7 +4641,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       /** Delegate card summary: settled children of the call, out of all of them. */
       delegateDone: (done: number, total: number) => string
       delegateRunning: (count: number) => string
-      /** Children not started yet (queued behind the call's running window) or not being watched. */
+      /** Children not started yet or not being watched. */
       delegateWaiting: (count: number) => string
       delegateCancelled: (count: number) => string
       statusError: string
