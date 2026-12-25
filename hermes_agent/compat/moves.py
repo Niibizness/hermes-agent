@@ -127,4 +127,13 @@ MOVES: dict[str, str] = {
     "agent.compression_lock_attestation": "agent.compaction.compression_lock_attestation",
     "agent.compression_marker": "agent.compaction.compression_marker",
     "agent.native_compaction": "agent.compaction.native_compaction",
+    # Same move; the pinned tldr catalog plugin imports this one.
+    "agent.compaction_display": "agent.compaction.compaction_display",
+    # Same move; processes that outlived an update import these lazily.
+    "agent.compaction_events": "agent.compaction.compaction_events",
+    "agent.conversation_compression_archive": "agent.compaction.conversation_compression_archive",
+    "agent.conversation_compression_scaffolding": "agent.compaction.conversation_compression_scaffolding",
+    "agent.conversation_compression_store": "agent.compaction.conversation_compression_store",
+    "agent.conversation_compression_watermark": "agent.compaction.conversation_compression_watermark",
+    "agent.manual_compression_feedback": "agent.compaction.manual_compression_feedback",
 }

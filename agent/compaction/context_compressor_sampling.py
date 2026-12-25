@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence, cast
 
 from agent.compaction.compression_marker import _elision_marker, elide_middle
 from agent.compaction.context_compressor_typed_input import TYPED_TURNS_POINTER, typed_summary_messages
-from agent.conversation_compression_scaffolding import is_user_role_scaffolding
+from agent.compaction.conversation_compression_scaffolding import is_user_role_scaffolding
 
 if TYPE_CHECKING:
     from agent.context_compressor import ContextCompressor
