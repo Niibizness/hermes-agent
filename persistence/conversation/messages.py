@@ -1362,6 +1362,10 @@ class MessageRepository(Protocol):
         """The session's human prompts in display order after the ``after_row_id`` cursor, at most ``limit``, from one snapshot."""
         ...
 
+    def read_later_prompts(self, session_id: SessionId, message_id: MessageId, *, limit: int) -> tuple[MessageRecord, ...]:
+        """The first ``limit`` human prompts first stored in this session after ``message_id``'s message was, oldest first and once each, with the user's own words as ``content`` (no skill body, steer marker or compaction summary around them). Each is its newest stored copy; one whose newest copy was undone is left out. Work grows with the prompts read, not with the chat. Empty for a message of another session, and on a SQLite store without the uid index."""
+        ...
+
     def read_prompt_page(
         self,
         session_id: SessionId,

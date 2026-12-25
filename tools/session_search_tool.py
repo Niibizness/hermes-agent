@@ -570,6 +570,27 @@ def _bookend(rows: tuple[MessageRecord, ...]) -> list[dict[str, Any]]:
             if not (isinstance(m.content, str) and _is_compaction_summary(m.content))]
 
 
+#: Later prompts listed beside the first match, and the characters kept of each.
+_LATER_PROMPTS, _LATER_PROMPT_CHARS = 8, 300
+
+
+def _later_prompts(persistence, entry: dict[str, Any], current_session_id: str | None) -> dict[str, Any]:
+    """The prompts that follow a matched prompt in its session but lie past its window: "actually, 9090" need not
+    repeat the words that matched. The first one left out is named, to scroll on from. Only the matched session is
+    read, so a ``before`` bound on its start holds for them too."""
+    sid, shown = entry["session_id"], {m["id"] for m in (*entry["messages"], *entry["bookend_end"])}
+    later = persistence.messages.read_later_prompts(sid, entry["messages"][-1]["id"], limit=_LATER_PROMPTS + 1)
+    if current_session_id and any(m.visibility is RowVisibility.ACTIVE for m in later) and _anchor_in_live_context(
+            persistence, MessageStorageState(session_id=sid, visibility=RowVisibility.ACTIVE), sid, current_session_id):
+        later = tuple(m for m in later if m.visibility is not RowVisibility.ACTIVE)  # scroll refuses these ids
+    listed = [_shape_message(m, max_content_len=_LATER_PROMPT_CHARS, derived=True) for m in later[:_LATER_PROMPTS] if m.id not in shown]
+    out: dict[str, Any] = {"later_user_messages": [
+        {k: v for k, v in m.items() if k not in ("role", "timestamp")} for m in listed]} if listed else {}
+    if len(later) > _LATER_PROMPTS and later[-1].id not in shown:
+        out["later_user_messages_continue_at"] = later[-1].id
+    return out
+
+
 _SNIPPET_MARK_RE = re.compile(r">>>(.*?)<<<", re.DOTALL)
 _SNIPPET_BEFORE, _SNIPPET_AFTER = 100, 200
 
@@ -761,8 +782,14 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
         if hit is None:
             continue
         # Adaptive: only the top-ranked result is fully hydrated.
-        entry = _hydrate_hit(persistence, lineage_root, hit, "full" if detail == "full" or not results else "compact")
+        first = not results
+        entry = _hydrate_hit(persistence, lineage_root, hit, "full" if detail == "full" or first else "compact")
         if entry is not None:
+            # A window with fewer than its 5 rows after the match reached the session's end. A sender-scoped search must
+            # not list other senders' prompts.
+            if first and hit.role == "user" and not sort and scope is None and entry["messages_after"] >= 5:
+                entry.update(_quiet(lambda entry=entry: _later_prompts(persistence, entry, current_session_id), {},
+                                    "later prompts failed for %s", hit.message_id))
             results.append(entry)
     for entry in results:
         entry["link"] = _session_link(entry["session_id"], link_profile)
