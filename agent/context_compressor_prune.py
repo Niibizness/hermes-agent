@@ -559,9 +559,14 @@ class ProactivePruneMixin:
         # spare, each of its results still gets an excerpt rather than a one-line stub (kvnloo on #156097).
         pending_round = cc._pending_tool_round(result)
 
+        # Repricing the tail after each visit is quadratic. Only replaced rows change its total, and
+        # native thinking prices are a snapshot: price the region once, then estimate only the tool
+        # body a demotion replaced.
         price = cast("ContextCompressor", self)._tail_row_pricer(result)
         costs = [price(i) for i in range(start, len(result))]
         total = sum(costs)
+        if total <= soft_ceiling:
+            return 0
         demoted = 0
 
         def _shrink_at(i: int) -> None:
@@ -573,20 +578,28 @@ class ProactivePruneMixin:
             demote = self._demote_unread_at if i in pending_round else self._demote_tool_result_at
             if demote(result, i, call_id_to_tool, min_prune_chars):
                 # Native thinking prices are a snapshot. Only the tool body changed.
-                total += cc._estimate_msg_budget_tokens(result[i]) - costs[i - start]
+                new_cost = cc._estimate_msg_budget_tokens(result[i])
+                total += new_cost - costs[i - start]
+                costs[i - start] = new_cost
                 demoted += 1
 
-        if total <= soft_ceiling:
-            return 0
         for i in range(start, demote_end):
             _shrink_at(i)
             if total <= soft_ceiling:
                 break
-        # Even a three-row tail can contain a 200KB read. Spend the recent floor oldest first.
-        for i in range(max(start, demote_end), len(result)):
-            if total <= soft_ceiling:
-                break
-            _shrink_at(i)
+        # If the recent floor is still dominated by huge tool bodies, demote all but the newest.
+        if total > soft_ceiling:
+            last_tool_idx = next((i for i in range(len(result) - 1, -1, -1) if result[i].get("role") == "tool"), None)
+            for i in (i for i in range(start, len(result)) if i != last_tool_idx):
+                _shrink_at(i)
+            # Last resort, unless it is the spared pending round: the newest body may exceed the soft budget
+            # alone (one 200KB read) and must still give way. An unread row keeps a head/tail excerpt so the
+            # model can page it; any other row takes the plain one-line stub (#137105).
+            if (
+                last_tool_idx is not None and last_tool_idx not in spared and last_tool_idx >= prune_boundary
+                and total > soft_ceiling
+            ):
+                _shrink_at(last_tool_idx)
         if demoted and not self.quiet_mode:
             logger.info(
                 "Pre-compression pressure demotion: reclaimed protected-tail tool output (%d change(s); "
