@@ -136,4 +136,9 @@ MOVES: dict[str, str] = {
     "agent.conversation_compression_store": "agent.compaction.conversation_compression_store",
     "agent.conversation_compression_watermark": "agent.compaction.conversation_compression_watermark",
     "agent.manual_compression_feedback": "agent.compaction.manual_compression_feedback",
+    # Same move; the pinned talaria-webui catalog plugin imports these five names.
+    "agent.conversation_compression_manual": "agent.compaction.conversation_compression_manual",
+    # Same move; an open process that outlived an update imports these lazily on its next turn.
+    "agent.conversation_compression_checkpoint": "agent.compaction.conversation_compression_checkpoint",
+    "agent.conversation_compression_image_shrink": "agent.compaction.conversation_compression_image_shrink",
 }
