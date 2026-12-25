@@ -55,16 +55,6 @@ def version_from_snapshot(snapshot: tuple) -> Version:
     return Version(f"{dev}:{ino}:{size}:{mtime_ns}:{ctime_ns}:{sha_hex}")
 
 
-def version_metadata_prefix(version: Version) -> str | None:
-    """Return ``dev:ino:size:mtime_ns:ctime_ns`` prefix if *version* is a host snapshot token."""
-    if not version or version.startswith("mtime:"):
-        return None
-    parts = version.rsplit(":", 1)
-    if len(parts) != 2 or len(parts[1]) != 64:
-        return None
-    return parts[0]
-
-
 def version_sha256(version: Version) -> str | None:
     """Return the trailing sha256 hex digest of a snapshot Version, else None."""
     if not version or version.startswith("mtime:"):
@@ -591,7 +581,6 @@ __all__ = [
     "record_read",
     "use_ledger",
     "version_from_snapshot",
-    "version_metadata_prefix",
     "version_sha256",
     "writes_since",
 ]
