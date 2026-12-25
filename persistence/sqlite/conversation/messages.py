@@ -701,6 +701,11 @@ class SQLiteMessageRepository:
             limit=page["limit"], after_row_id=page["after_row_id"], returned=page["returned"], total=page["total"],
             has_more=page["has_more"], next_cursor=page["next_cursor"])
 
+    def read_later_prompts(self, session_id: SessionId, message_id: MessageId, *, limit: int) -> tuple[MessageRecord, ...]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            return tuple(_message_record(row) for row in timeline.get_later_prompts(holder, session_id, message_id, limit=limit))
+
     def read_prompt_page(
         self,
         session_id: SessionId,
@@ -882,8 +887,8 @@ class SQLiteMessageRepository:
                 while rows := cur.fetchmany(2000):
                     yield from ((content, api_content) for content, api_content in rows)
 
-    def read_snapshot(self) -> ContextManager[ReadCheck]:
-        return self._store.holder().transcript_read_snapshot()
+    def read_snapshot(self, *, pinned_only: bool = False) -> ContextManager[ReadCheck]:
+        return self._store.holder().transcript_read_snapshot(pinned_only=pinned_only)
 
     def display_index_complete(self, session_id: SessionId) -> bool:
         holder = self._store.holder()

@@ -808,7 +808,13 @@ class SessionTranscriptMixin(SessionStoreHost):
         except Exception as e:
             logger.debug("rewind_session: rewind failed: %s", e)
             return None
+        # commit() above already dropped queued dirty/appended-failed entries (upstream's
+        # _clear_dirty_transcript); reset read-dedup caches, since the removed turn may hold the
+        # result an "unchanged" stub points at.
+        from agent.tool_guardrails import _reset_read_dedup_caches
+        _reset_read_dedup_caches(session_id, session_id=session_id)
         from agent.checkpoints.undo_hint import undo_span_start
         return {"rewound_count": outcome.rewound_count, "turns_undone": outcome.turns_undone,
                 "target_text": outcome.live_text,
                 "undo_since": undo_span_start(outcome.live_view.get("timestamp"), outcome.prefix)}
+
