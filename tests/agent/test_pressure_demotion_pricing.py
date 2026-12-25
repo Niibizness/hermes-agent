@@ -39,8 +39,12 @@ def test_pressure_pass_row_pricing_stays_linear(build):
     c = _compressor()
     rows, spared = build()
     result = [m.copy() for m in rows]
-    with patch.object(cc, "_estimate_msg_budget_tokens", wraps=cc._estimate_msg_budget_tokens) as price:
-        demoted = c._pressure_demote_tail(result, 1, 10_000, cc._tool_calls_by_id(result), 200, spared)
+    # The merged pass prices with the shared tail pricer (#84371): stale thinking is charged only
+    # when the route replays it, so force the replay or the stale-thinking fixture prices under the
+    # ceiling and there is nothing to demote.
+    with patch.object(type(c), "_stale_thinking_on_wire", return_value=True):
+        with patch.object(cc, "_estimate_msg_budget_tokens", wraps=cc._estimate_msg_budget_tokens) as price:
+            demoted = c._pressure_demote_tail(result, 1, 10_000, cc._tool_calls_by_id(result), 200, spared)
     assert demoted == (0 if spared else 60)
     assert price.call_count <= 4 * len(rows)
 
