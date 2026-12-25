@@ -1,17 +1,17 @@
 {
   "cli-code.claude": {
     "prefix_bytes": {
-      "combined": 46175,
+      "combined": 46423,
       "skills_index": 2593,
       "system": 12520,
-      "tool_schemas": 33655
+      "tool_schemas": 33903
     },
     "prompt_tokens": {
       "context": 134,
       "stable": 2060,
       "volatile": 918
     },
-    "tool_tokens": 8318,
+    "tool_tokens": 8380,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -39,17 +39,17 @@
   },
   "cli.claude": {
     "prefix_bytes": {
-      "combined": 43173,
+      "combined": 43421,
       "skills_index": 2593,
       "system": 9518,
-      "tool_schemas": 33655
+      "tool_schemas": 33903
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 1449,
       "volatile": 918
     },
-    "tool_tokens": 8318,
+    "tool_tokens": 8380,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -77,17 +77,17 @@
   },
   "cli.gemini": {
     "prefix_bytes": {
-      "combined": 44862,
+      "combined": 45110,
       "skills_index": 2593,
       "system": 11207,
-      "tool_schemas": 33655
+      "tool_schemas": 33903
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 1871,
       "volatile": 916
     },
-    "tool_tokens": 8318,
+    "tool_tokens": 8380,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -115,17 +115,17 @@
   },
   "cli.gpt": {
     "prefix_bytes": {
-      "combined": 48293,
+      "combined": 48541,
       "skills_index": 2593,
       "system": 14317,
-      "tool_schemas": 33976
+      "tool_schemas": 34224
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 2644,
       "volatile": 914
     },
-    "tool_tokens": 8398,
+    "tool_tokens": 8460,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -153,17 +153,17 @@
   },
   "cli.hermes": {
     "prefix_bytes": {
-      "combined": 43172,
+      "combined": 43420,
       "skills_index": 2593,
       "system": 9517,
-      "tool_schemas": 33655
+      "tool_schemas": 33903
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 1449,
       "volatile": 918
     },
-    "tool_tokens": 8318,
+    "tool_tokens": 8380,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -191,17 +191,17 @@
   },
   "cron.claude": {
     "prefix_bytes": {
-      "combined": 41445,
+      "combined": 41693,
       "skills_index": 2593,
       "system": 7790,
-      "tool_schemas": 33655
+      "tool_schemas": 33903
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 1018,
       "volatile": 918
     },
-    "tool_tokens": 8318,
+    "tool_tokens": 8380,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -229,17 +229,17 @@
   },
   "desktop.claude": {
     "prefix_bytes": {
-      "combined": 46988,
+      "combined": 47236,
       "skills_index": 2593,
       "system": 10752,
-      "tool_schemas": 36236
+      "tool_schemas": 36484
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 1756,
       "volatile": 919
     },
-    "tool_tokens": 8973,
+    "tool_tokens": 9035,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -268,17 +268,17 @@
   },
   "discord.claude": {
     "prefix_bytes": {
-      "combined": 43252,
+      "combined": 43500,
       "skills_index": 2593,
       "system": 9597,
-      "tool_schemas": 33655
+      "tool_schemas": 33903
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 1469,
       "volatile": 919
     },
-    "tool_tokens": 8318,
+    "tool_tokens": 8380,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -306,17 +306,17 @@
   },
   "telegram.claude": {
     "prefix_bytes": {
-      "combined": 43597,
+      "combined": 43845,
       "skills_index": 2593,
       "system": 9942,
-      "tool_schemas": 33655
+      "tool_schemas": 33903
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 1555,
       "volatile": 919
     },
-    "tool_tokens": 8318,
+    "tool_tokens": 8380,
     "tools": [
       "browser_cdp",
       "browser_dialog",
