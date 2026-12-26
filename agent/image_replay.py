@@ -463,16 +463,21 @@ def recover_replay_too_large(agent: Any, status_code: Any, api_messages: Any) ->
         hint = video or _AUDIO_HINT_RE.fullmatch(saved)
         if not parts or not hint:
             continue
+        marker = (video_marker if video else audio_marker)(_NOT_VISIBLE, hint["path"])
+        note = {**marker, "text": shorten_attachment_text(marker["text"], native_images=None)}
+        matched = False
         for msg in api_messages:
             content = msg.get("content")
-            at = _find_parts(content, parts) if msg.get("role") == "user" and isinstance(content, list) else None
-            if at is not None:
-                note = (video_marker if video else audio_marker)(_NOT_VISIBLE, hint["path"])
-                msg["content"] = [*content[:at], note, *content[at + len(parts):]]
-                held["too_large"].add((*_route(agent), saved))
-                held["parts"].pop(saved)
-                dropped = True
-                break
+            if msg.get("role") != "user" or not isinstance(content, list):
+                continue
+            while (at := _find_parts(content, parts)) is not None:
+                content = [*content[:at], note, *content[at + len(parts):]]
+                msg["content"] = content
+                matched = True
+        if matched:
+            held["too_large"].add((*_route(agent), saved))
+            held["parts"].pop(saved, None)
+            dropped = True
     return dropped
 
 

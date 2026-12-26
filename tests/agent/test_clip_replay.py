@@ -232,10 +232,28 @@ def test_a_shortened_replayed_clip_is_recognized_by_413_recovery(chat):
     agent, rows = chat.request()
     wire = [{"role": "user", "content": list(row) if isinstance(row, list) else row} for row in rows]
     shorten_attachment_notes(wire)
-    assert str(clip) not in str(wire[0]["content"]), "fixture did not shorten the attachment path"
+    shot = wire[0]["content"]
+    labels = [part["text"] for part in shot if isinstance(part, dict) and isinstance(part.get("text"), str)]
+    assert all(str(clip) not in label for label in labels), "fixture did not shorten the attachment path"
+    assert len(labels) >= 1
 
     assert image_replay.recover_replay_too_large(agent, 413, wire) is True
-    assert "not visible in this request" in str(wire[0]["content"])
+    after = [part["text"] for part in wire[0]["content"] if isinstance(part, dict) and isinstance(part.get("text"), str)]
+    assert any("not visible in this request" in text for text in after)
+    assert all(str(clip) not in text for text in after)
+
+
+def test_recovery_removes_every_occurrence_of_a_replayed_clip(chat):
+    clip = chat.attach("a.mp4")
+    chat.say(_live("what happens?", video_paths=[clip]))
+    agent, rows = chat.request()
+    content = list(rows[0])
+    wire = [{"role": "user", "content": [*content, *content]}]
+
+    assert image_replay.recover_replay_too_large(agent, 413, wire) is True
+    remaining = [p for p in wire[0]["content"] if isinstance(p, dict) and p.get("type") == "image_url"]
+    assert not remaining
+    assert str(wire[0]["content"]).count("not visible in this request") == 2
 
 
 def test_a_clip_that_failed_to_rebuild_once_is_tried_again(chat, monkeypatch):
