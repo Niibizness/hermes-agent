@@ -62,6 +62,7 @@ import {
   planRestore,
   rebindSurvivorRowIds,
   revalidateEditPlan,
+  type RewindInterrupt,
   type RewindSnapshot,
   runRewindSubmit,
   sealAcceptedCorrection,
@@ -588,7 +589,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
     (
       text: string,
       truncateOrdinal: number | undefined,
-      interruptFirst: boolean,
+      interruptFirst: RewindInterrupt,
       truncateMessageId?: string,
       truncateRowId?: number,
       sourceText?: string,
@@ -678,7 +679,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
           await submitRewind(
             plan.text,
             plan.truncateOrdinal,
-            false,
+            'never',
             plan.truncateMessageId,
             plan.truncateRowId,
             plan.sourceText,
