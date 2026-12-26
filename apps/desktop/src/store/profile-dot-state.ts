@@ -40,6 +40,7 @@ import { backendScopeKey, LOCAL_CONNECTION_ID } from '@hermes/shared'
 import { computed } from 'nanostores'
 
 import { stableRecord } from '@/lib/stable-array'
+import type { ClientSessionState } from '@/app/types'
 import type { SessionInfo } from '@/types/hermes'
 
 import { $activeConnectionId } from './connections'
@@ -103,6 +104,43 @@ interface Tally {
   needsInput: number
   unread: number
   working: number
+}
+
+/** Pass 2: unlisted live runtimes. A listed conversation is already claimed
+ *  by its row (under every alias the dot state publishes), so this pass only
+ *  decides scope for work the row lists cannot see. */
+const claimUnlistedRuntimeTallies = (
+  tallies: Map<string, Tally>,
+  claim: (scope: string, state: 'needs-input' | 'unread' | 'working') => void,
+  states: Readonly<Record<string, ClientSessionState>>,
+  listedIds: ReadonlySet<string>
+) => {
+  for (const [runtimeId, state] of Object.entries(states)) {
+    const needsInput = sessionNeedsInput(state, runtimeId)
+
+    if (!state || (!state.busy && !needsInput)) {
+      continue
+    }
+
+    const storedId = state.storedSessionId ?? runtimeId
+
+    if (listedIds.has(storedId)) {
+      continue
+    }
+
+    const owner = runtimeSessionOwner(runtimeId)
+
+    if (!owner) {
+      continue
+    }
+
+    const scope =
+      typeof owner === 'string'
+        ? profileDotScopeKey(null, owner)
+        : profileDotScopeKey(owner.connectionId, owner.profile)
+
+    claim(scope, needsInput ? 'needs-input' : 'working')
+  }
 }
 
 // A legacy bare marker has no gateway. Only paint it if every source
@@ -213,32 +251,7 @@ export const $profileDotStateByScope = computed(
       }
     }
 
-    for (const [runtimeId, state] of Object.entries(states)) {
-      const needsInput = sessionNeedsInput(state, runtimeId)
-
-      if (!state || (!state.busy && !needsInput)) {
-        continue
-      }
-
-      const storedId = state.storedSessionId ?? runtimeId
-
-      if (listedIds.has(storedId)) {
-        continue
-      }
-
-      const owner = runtimeSessionOwner(runtimeId)
-
-      if (!owner) {
-        continue
-      }
-
-      const scope =
-        typeof owner === 'string'
-          ? profileDotScopeKey(null, owner)
-          : profileDotScopeKey(owner.connectionId, owner.profile)
-
-      claimRow(scope, needsInput ? 'needs-input' : 'working')
-    }
+    claimUnlistedRuntimeTallies(tallies, claimRow, states, listedIds)
 
     // Pass 3: persisted unread markers with no loaded row — the sessions of a
     // profile whose rows are not on screen (inactive profile, cold start).
