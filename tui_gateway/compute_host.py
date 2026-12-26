@@ -538,7 +538,8 @@ def _history_meta(session: dict) -> dict[str, Any]:
     return {
         "session_key": str(session.get("session_key") or ""),
         "history_version": int(session.get("history_version", 0)),
-        "message_count": len(session.get("history") or [])}
+        "message_count": len(session.get("history") or []),
+        "queued_prompt_generation": int(session.get("_queued_prompt_generation", 0))}
 
 
 def _rss_mb(pid: int) -> float:

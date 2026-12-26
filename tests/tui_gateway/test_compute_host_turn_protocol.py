@@ -111,6 +111,7 @@ def test_turn_start_streams_deltas_then_turn_end_with_history_identity(turn_env)
     assert end["session_key"] == "s1-key"
     assert end["history_version"] == 1
     assert end["message_count"] == 2
+    assert end["queued_prompt_generation"] == 0
     assert end["interrupted"] is False
     assert end["session_info_emitted"] is True and isinstance(end["session_info"], dict)
     assert "ended_ns" in end
@@ -160,6 +161,17 @@ def test_stale_queued_prompt_generation_ends_turn_as_interrupted(turn_env):
         host.close()
     assert end["interrupted"] is True and end["request_id"] == "q"
     assert not any(f["type"] == "turn.started" for f in _frames(out))
+
+
+def test_adopting_host_meta_merges_queued_prompt_generation_forward():
+    """A child compression rotation bumps its generation; the parent must adopt it without regressing."""
+    session = {"session_key": "s1-key", "history_version": 0, "_queued_prompt_generation": 1}
+    server._compute_host_adopt_frame_meta(
+        session, {"sid": "s1", "session_key": "s1-key", "queued_prompt_generation": 2})
+    assert session["_queued_prompt_generation"] == 2
+    server._compute_host_adopt_frame_meta(
+        session, {"sid": "s1", "session_key": "s1-key", "queued_prompt_generation": 1})
+    assert session["_queued_prompt_generation"] == 2
 
 
 def test_interrupt_frame_acks_and_marks_turn_interrupted(turn_env):

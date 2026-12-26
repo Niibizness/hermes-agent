@@ -135,6 +135,13 @@ def _compute_host_adopt_frame_meta(session: dict, frame: dict) -> None:
         with contextlib.suppress(Exception):
             session["history_version"] = max(int(session.get("history_version", 0)),
                                              int(frame.get("history_version") or 0))
+    if frame.get("queued_prompt_generation") is not None:
+        # Child compression rotation bumps its generation; merge forward so the parent's next
+        # queued drain is not rejected as stale, while a newer parent bump (Stop) still wins.
+        with contextlib.suppress(Exception):
+            session["_queued_prompt_generation"] = max(
+                int(session.get("_queued_prompt_generation", 0)),
+                int(frame.get("queued_prompt_generation") or 0))
 
 
 def _relay_compute_host_rpc(message: dict) -> bool:
