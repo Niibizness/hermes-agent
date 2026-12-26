@@ -8,6 +8,7 @@ import { sentAttachmentRefs } from '@/lib/chat-runtime'
 import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
 import { isMediaAttachmentKind } from '@/lib/media-attachments'
 import { setMutableRef } from '@/lib/mutable-ref'
+import { warnIfTooManyPromptImages } from '@/lib/prompt-image-limit'
 import {
   isVoicePlaybackActive,
   markVoicePlaybackInterrupted,
@@ -530,7 +531,61 @@ function submissionRoute(
     }
   }
 
-  return { showAcceptedInterrupt, delivery, queueAdmission, blocked: !serverQueue && !options?.fromQueue && busy }
+  return { showAcceptedInterrupt, delivery, queueAdmission, serverQueue, blocked: !serverQueue && !options?.fromQueue && busy }
+}
+
+/** The gateway already told us this profile has no usable provider (a credential warning arrived with
+ *  the session's runtime info, deferred instead of popping onboarding on the mere profile switch). The
+ *  user is now actually trying to chat: THIS is the moment to open onboarding, before a send the gateway
+ *  said will fail. The draft stays in the composer; once a provider is configured they just hit Enter. */
+function opensDeferredOnboarding(options: SubmitTextOptions | undefined): boolean {
+  const deferredCredentialWarning = options?.fromQueue ? null : consumePendingCredentialWarning()
+
+  if (!deferredCredentialWarning) {
+    return false
+  }
+
+  requestDesktopOnboarding(deferredCredentialWarning)
+
+  return true
+}
+
+/** Only a new send is checked: a retry of a retained submission replays what was already prepared. */
+function exceedsImageLimit(
+  retained: PreparedSubmission | undefined, attachments: ComposerAttachment[], serverQueue: boolean
+): boolean {
+  return !retained && warnIfTooManyPromptImages(attachments, serverQueue)
+}
+
+/** Freeze `@terminal:` chips into transport text before send. Queue drains already carry frozen
+ *  transport (tokens stripped at enqueue) — never re-resolve against the live selection map, or a
+ *  later Cmd+L that reused the same shell:row label silently injects unrelated output (#77078).
+ *  Returns null when a referenced label is missing: the caller warns and bounces the send. */
+function freezeComposerTransport(
+  rawText: string,
+  options: SubmitTextOptions | undefined,
+  bubbleOverride: string | undefined
+): null | { transportRaw: string; bubbleOverride: string | undefined } {
+  if (options?.fromQueue) {
+    return { transportRaw: rawText, bubbleOverride }
+  }
+
+  const frozen = freezeComposerTransportPayload(rawText)
+
+  if (frozen.missingLabels.length > 0) {
+    notify({
+      kind: 'warning',
+      title: translateNow('composer.terminalSelectionMissingTitle'),
+      message: translateNow('composer.terminalSelectionMissingBody')
+    })
+
+    return null
+  }
+
+  return {
+    transportRaw: frozen.transportText,
+    bubbleOverride: bubbleOverride || (frozen.displayText !== frozen.transportText ? frozen.displayText : undefined)
+  }
 }
 
 function isPreAdmissionRefusal(error: unknown): boolean {
@@ -614,32 +669,14 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       const eagerUploads = captureEagerUploads?.()
       const titlePreview = firstTitlePreview(attachments)
 
-      // Freeze `@terminal:` chips into transport text before send. Queue drains
-      // already carry frozen transport (tokens stripped at enqueue) — never
-      // re-resolve against the live selection map, or a later Cmd+L that reused
-      // the same shell:row label silently injects unrelated output (#77078).
-      let transportRaw = rawText
-      let bubbleOverride = options?.displayText
+      // Freeze `@terminal:` chips into transport text before send (see freezeComposerTransport).
+      const frozenInput = freezeComposerTransport(rawText, options, options?.displayText)
 
-      if (!options?.fromQueue) {
-        const frozen = freezeComposerTransportPayload(rawText)
-
-        if (frozen.missingLabels.length > 0) {
-          notify({
-            kind: 'warning',
-            title: translateNow('composer.terminalSelectionMissingTitle'),
-            message: translateNow('composer.terminalSelectionMissingBody')
-          })
-
-          return false
-        }
-
-        transportRaw = frozen.transportText
-
-        if (!bubbleOverride && frozen.displayText !== frozen.transportText) {
-          bubbleOverride = frozen.displayText
-        }
+      if (!frozenInput) {
+        return false
       }
+
+      const { transportRaw, bubbleOverride } = frozenInput
 
       const visibleText = sanitizeComposerInput(transportRaw).trim()
 
@@ -679,7 +716,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // not the foreground flag: an explicit target (tile, queue drain) is
       // frequently not the session on screen, so the foreground flag would gate
       // one session's send on another session's turn.
-      const { showAcceptedInterrupt, delivery, queueAdmission, blocked } = submissionRoute(
+      const { showAcceptedInterrupt, delivery, queueAdmission, serverQueue, blocked } = submissionRoute(
         options, options?.sessionId ?? activeSessionIdRef.current, busyRef.current, selectedStoredSessionIdRef.current
       )
 
@@ -691,6 +728,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       if (isVoicePlaybackActive()) {
         markVoicePlaybackInterrupted()
         stopVoicePlayback()
+      }
+
+      if (opensDeferredOnboarding(options)) {
+        return false
       }
 
       // Barged mid-speech (here or via the voice loop's VAD)? Flag the submit
@@ -852,6 +893,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       } catch (err) {
         notifyError(err, copy.promptFailed)
 
+        return false
+      }
+
+      if (exceedsImageLimit(retained, attachments, serverQueue)) {
         return false
       }
 
