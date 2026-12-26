@@ -223,6 +223,21 @@ def test_a_resent_clip_that_makes_the_request_too_large_is_left_out_from_then_on
     assert chat.request(_clip_replay=agent._clip_replay, model="elsewhere")[1][0] == sent
 
 
+def test_a_shortened_replayed_clip_is_recognized_by_413_recovery(chat):
+    """Request assembly shortens attachment paths before dispatch; recovery must still find the clip."""
+    from agent.image_replay import shorten_attachment_notes
+
+    clip = chat.attach("a.mp4")
+    chat.say(_live("what happens?", video_paths=[clip]))
+    agent, rows = chat.request()
+    wire = [{"role": "user", "content": list(row) if isinstance(row, list) else row} for row in rows]
+    shorten_attachment_notes(wire)
+    assert str(clip) not in str(wire[0]["content"]), "fixture did not shorten the attachment path"
+
+    assert image_replay.recover_replay_too_large(agent, 413, wire) is True
+    assert "not visible in this request" in str(wire[0]["content"])
+
+
 def test_a_clip_that_failed_to_rebuild_once_is_tried_again(chat, monkeypatch):
     chat.say(sent := _live("what happens?", video_paths=[chat.attach("a.mp4")]))
     with monkeypatch.context() as busy:

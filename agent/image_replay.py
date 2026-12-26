@@ -480,7 +480,16 @@ def _find_parts(content: list, parts: list[dict[str, Any]]) -> Optional[int]:
     """Where *parts* sit in *content*. Frames match by type alone: an earlier recovery may have shrunk them."""
     def key(part: Any) -> Any:
         kind = part.get("type") if isinstance(part, dict) else None
-        return kind if kind in _IMAGE_PART_TYPES else (kind, part.get("text"), part.get("input_audio")) if kind else None
+        if kind in _IMAGE_PART_TYPES:
+            return kind
+        if kind:
+            text = part.get("text")
+            if isinstance(text, str) and "native-inputs" in text:
+                # Request assembly shortens attachment paths before dispatch; compare the same
+                # canonical form on both sides so a shortened wire label still matches its cache.
+                text = shorten_attachment_text(text, native_images=None)
+            return (kind, text, part.get("input_audio"))
+        return None
 
     want = [key(p) for p in parts]
     return next((i for i in range(len(content) - len(want) + 1) if [key(p) for p in content[i:i + len(want)]] == want), None)
