@@ -47,7 +47,7 @@ export function SkillDetail({
   // carries name/description; the pane shows the whole thing.
   const sourcePath = skill.path
   const contentQuery = useQuery({
-    queryKey: ['skill-content', skill.name, sourcePath ?? null, profileScopeKey(profile)],
+    queryKey: ['skill-content', skill.name, profileScopeKey(profile), sourcePath ?? null],
     queryFn: () =>
       sourcePath !== undefined ? getSkillContent(skill.name, profile, sourcePath) : getSkillContent(skill.name, profile),
     staleTime: 60_000

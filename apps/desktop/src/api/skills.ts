@@ -27,6 +27,21 @@ export function getSkillContent(
   })
 }
 
+/** Replace a skill's SKILL.md by exact catalog folder when path is known. */
+export function updateSkillContent(
+  name: string,
+  content: string,
+  profile?: ProfileScope,
+  path?: string
+): Promise<{ error?: string; message?: string; ok?: boolean; success?: boolean }> {
+  return window.hermesDesktop.api<{ error?: string; message?: string; ok?: boolean; success?: boolean }>({
+    ...capabilityScoped(profile),
+    path: '/api/skills/content',
+    method: 'PUT',
+    body: { name, content, ...(path !== undefined ? { path } : {}) }
+  })
+}
+
 export function setSkillEnabled(
   name: string,
   enabled: boolean,

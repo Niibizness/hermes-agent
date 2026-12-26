@@ -17,7 +17,9 @@ import {
   setApiRequestConnection,
   setApiRequestProfile,
   setSkillEnabled,
-  setToolsetEnabled
+  setSkillLocked,
+  setToolsetEnabled,
+  updateSkillContent
 } from './hermes'
 
 // Contract: the Capabilities surface (skills / toolsets / MCP / hub / config)
@@ -198,5 +200,25 @@ describe('capability helpers are connection-scoped', () => {
     expect(profileScopeKey({ connectionId: 'local', profile: 'coder' })).toBe('local::coder')
     expect(profileScopeKey({ connectionId: 'homelab', profile: 'coder' })).toBe('homelab::coder')
     expect(profileScopeKey({ connectionId: 'homelab' })).toBe('homelab::default')
+  })
+
+  it('carries catalog path for skill content reads, writes and lock requests', () => {
+    void getSkillContent('helper', 'coder', '/skills/clean')
+    expect(last()).toMatchObject({
+      path: '/api/skills/content?name=helper&path=%2Fskills%2Fclean',
+      profile: 'coder'
+    })
+    void updateSkillContent('helper', 'new body', 'coder', '/skills/clean')
+    expect(last()).toMatchObject({
+      body: { content: 'new body', name: 'helper', path: '/skills/clean' },
+      method: 'PUT',
+      path: '/api/skills/content'
+    })
+    void setSkillLocked('helper', true, 'coder', '/skills/clean')
+    expect(last()).toMatchObject({
+      body: { locked: true, name: 'helper', path: '/skills/clean' },
+      method: 'PUT',
+      path: '/api/skills/lock'
+    })
   })
 })

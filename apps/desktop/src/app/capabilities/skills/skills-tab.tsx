@@ -4,7 +4,15 @@ import { ArchiveSkillConfirmDialog } from '@/app/learning/archive-skill-confirm-
 import { CodeEditor, type CodeEditorApi } from '@/components/chat/code-editor'
 import { Button } from '@/components/ui/button'
 import { Loader } from '@/components/ui/loader'
-import { editLearningNode, getLearningNode, type ProfileScope, profileScopeKey, setSkillEnabled } from '@/hermes'
+import {
+  editLearningNode,
+  getLearningNode,
+  getSkillContent,
+  type ProfileScope,
+  profileScopeKey,
+  setSkillEnabled,
+  updateSkillContent
+} from '@/hermes'
 import { useI18n } from '@/i18n'
 import { Lock } from '@/lib/icons'
 import { queryClient } from '@/lib/query-client'
@@ -71,7 +79,7 @@ function ScopedSkillsTab({
   const saving = useRef(false)
   const [busy, setBusy] = useState(false)
   const [editorLoading, setEditorLoading] = useState(false)
-  const [skillEditor, setSkillEditor] = useState<null | { name: string }>(null)
+  const [skillEditor, setSkillEditor] = useState<null | { name: string; path?: string }>(null)
   const [skillDraft, setSkillDraft] = useState('')
   const [skillSaving, setSkillSaving] = useState(false)
   const [archiveTarget, setArchiveTarget] = useState<null | string>(null)
@@ -202,44 +210,63 @@ function ScopedSkillsTab({
     }
   }, [skillEditor])
 
-  const openSkillEditor = async (name: string, inDialog: boolean) => {
+  const openSkillEditor = async (skill: SkillInfo, inDialog: boolean) => {
+    const name = skill.name
+    const path = skill.path
+    const key = `${name}\0${path ?? ''}`
+
     if (saving.current) {
       return
     }
 
-    if (skillEditor?.name === name) {
+    if (skillEditor?.name === name && skillEditor?.path === path) {
       focusSkillEditor(inDialog)
 
       return
     }
 
-    if (openingName.current === name) {
+    if (openingName.current === key) {
       return
     }
 
     const request = ++editorRequest.current
-    openingName.current = name
+    openingName.current = key
     setEditorLoading(true)
 
     try {
-      const node = await getLearningNode(name, profile)
+      if (path !== undefined) {
+        const node = await getSkillContent(name, profile, path)
 
-      if (!mounted.current || request !== editorRequest.current) {
-        return
+        if (!mounted.current || request !== editorRequest.current) {
+          return
+        }
+
+        if (!inDialog) {
+          expandSkillPaneIfCollapsed()
+        }
+
+        setSkillEditor({ name, path })
+        setSkillDraft(node.content)
+      } else {
+        const node = await getLearningNode(name, profile)
+
+        if (!mounted.current || request !== editorRequest.current) {
+          return
+        }
+
+        if (!inDialog) {
+          expandSkillPaneIfCollapsed()
+        }
+
+        setSkillEditor({ name })
+        setSkillDraft(node.content)
       }
-
-      if (!inDialog) {
-        expandSkillPaneIfCollapsed()
-      }
-
-      setSkillEditor({ name })
-      setSkillDraft(node.content)
     } catch (err) {
       if (mounted.current && request === editorRequest.current) {
         notifyError(err, name)
       }
     } finally {
-      if (openingName.current === name) {
+      if (openingName.current === key) {
         openingName.current = null
       }
 
@@ -267,10 +294,18 @@ function ScopedSkillsTab({
     setSkillSaving(true)
 
     try {
-      const result = await editLearningNode(editor.name, skillDraft, profile)
+      if (editor.path !== undefined) {
+        const result = await updateSkillContent(editor.name, skillDraft, profile, editor.path)
 
-      if (!result.ok) {
-        throw new Error(result.message)
+        if (result.success === false || result.ok === false) {
+          throw new Error(result.error ?? result.message ?? 'Failed to update skill.')
+        }
+      } else {
+        const result = await editLearningNode(editor.name, skillDraft, profile)
+
+        if (!result.ok) {
+          throw new Error(result.message)
+        }
       }
 
       void queryClient.invalidateQueries({ queryKey: ['skill-content', editor.name, profileScopeKey(profile)] })
@@ -357,7 +392,7 @@ function ScopedSkillsTab({
         profile={profile}
         query={query}
         renderDetailPane={skill =>
-          skillEditor?.name === skill.name ? (
+          skillEditor?.name === skill.name && skillEditor?.path === skill.path ? (
             <SkillEditor
               apiRef={editorApi}
               draft={skillDraft}
@@ -397,7 +432,7 @@ function ScopedSkillsTab({
           )
         }}
         renderInstalledDetail={(skill, inDialog) => {
-          const editing = skillEditor?.name === skill.name
+          const editing = skillEditor?.name === skill.name && skillEditor?.path === skill.path
 
           const inlineEditor =
             inDialog && editing ? (
@@ -428,7 +463,7 @@ function ScopedSkillsTab({
                     setArchiveTarget(skill.name)
                   }
                 }}
-                onEdit={() => void openSkillEditor(skill.name, Boolean(inDialog))}
+                onEdit={() => void openSkillEditor(skill, Boolean(inDialog))}
                 profile={profile}
                 skill={skill}
               />

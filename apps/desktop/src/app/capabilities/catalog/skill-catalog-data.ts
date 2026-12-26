@@ -109,7 +109,7 @@ export function buildSkillCatalog(skills: SkillInfo[], hubData: SkillHubSourcesR
 
       const installed = {
         ...entry,
-        id: entry.provider ? entry.identifier : `installed:${skill.name}`,
+        id: entry.provider ? entry.identifier : `installed:${skill.name}${skill.path ? `|${skill.path}` : ''}`,
         ...(provider ? { management: provider.management } : {}),
         installIdentifier: entry.provider ? entry.identifier : null,
         locked: !!skill.locked,
