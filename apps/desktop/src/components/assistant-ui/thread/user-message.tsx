@@ -280,6 +280,7 @@ function isChipOnlyTurn(hasBody: boolean, attachmentRefs: readonly string[]): bo
 }
 
 interface UserBubbleActionsProps {
+  attachmentRefs: readonly string[]
   fullText: string
   messageId: string
   onCancel?: () => Promise<void> | void
@@ -295,6 +296,7 @@ interface UserBubbleActionsProps {
  *  masks the last line's tail while shown. Touch has no hover, so Stop/Restore
  *  stay visible there and a cluster with neither is not rendered. */
 const UserBubbleActions: FC<UserBubbleActionsProps> = ({
+  attachmentRefs,
   fullText,
   messageId,
   onCancel,
@@ -346,6 +348,7 @@ const UserBubbleActions: FC<UserBubbleActionsProps> = ({
               event.stopPropagation()
               triggerHaptic('selection')
               onRequestRestoreConfirm?.(messageId, {
+                attachmentRefs: [...attachmentRefs],
                 text: fullText,
                 userOrdinal: runtimeUserOrdinal
               })
@@ -874,6 +877,7 @@ export const UserMessage: FC<{
                 )}
                 <CornerPromptPin offered={pinnable} touch={touch} />
                 <UserBubbleActions
+                  attachmentRefs={attachmentRefs}
                   fullText={messageText}
                   messageId={messageId}
                   onCancel={onCancel}

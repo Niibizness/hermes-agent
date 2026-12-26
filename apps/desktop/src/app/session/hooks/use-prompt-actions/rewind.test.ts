@@ -533,6 +533,25 @@ describe('failed-turn-aware ordinal space', () => {
     expect(plan.truncateMessageId).toBeUndefined()
   })
 
+  it('planRestore rejects an ordinal fallback whose replacement prompt changed', () => {
+    const messages: ChatMessage[] = [user('replacement')]
+
+    expect(() => planRestore(messages, 'gone', { text: 'original prompt', userOrdinal: 0 }))
+      .toThrow(/changed in the conversation/)
+  })
+
+  it('planRestore rejects an ordinal fallback whose attachment identity changed', () => {
+    const messages: ChatMessage[] = [{ ...user('replacement'), attachmentRefs: ['@file:other.txt'] }]
+
+    expect(() =>
+      planRestore(messages, 'gone', {
+        attachmentRefs: ['@file:one.txt'],
+        text: 'text replacement',
+        userOrdinal: 0
+      })
+    ).toThrow(/changed in the conversation/)
+  })
+
   it('rebindSurvivorRowIds skips failed turns — they hold no survivor slot', () => {
     // A prompt that never reached the gateway has no stored row, so no row id.
     const messages: ChatMessage[] = [user('u0', undefined), failedAssistant('a0'), user('u1', 3), assistant('a1', 4)]

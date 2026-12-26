@@ -992,6 +992,7 @@ export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPla
 // ---------------------------------------------------------------------------
 
 export interface RestoreTarget {
+  attachmentRefs?: string[]
   text?: string
   userOrdinal?: null | number
 }
@@ -1014,6 +1015,25 @@ export interface RestorePlan {
 const sourceAttachmentRefs = ({ attachmentRefs }: ChatMessage): { attachmentRefs?: string[] } =>
   attachmentRefs?.length ? { attachmentRefs: [...attachmentRefs] } : {}
 
+function restoreSourceMatches(
+  source: ChatMessage,
+  idIndex: number,
+  fallbackIndex: number,
+  target?: RestoreTarget
+): boolean {
+  if (idIndex >= 0 || fallbackIndex < 0) {
+    return true
+  }
+  const expectedText = (target?.text ?? '').trim()
+  if (!expectedText || chatMessageText(source).trim() !== expectedText) {
+    return false
+  }
+  if (target?.attachmentRefs === undefined) {
+    return true
+  }
+  return JSON.stringify(resendableRefs(target.attachmentRefs)) === JSON.stringify(resendableRefs(source.attachmentRefs))
+}
+
 /** Resolve the user turn to rewind to; throws with a user-facing reason. */
 export function planRestore(messages: ChatMessage[], messageId: string, target?: RestoreTarget): RestorePlan {
   const idIndex = messages.findIndex(m => m.id === messageId && m.role === 'user')
@@ -1028,6 +1048,10 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
 
   if (!source || source.role !== 'user') {
     throw new Error('Could not find the message to restore.')
+  }
+
+  if (!restoreSourceMatches(source, idIndex, fallbackIndex, target)) {
+    throw new Error('This message changed in the conversation. Refresh and try again.')
   }
 
   const sourceText = chatMessageText(source).trim()

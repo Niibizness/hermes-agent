@@ -357,6 +357,7 @@ interface PromptActionsOptions {
 /** Everything a slash handler needs about the invocation it's serving. */
 
 interface RestoreMessageTarget {
+  attachmentRefs?: string[]
   text?: string
   userOrdinal?: number | null
 }
@@ -1405,6 +1406,7 @@ export function usePromptActions({
             const refreshed = $messages.get()
 
             const retryPlan = planRestore(refreshed, messageId, {
+              attachmentRefs: target?.attachmentRefs ?? plan.attachmentRefs,
               text: target?.text ?? plan.sourceText,
               userOrdinal: target?.userOrdinal ?? plan.truncateOrdinal
             })

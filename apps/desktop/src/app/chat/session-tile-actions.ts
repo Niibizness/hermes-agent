@@ -706,7 +706,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
   const reloadFromMessage = useCallback((parentId: string | null) => runReload(parentId), [runReload])
 
   const restoreToMessage = useCallback(
-    async (messageId: string, target?: { text?: string; userOrdinal?: number | null }) => {
+    async (messageId: string, target?: { attachmentRefs?: string[]; text?: string; userOrdinal?: number | null }) => {
       const sessionId = runtimeIdRef.current
       const messages = readMessages()
       const plan = planRestore(messages, messageId, target)
@@ -756,6 +756,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
             const freshMessages = readMessages()
 
             const retryPlan = planRestore(freshMessages, messageId, {
+              attachmentRefs: target?.attachmentRefs ?? plan.attachmentRefs,
               text: target?.text ?? plan.sourceText,
               userOrdinal: target?.userOrdinal ?? plan.truncateOrdinal
             })
