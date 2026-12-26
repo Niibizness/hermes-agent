@@ -40,16 +40,16 @@ import { backendScopeKey, LOCAL_CONNECTION_ID } from '@hermes/shared'
 import { computed } from 'nanostores'
 
 import { stableRecord } from '@/lib/stable-array'
-import type { ClientSessionState } from '@/app/types'
 import type { SessionInfo } from '@/types/hermes'
 
 import { $activeConnectionId } from './connections'
 import { $fleetRoster } from './fleet-roster'
 import { $profiles, normalizeProfileKey } from './profile'
 import { $cronSessions, $messagingSessions, $sessions, sessionMatchesStoredId, sessionPinId } from './session'
-import { $sessionsWaitingOnCard, sessionNeedsInput } from './session-card-wait'
 import { $sessionDotStateById } from './session-dot-state'
-import { $sessionStates, runtimeSessionOwner } from './session-states'
+import { $runtimeSessionOwnersVersion, runtimeSessionOwner } from './session-runtime-owners'
+import { $runtimeStatus } from './session-states'
+import type { RuntimeStatus } from './runtime-status'
 import { $unreadFinishedMarkers, splitUnreadMarkers } from './session-unread'
 
 /** The summary one profile square paints: its loudest state plus the counts
@@ -112,17 +112,15 @@ interface Tally {
 const claimUnlistedRuntimeTallies = (
   tallies: Map<string, Tally>,
   claim: (scope: string, state: 'needs-input' | 'unread' | 'working') => void,
-  states: Readonly<Record<string, ClientSessionState>>,
+  states: Readonly<Record<string, RuntimeStatus>>,
   listedIds: ReadonlySet<string>
 ) => {
-  for (const [runtimeId, state] of Object.entries(states)) {
-    const needsInput = sessionNeedsInput(state, runtimeId)
-
-    if (!state || (!state.busy && !needsInput)) {
+  for (const [runtimeId, { busy, needsInput, storedSessionId }] of Object.entries(states)) {
+    if (!busy && !needsInput) {
       continue
     }
 
-    const storedId = state.storedSessionId ?? runtimeId
+    const storedId = storedSessionId ?? runtimeId
 
     if (listedIds.has(storedId)) {
       continue
@@ -177,7 +175,7 @@ let prev: Readonly<Record<string, ProfileDotSummary>> = {}
 export const $profileDotStateByScope = computed(
   [
     $sessionDotStateById,
-    $sessionStates,
+    $runtimeStatus,
     $sessions,
     $messagingSessions,
     $cronSessions,
@@ -185,7 +183,8 @@ export const $profileDotStateByScope = computed(
     $profiles,
     $fleetRoster,
     $activeConnectionId,
-    $sessionsWaitingOnCard
+    // `runtimeSessionOwner` below is a plain read; this is what announces its changes.
+    $runtimeSessionOwnersVersion
   ],
   (dots, states, sessions, messaging, cron, markers, profiles, roster, activeConnectionId) => {
     const tallies = new Map<string, Tally>()
