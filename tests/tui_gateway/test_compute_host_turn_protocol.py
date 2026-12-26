@@ -174,6 +174,24 @@ def test_adopting_host_meta_merges_queued_prompt_generation_forward():
     assert session["_queued_prompt_generation"] == 2
 
 
+def test_new_host_session_adopts_parent_queue_generation_before_claim(turn_env):
+    """A fresh/replaced host seeded with the parent generation must accept a queued prompt, not reject it."""
+    out = io.StringIO()
+    host = ComputeHost(stdout=out, heartbeat_secs=0)
+    sid = "s1"
+    session = _session(_agent(["x"]))
+    server._sessions[sid] = session
+    try:
+        host.handle_frame({"type": "turn.start", "sid": sid, "request_id": "q", "prompt": "hi",
+                           "queued_prompt_generation": 2, "parent_queued_prompt_generation": 2})
+        end = _wait(out, lambda f: f["type"] == "turn.end")
+    finally:
+        server._sessions.pop(sid, None)
+        host.close()
+    assert end["interrupted"] is False and end["queued_prompt_generation"] == 2
+    assert any(f["type"] == "turn.started" for f in _frames(out))
+
+
 def test_interrupt_frame_acks_and_marks_turn_interrupted(turn_env):
     """The turn runs on the host worker while ``interrupt`` arrives on the control path."""
     out = io.StringIO()

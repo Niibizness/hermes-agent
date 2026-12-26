@@ -245,6 +245,12 @@ class ComputeHost:
             with session["history_lock"]:
                 queued_gen = frame.get("queued_prompt_generation")
                 current_gen = int(session.get("_queued_prompt_generation", 0))
+                known_gen = frame.get("parent_queued_prompt_generation")
+                if known_gen is not None:
+                    # Seed/adopt the parent's generation on a fresh or replaced host so a
+                    # compression rotation or Stop bump does not permanently strand the parent.
+                    current_gen = max(current_gen, int(known_gen or 0))
+                    session["_queued_prompt_generation"] = current_gen
                 if queued_gen is not None and current_gen != int(queued_gen):
                     self._reply("turn.end", sid, request_id, interrupted=True, ended_ns=now_ns())
                     return
