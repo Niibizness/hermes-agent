@@ -211,6 +211,7 @@ import {
   mergeConnectionInput,
   normalizeConnectionInput,
   parseBackendScopeKey,
+  quarantineNotices,
   reconcileAppliedGlobalConnection,
   registryDialConnectionId,
   registrySourceOwnsPrimaryBackend,
@@ -401,6 +402,7 @@ import { ACTIVE_LOG_POLL_MS, planLogRotation, reclaimActiveLogIfOversized } from
 import type { MacApplicationsGuardResult } from './mac-applications-guard'
 import { resolveMacAppBundle } from './mac-bundle-location'
 import { resolvePosixGitBinary, runOptionalGit } from './mac-clt-git'
+import { createMachineNotes } from './machine-notes'
 import { registerMachineProfile } from './machine-profile'
 import { resolveMainHermesHome } from './main-hermes-home'
 import { createMainProcessLagWatchdog } from './main-process-lag-watchdog'
@@ -1998,6 +2000,7 @@ const gatewayConnectionsStore = createDesktopGatewayConnectionsStore({
   log: message => rememberLog(message)
 })
 
+const machineNotes = createMachineNotes(uiPreferencesRoot(HERMES_HOME))
 const remoteHeaderSessions = new WeakSet<object>()
 const remoteWsHeaderStore = createRemoteWsHeaderStore()
 const previewWatchers = new Map()
@@ -7707,6 +7710,7 @@ function sanitizeRegistryConnection(entry) {
 
   return {
     ...rest,
+    ...machineNotes.of(entry),
     tokenSet: Boolean(decrypted),
     tokenPreview: tokenPreview(decrypted),
     ...(knownInstallId ? { installId: knownInstallId } : {}),
@@ -7731,15 +7735,7 @@ function sanitizeConnectionsRegistry(stored = readDesktopConnectionsRegistry()) 
     lastUsed: registry.lastUsed,
     secureTokenStorage,
     connections: registry.connections.map(sanitizeRegistryConnection),
-    // Surface quarantined-entry NOTICES only (reason + best-effort label) —
-    // the raw entries can carry token envelopes and stay in the file (#94246).
-    quarantined: (registry.quarantined || []).map(q => ({
-      reason: String(q?.reason || 'unknown'),
-      label:
-        q && q.entry && typeof q.entry === 'object' && typeof (q.entry as any).label === 'string'
-          ? (q.entry as any).label
-          : ''
-    }))
+    quarantined: quarantineNotices(registry.quarantined)
   }
 }
 
@@ -7797,6 +7793,7 @@ async function saveRegistryConnection(input: any = {}) {
   }
 
   writeDesktopConnectionsRegistry(upsertConnection(registry, entry))
+  machineNotes.saved(input, entry)
   await publishRegistrySave({ connectionId: entry.id, reason: updated ? 'updated' : 'saved' })
 
   return sanitizeRegistryConnection(entry)
@@ -13495,6 +13492,7 @@ ipcMain.handle('hermes:connections:remove', async (_event, id) => {
   // Secondary windows must close remote/cloud sockets with no process to stop.
   broadcastConnectionsChanged({ connectionId: key, reason: 'removed' })
   desktopProfilePreferences.connectionRemoved(key)
+  machineNotes.removed(key)
 
   return { ok: true, registry: sanitizeConnectionsRegistry(registry) }
 })
