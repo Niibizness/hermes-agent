@@ -78,6 +78,15 @@ def post_commit_annotations():
         logging.getLogger(__name__).warning("Compaction committed but row annotation failed", exc_info=True)
 
 
+def carried_tail(compressed: list, before_salvage: list, reinserted: Optional[list]) -> tuple[int, Optional[list]]:
+    """A stub can split the tail. A count would rewind the newest N originals, including
+    the stub's source. Ask the store to match surviving copies individually after salvage."""
+    tail = [m for m in compressed if isinstance(m, dict) and m.pop("_compaction_tail", None)]
+    if compressed is before_salvage:
+        return len(tail), reinserted
+    return 0, [*(reinserted or ()), *tail]
+
+
 def commit_compaction(
     session_db: Any, persistence: Any, session_id: str, compacted_messages: list[dict[str, Any]], **kwargs: Any,
 ) -> None:

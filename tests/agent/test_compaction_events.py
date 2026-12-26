@@ -408,9 +408,10 @@ def test_rotation_publishes_after_the_split_with_the_attempts_own_session(publis
     from run_agent import AIAgent
 
     with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
+        db = storage_handle(Path(tmpdir))
         agent = AIAgent(
             api_key="test-key", base_url="https://openrouter.ai/api/v1", model="test/model", quiet_mode=True,
-            persistence=storage_handle(Path(tmpdir)), session_id="rotating-session",
+            persistence=db, session_id="rotating-session",
             skip_context_files=True, skip_memory=True,
         )
         agent.compression_in_place = False
@@ -418,6 +419,7 @@ def test_rotation_publishes_after_the_split_with_the_attempts_own_session(publis
         with patch.object(agent.context_compressor, "_generate_summary", return_value="SANITIZED SUMMARY"):
             agent._compress_context(_messages(), "sys", approx_tokens=80_000, trigger="pre_api")
         agent.close()
+        db.close()
 
     assert agent.session_id != "rotating-session"
     [(session_id, name, payload)] = published
