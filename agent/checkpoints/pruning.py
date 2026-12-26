@@ -87,10 +87,11 @@ class Pruner:
             if len(fields) != 4:
                 raise PruneError(f"invalid checkpoint metadata: {sha}")
             tree, author_date, committer_date, message = fields
-            args = ["commit-tree", tree, "--no-gpg-sign", "-m", message]
+            args = ["commit-tree", tree, "--no-gpg-sign", "-F", "-"]
             if parent is not None:
                 args += ["-p", parent]
-            parent = self._git(args, extra_env={"GIT_AUTHOR_DATE": author_date, "GIT_COMMITTER_DATE": committer_date})
+            parent = self._git(args, extra_env={"GIT_AUTHOR_DATE": author_date, "GIT_COMMITTER_DATE": committer_date},
+                               input_text=message)
             if not parent:
                 raise PruneError("commit-tree returned no checkpoint identity")
         if parent is None:

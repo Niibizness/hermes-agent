@@ -499,6 +499,52 @@ class TestSafeRestore:
         assert corpus.read_bytes() == b"agent replaced it with a small version\n"
         assert "corpus.jsonl" in result.get("skipped_oversize", [])
 
+    def test_safe_restore_keeps_capped_file_added_between_identical_snapshots(
+        self, work_dir, checkpoint_base, monkeypatch,
+    ):
+        """An exclusion-set change alone must still produce a checkpoint with its trailer."""
+        m = self._capped_mgr(checkpoint_base, monkeypatch)
+        base = self._checkpoint(m, work_dir)
+        corpus = work_dir / "corpus.jsonl"
+        corpus.write_bytes(b"original\n" + b"x" * (2 * 1024 * 1024))
+        m.new_turn()
+        assert m.ensure_checkpoint(str(work_dir), "new oversize file") is True
+        newer = m.list_checkpoints(str(work_dir))[0]["hash"]
+        assert newer != base
+
+        corpus.write_bytes(b"agent shrank it\n")
+        m.record_agent_write(str(corpus))
+        result = m.restore(str(work_dir), newer, safe=True)
+
+        assert result["success"] is True
+        assert corpus.exists(), "safe restore deleted a capped file added in a later checkpoint"
+        assert "corpus.jsonl" in result.get("skipped_oversize", [])
+
+    def test_safe_restore_refuses_when_oversize_metadata_cannot_be_read(
+        self, work_dir, checkpoint_base, monkeypatch,
+    ):
+        """A failed metadata lookup must not fall through to deleting the only copy."""
+        import agent.checkpoints.manager as cm
+
+        m = self._capped_mgr(checkpoint_base, monkeypatch)
+        corpus = work_dir / "corpus.jsonl"
+        corpus.write_bytes(b"original\n" + b"x" * (2 * 1024 * 1024))
+        base = self._checkpoint(m, work_dir)
+        corpus.write_bytes(b"agent shrank it\n")
+        m.record_agent_write(str(corpus))
+        real = cm._run_git
+
+        def failing_log(args, *a, **kw):
+            if list(args)[:1] == ["log"] and "--format=%B" in args:
+                return False, "", "simulated metadata failure"
+            return real(args, *a, **kw)
+
+        monkeypatch.setattr(cm, "_run_git", failing_log)
+        result = m.restore(str(work_dir), base, safe=True)
+
+        assert result["success"] is False
+        assert corpus.exists()
+
     def test_safe_restore_still_reverts_a_file_that_grew_past_the_cap(
         self, work_dir, checkpoint_base, monkeypatch,
     ):
