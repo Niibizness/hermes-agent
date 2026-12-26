@@ -44,7 +44,7 @@ def message_fingerprint(msg: Any) -> Optional[str]:
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
 
-def _priced_prefix_fingerprint(messages: list[dict[str, Any]], base_count: int, last_fp: Optional[str]) -> Optional[str]:
+def _priced_prefix_fingerprint(messages: list[dict[str, Any]], base_count: int) -> Optional[str]:
     """Stable digest of the whole provider-priced prefix.
 
     The last priced message fingerprint proves only that one row survived at
@@ -52,17 +52,15 @@ def _priced_prefix_fingerprint(messages: list[dict[str, Any]], base_count: int, 
     earlier prefix, so the anchor must also bind to the full priced prefix it
     represents.
     """
-    if base_count <= 0 or len(messages) < base_count or not last_fp:
+    if base_count <= 0 or len(messages) < base_count:
         return None
     fps = []
-    for index in range(base_count - 1):
-        msg = messages[index]
+    for msg in messages[:base_count]:
         fp = message_fingerprint(msg)
         if not fp:
             return None
         role = msg.get("role") if isinstance(msg, dict) else None
         fps.append((role, fp))
-    fps.append((messages[base_count - 1].get("role"), last_fp))
     raw = json.dumps(fps, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
@@ -77,14 +75,13 @@ def capture_usage_anchor(prompt_tokens: Any, completion_tokens: Any, messages: l
     if pt <= 0 or not isinstance(messages, list) or not messages:
         return None  # some endpoints omit usage — caller keeps its anchor
     last = messages[-1]
-    last_fp = message_fingerprint(last)
     return {
         "prompt_tokens": pt,
         "completion_tokens": max(0, ct),
         "base_count": len(messages),
         "base_last_role": last.get("role") if isinstance(last, dict) else None,
-        "base_last_fp": last_fp,
-        "base_prefix_fp": _priced_prefix_fingerprint(messages, len(messages), last_fp),
+        "base_last_fp": message_fingerprint(last),
+        "base_prefix_fp": _priced_prefix_fingerprint(messages, len(messages)),
     }
 
 
@@ -105,7 +102,7 @@ def _anchor_matches(messages: list[dict[str, Any]], anchor: dict[str, Any]) -> b
     return (
         isinstance(prefix_fp, str)
         and bool(prefix_fp)
-        and _priced_prefix_fingerprint(messages, base_count, fp) == prefix_fp
+        and _priced_prefix_fingerprint(messages, base_count) == prefix_fp
     )
 
 
@@ -130,6 +127,32 @@ def anchored_context_tokens(messages: list[dict[str, Any]], anchor: Optional[dic
     if delta:
         total += estimate_messages_tokens_rough(delta, charge_stale_thinking=charge_stale_thinking)
     return total
+
+
+def repriced_usage_anchor(anchor: Any, before: list[dict[str, Any]], after: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """*anchor* re-priced for an in-place rewrite of rows it priced (same rows, bodies replaced by
+    recoverable stubs): its prompt count less the rough size the rewrite removed from the priced prefix,
+    the fingerprints moved to *after*. Only the removed rough size is credited, so the provider-vs-rough
+    gap stays whole; rows after the prefix stay in the rough delta. None when *anchor* does not price
+    *before*, the row count changed, the prefix grew, or nothing would remain."""
+    anchor = _serialize(anchor)
+    if anchor is None or not isinstance(before, list) or not isinstance(after, list) or len(after) != len(before):
+        return None
+    if not _anchor_matches(before, anchor):
+        return None
+    from agent.model_metadata import estimate_messages_tokens_rough
+
+    base = anchor["base_count"]
+    credit = estimate_messages_tokens_rough(before[:base]) - estimate_messages_tokens_rough(after[:base])
+    prompt_tokens = anchor["prompt_tokens"] - credit
+    last = after[base - 1]
+    if credit < 0 or prompt_tokens <= 0 or not isinstance(last, dict):
+        return None
+    fp, prefix_fp = message_fingerprint(last), _priced_prefix_fingerprint(after, base)
+    if not fp or not prefix_fp:
+        return None
+    return {**anchor, "prompt_tokens": prompt_tokens, "base_last_role": last.get("role"),
+            "base_last_fp": fp, "base_prefix_fp": prefix_fp}
 
 
 def anchored_reading(messages: list[dict[str, Any]], anchor: Any, *, charge_stale_thinking: bool = True) -> Optional[tuple[int, str]]:
@@ -182,8 +205,9 @@ def _known_window(agent: Any) -> Optional[int]:
     return None if agent_context_marker(agent) else window
 
 
-def persist_usage_anchor(agent: Any, anchor: Optional[dict[str, Any]]) -> None:
-    """Write (or clear, ``None``) the session row's anchor blob. Best-effort: the row may not exist yet."""
+def persist_usage_anchor(agent: Any, anchor: Optional[dict[str, Any]], *, reading: bool = True) -> None:
+    """Write (or clear, ``None``) the session row's anchor blob. Best-effort: the row may not exist yet.
+    ``reading=False`` (a re-priced anchor, not a new provider reading) leaves the row's route as it was."""
     if getattr(agent, "_persist_disabled", False):
         return
     from agent.agent_init_session import agent_interface
@@ -197,7 +221,7 @@ def persist_usage_anchor(agent: Any, anchor: Optional[dict[str, Any]]) -> None:
     route = {key: getattr(agent, key, None) for key in ("model", "provider", "base_url")}
     # Only beside a new provider reading: a clear (compaction, rewind) or a prompt-only rewrite of an earlier
     # reading (possibly after a fallback switched the route) leaves the row as it was.
-    measured = anchor is not None and not anchor.get("prompt_only")
+    measured = reading and anchor is not None and not anchor.get("prompt_only")
     if measured and all(isinstance(value, str) for value in route.values()) and route["model"]:
         if window := _known_window(agent):
             route["context_length"] = window
@@ -208,12 +232,12 @@ def persist_usage_anchor(agent: Any, anchor: Optional[dict[str, Any]]) -> None:
         logger.debug("usage anchor persist failed", exc_info=True)
 
 
-def set_usage_anchor(agent: Any, anchor: Optional[dict[str, Any]], *, turn_base: bool = False) -> None:
+def set_usage_anchor(agent: Any, anchor: Optional[dict[str, Any]], *, turn_base: bool = False, reading: bool = True) -> None:
     """Install ``anchor`` on the agent (``None`` clears) and mirror it to the session row."""
     agent._usage_anchor = anchor
     if turn_base or anchor is None:
         agent._turn_base_usage_anchor = anchor
-    persist_usage_anchor(agent, anchor)
+    persist_usage_anchor(agent, anchor, reading=reading)
 
 
 def release_discarded_reply(agent: Any, messages: list[dict[str, Any]]) -> None:
