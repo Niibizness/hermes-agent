@@ -45,7 +45,7 @@ def _make_history(n_messages: int, content_size: int = 100) -> list:
 @pytest.mark.asyncio
 async def test_hygiene_prices_persisted_usage_only_on_the_resolved_route(tmp_path, monkeypatch):
     from agent.model_metadata import estimate_messages_tokens_rough
-    from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
+    from agent.compaction.usage_anchor import capture_usage_anchor, set_usage_anchor
     from gateway.run import GatewayRunner
 
     monkeypatch.setattr("agent.model_metadata.get_model_context_length_async", AsyncMock(return_value=100_000))

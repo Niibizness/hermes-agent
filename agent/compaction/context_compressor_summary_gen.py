@@ -7,7 +7,7 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any, Optional
 
-from agent.anchors import _LEAN_ANCHOR_HEADING
+from agent.compaction.anchors import _LEAN_ANCHOR_HEADING
 from agent.auxiliary_client import (
     AuxiliaryExplicitCancellation,
     aux_interrupt_protection,
@@ -26,7 +26,6 @@ from agent.compaction.context_compressor_budget import (
 )
 from agent.compaction.context_compressor_handoff import _typed_user_text
 from agent.compaction.context_compressor_prompt_rules import (
-    BEFORE_SUMMARY_RULE,
     EPISTEMIC_STANCE_RULE,
     OLD_QUOTE_LABEL,
     UNVERIFIED_HYPOTHESES_SECTION,
@@ -488,9 +487,6 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             messages = self._bounded_summary_messages(
                 turns_to_summarize, summary_budget, focus_topic, memory_context, has_user_turn,
             )
-            # A summary covering pre-compaction turns tells the model the quoted era is history (upstream #146750).
-            if any(map(is_before_summary, turns_to_summarize)):
-                messages[-1]["content"] += "\n\n" + BEFORE_SUMMARY_RULE
             content = self._call_summary_llm(messages, prompt_started_at, data_use_requirement(turns_to_summarize))
             # Strip <think> blocks: they would be stored, injected, and compounded on every iterative update.
             from agent.agent_runtime_helpers import strip_think_blocks

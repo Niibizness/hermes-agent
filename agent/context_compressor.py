@@ -20,7 +20,7 @@ from agent.compaction.compression_marker import (
     elide,
     elide_middle,
 )
-from agent.anchors import _LEAN_ANCHOR_HEADING, build_anchor_index
+from agent.compaction.anchors import _LEAN_ANCHOR_HEADING, build_anchor_index
 from agent.auxiliary_client import (
     CODEX_STREAM_STALL_MARKER,
     AuxiliaryExplicitCancellation,
@@ -32,7 +32,7 @@ from agent.auxiliary_client import (
 )
 from agent.context_engine import ContextEngine, sanitize_memory_context
 from agent.compaction.context_compressor_durable import DurableStateMixin
-from agent.compaction.context_compressor_media import (
+from agent.compaction.media import (
     _MAX_KEEP_TOOL_IMAGES,
     _content_has_images,
     _image_part_label,
@@ -112,7 +112,6 @@ from agent.compaction.context_compressor_skill_anchors import (
 )
 from agent.compaction.context_compressor_summary_gen import SummaryGenerationMixin, _SECTION_INSTRUCTIONS
 from agent.compaction.context_compressor_refill import RAPID_REFILL_REASON, RefillWatch
-from agent.compaction.context_compressor_prellm import PreLlmSkipMixin
 from agent.compaction.context_compressor_window import CompactionWindowMixin, summary_tail_offset, summary_view
 from agent.compaction.context_compressor_prune import (
     _failure_suffix, _json_dict, _payload_failure_suffix, _result_dict, _result_failure_suffix, without_loop_text,
@@ -121,12 +120,13 @@ from agent.compaction.context_compressor_prune import (
 from agent.compaction.context_compressor_summary import (
     SummaryDispatchMixin, format_tool_result_for_summary, render_tool_call_for_summary, render_tool_calls_for_summary,
 )
-from agent.compaction.context_compressor_sampling import SummaryInputSamplingMixin
 from agent.compaction.context_compressor_prompt_rules import (
     BEFORE_SUMMARY_RULE, EPISTEMIC_STANCE_RULE, OLD_QUOTE_LABEL, UNVERIFIED_HYPOTHESES_SECTION, _today_for_prompt, carried_task,
     format_user_quotes, is_before_summary, label_records_before_summary, mark_rows_before_summary,
 )
-from agent.compaction.context_compressor_typed_input import TYPED_TURNS_POINTER, typed_summary_messages
+from agent.compaction.summary_input import (
+    TYPED_TURNS_POINTER, PreLlmSkipMixin, SummaryInputSamplingMixin, typed_summary_messages,
+)
 from agent.compaction.conversation_compression_scaffolding import HOOK_WAKE_PREFIX, is_user_role_scaffolding
 from agent.compaction.context_compressor_tail import (
     demote_stale_tail_tools, lean_tail_budget, lean_trigger_limit, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
@@ -370,7 +370,7 @@ class ContextCompressor(
             self._resolved_context_length = get_model_context_length(
                 self.model, base_url=self.base_url, api_key=self.api_key, config_context_length=self._config_context_length,
                 provider=self.provider, custom_providers=self.custom_providers)
-            self._context_default = (self.model, self.base_url, last_defaulted_context_length())  # agent.context_pin label
+            self._context_default = (self.model, self.base_url, last_defaulted_context_length())  # agent.compaction.context_pin label
             # Raise-only small-context floor; must run after context_length resolves and before threshold_tokens derives.
             self.threshold_percent = self._effective_threshold_percent(self._resolved_context_length, self._base_threshold_percent)
             self._emit_init_summary_once()
