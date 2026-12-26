@@ -650,8 +650,9 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
         kwargs["display_kind"] = display_kind
     # Mixed batches keep every item in the model input, but only user text can answer a paused goal.
     kwargs["goal_reply"] = tuple(part for e in batch for part in e.get("_goal_replies", ()))
-    if image_paths := [p for e in batch for p in (e.get("image_paths") or [])]:
-        kwargs["image_paths"] = image_paths
+    # Always pass the batch's explicit attachment list, even when empty: None tells admission to
+    # consume and clear whatever attachments are staged now, which may belong to a later message.
+    kwargs["image_paths"] = [p for e in batch for p in (e.get("image_paths") or [])]
     from session_rules.voice_transcripts import merged_batch_display_metadata
     if metadata := merged_batch_display_metadata([e.get("_queued_display_metadata") for e in batch]):
         kwargs["display_metadata"] = metadata

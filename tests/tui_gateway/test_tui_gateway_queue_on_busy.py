@@ -681,6 +681,25 @@ def test_drain_compute_host_forwards_queued_image_paths(monkeypatch):
 
 
 
+def test_drain_text_only_prompt_does_not_consume_later_attachments(monkeypatch):
+    """An empty queued attachment list must be explicit so admission does not clear the next message's media."""
+    seen = {}
+    monkeypatch.setattr(
+        server, "_run_prompt_submit",
+        lambda rid, sid, session, text, **kwargs: seen.update(rid=rid, text=text, kwargs=kwargs),
+    )
+    session = _session(
+        queued_prompt={"text": "B", "transport": None},
+        attached_images=["/tmp/c.png"], attached_media=["/tmp/c.mp4"],
+    )
+
+    assert server._drain_queued_prompt("r1", "sid", session) is True
+    assert seen["text"] == "B"
+    assert seen["kwargs"]["image_paths"] == []
+    assert session["attached_images"] == ["/tmp/c.png"]
+    assert session["attached_media"] == ["/tmp/c.mp4"]
+
+
 def test_drain_preserves_queued_prompt_when_session_is_closing(monkeypatch):
     """A compute-host completion must not dispatch a successor after close."""
     monkeypatch.setattr(server, "_session_uses_compute_host", lambda _session: True)
