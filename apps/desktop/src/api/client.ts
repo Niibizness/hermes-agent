@@ -227,6 +227,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
   // Frames of an ambiguous (session, epoch) parked until its owner probes settle.
   private readonly parkedFrames = new Map<string, Array<() => void>>()
   private connectionGeneration = 0
+  private readonly focusedRuntimeId: () => string | null | undefined
 
   override onRequest(handler: ServerRequestHandler): () => void {
     this.promptHandlers.add(handler)
@@ -706,6 +707,11 @@ export class HermesGateway extends JsonRpcGatewayClient {
   // A resume of a stored transcript segment attaches its logical owner under another id; requests
   // naming the segment go to that owner (the id the subscription is keyed by).
   private resumedAs = new Map<string, string>()
+
+  /** The runtime currently focused on screen, supplied by the renderer's focus owner. */
+  protected override replayFirst(): string | undefined {
+    return this.focusedRuntimeId() || undefined
+  }
 
   protected override resolveHelloReplayProfile(
     sessionId: string,
@@ -1386,11 +1392,13 @@ export class HermesGateway extends JsonRpcGatewayClient {
   constructor({
     dialTarget = () => null,
     closeLogTarget = dialTarget,
+    focusedRuntimeId = () => null,
     role = 'primary',
     ...options
   }: Pick<GatewayClientOptions, 'workingSessionCount'> & {
     closeLogTarget?: () => GatewayDialTarget | null
     dialTarget?: () => GatewayDialTarget | null
+    focusedRuntimeId?: () => string | null | undefined
     role?: GatewaySocketRole
   } = {}) {
     super({
@@ -1444,6 +1452,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
     this.dialTarget = dialTarget
     this.closeLogTarget = closeLogTarget
     this.role = role
+    this.focusedRuntimeId = focusedRuntimeId
     registerDeviceDeclarer(this)
     this.onEvent(event => {
       if (!this.canonical) {
