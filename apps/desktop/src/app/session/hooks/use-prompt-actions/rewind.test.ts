@@ -552,6 +552,18 @@ describe('failed-turn-aware ordinal space', () => {
     ).toThrow(/changed in the conversation/)
   })
 
+  it('planRestore includes attachment refs in the durable-row content key', () => {
+    const messages: ChatMessage[] = [{ ...user('replacement'), attachmentRefs: ['@file:report.txt'] }]
+
+    const plan = planRestore(messages, 'gone', {
+      attachmentRefs: ['@file:report.txt'],
+      text: 'text replacement',
+      userOrdinal: 0
+    })
+
+    expect(plan.sourceText).toBe('@file:report.txt\n\ntext replacement')
+  })
+
   it('rebindSurvivorRowIds skips failed turns — they hold no survivor slot', () => {
     // A prompt that never reached the gateway has no stored row, so no row id.
     const messages: ChatMessage[] = [user('u0', undefined), failedAssistant('a0'), user('u1', 3), assistant('a1', 4)]

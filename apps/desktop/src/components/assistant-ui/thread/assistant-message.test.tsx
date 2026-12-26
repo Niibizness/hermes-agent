@@ -313,7 +313,10 @@ describe('merged hover timestamps and touch actions', () => {
     } else {
       expect(await screen.findByRole('dialog')).toBeTruthy()
       fireEvent.click(screen.getByRole('button', { name: en.assistant.thread.restoreConfirm }))
-      expect(onRestoreToMessage).toHaveBeenCalledWith('user-1', expect.objectContaining({ text: 'question one' }))
+      expect(onRestoreToMessage).toHaveBeenCalledWith(
+        'user-1',
+        expect.objectContaining({ attachmentRefs: [], text: 'question one' })
+      )
       expect(onCancel).not.toHaveBeenCalled()
     }
   })

@@ -1079,7 +1079,7 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
       ? { restoredMessage: { ...source, id: `user-${submissionId}`, submissionId }, submissionId }
       : {}),
     sourceIndex,
-    sourceText: sourceText || text,
+    sourceText: retryWireText(sourceText, source.attachmentRefs, false),
     text,
     truncateOrdinal: isFailedTurn ? undefined : truncateOrdinal,
     truncateMessageId: isFailedTurn ? undefined : source.id,
