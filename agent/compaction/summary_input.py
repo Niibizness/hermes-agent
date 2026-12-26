@@ -28,7 +28,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, cast
 
-from agent.compaction.compression_marker import _elision_marker, elide_middle
+from agent.compaction.stubs import _elision_marker, elide_middle
 from agent.compaction.context_compressor_handoff import is_before_summary
 from agent.compaction.conversation_compression_scaffolding import is_user_role_scaffolding
 from agent.compaction.summary import BEFORE_SUMMARY_RULE
