@@ -43,6 +43,11 @@ def _dedupe_append(items: list[str], value: str, *, limit: int) -> None:
         items.append(value)
 
 
+def _last_index_with_role(messages: list[dict[str, Any]], role: str) -> int:
+    """Index of the newest dict message with ``role``, or -1."""
+    return max((i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == role), default=-1)
+
+
 def _tc_get(obj: Any, key: str, default: Any = "") -> Any:
     """Field of a dict- or object-shaped tool call (or its ``function`` sub-object)."""
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
@@ -177,11 +182,6 @@ def _estimate_msg_budget_tokens(msg: dict, charge_stale_thinking: bool = True) -
     if not (msg.get("reasoning") or msg.get("reasoning_content")):
         tokens += _reasoning_details_text_chars(msg.get("reasoning_details")) // _CHARS_PER_TOKEN
     return tokens
-
-
-def _last_index_with_role(messages: list[dict[str, Any]], role: str) -> int:
-    """Index of the newest dict message with ``role``, or -1."""
-    return max((i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == role), default=-1)
 
 
 def _last_assistant_index(messages: list[dict[str, Any]]) -> int:

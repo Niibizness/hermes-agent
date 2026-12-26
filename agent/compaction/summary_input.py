@@ -29,8 +29,9 @@ import time
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, cast
 
 from agent.compaction.compression_marker import _elision_marker, elide_middle
-from agent.compaction.context_compressor_prompt_rules import BEFORE_SUMMARY_RULE, is_before_summary
+from agent.compaction.context_compressor_handoff import is_before_summary
 from agent.compaction.conversation_compression_scaffolding import is_user_role_scaffolding
+from agent.compaction.summary import BEFORE_SUMMARY_RULE
 from agent.model_metadata import estimate_messages_tokens_rough
 from persistence.workers.vocabulary import FALLBACK_PROBE_AT_MODEL_CONFIG_KEY
 
@@ -197,7 +198,7 @@ class SummaryInputSamplingMixin:
         """
         compressor = cast("ContextCompressor", self)
         records = compressor._serialize_records_for_summary(turns)
-        lean = compressor.tail_mode == "lean"
+        lean = getattr(compressor, "tail_mode", "lean") == "lean"
         language = compressor._summary_language_anchor(turns) if has_user else ""
         chronology = "\n\n" + BEFORE_SUMMARY_RULE if any(map(is_before_summary, turns)) else ""
         limit = compressor._SUMMARY_INPUT_MAX_CHARS
