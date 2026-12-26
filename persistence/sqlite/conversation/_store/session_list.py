@@ -15,7 +15,8 @@ def project_compression_tips(
     for stable ordering), one batched query. ``_lineage_ids`` carries every chain id (a tile may
     hold a MIDDLE segment's id)."""
     chains = compression_chains(db, [s["id"] for s in sessions if s.get("end_reason") == "compression"])
-    chain_by_root = {root: chain for root, chain in chains.items() if chain[-1] != root}
+    # Only roots whose tip differs from themselves.
+    chain_by_root = {root: chain for root, chain in chains.items() if chain and chain[-1] != root}
     tip_rows = (
         _get_session_rich_rows_batch(db,
             {chain[-1] for chain in chain_by_root.values()}, compact_rows=compact_rows,
