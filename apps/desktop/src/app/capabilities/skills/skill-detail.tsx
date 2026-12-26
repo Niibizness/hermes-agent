@@ -45,9 +45,11 @@ export function SkillDetail({
   // The FULL skill — frontmatter metadata + complete SKILL.md body — for any
   // provenance, scoped to the Capabilities profile selector. The row list only
   // carries name/description; the pane shows the whole thing.
+  const sourcePath = skill.path
   const contentQuery = useQuery({
-    queryKey: ['skill-content', skill.name, profileScopeKey(profile)],
-    queryFn: () => getSkillContent(skill.name, profile),
+    queryKey: ['skill-content', skill.name, sourcePath ?? null, profileScopeKey(profile)],
+    queryFn: () =>
+      sourcePath !== undefined ? getSkillContent(skill.name, profile, sourcePath) : getSkillContent(skill.name, profile),
     staleTime: 60_000
   })
 
@@ -56,9 +58,11 @@ export function SkillDetail({
   const locked = Boolean(skill.locked)
   const [lockPending, setLockPending] = useState(false)
 
-  const setLocked = (name: string, next: boolean) =>
+  const setLocked = (name: string, next: boolean, path?: string) =>
     queryClient.setQueryData<SkillInfo[]>(skillsQueryKey(profile), current =>
-      current?.map(row => (row.name === name ? { ...row, locked: next } : row))
+      current?.map(row =>
+        row.name === name && (path === undefined || row.path === path) ? { ...row, locked: next } : row
+      )
     )
 
   const toggleLock = async () => {
@@ -70,12 +74,14 @@ export function SkillDetail({
     const next = !locked
     setLockPending(true)
     await queryClient.cancelQueries({ queryKey: skillsQueryKey(profile), exact: true })
-    setLocked(name, next)
+    setLocked(name, next, sourcePath)
 
     try {
-      await setSkillLocked(name, next, profile)
+      await (sourcePath !== undefined
+        ? setSkillLocked(name, next, profile, sourcePath)
+        : setSkillLocked(name, next, profile))
     } catch (err) {
-      setLocked(name, !next)
+      setLocked(name, !next, sourcePath)
       notifyError(err, t.skills.failedToUpdate(name))
     } finally {
       setLockPending(false)

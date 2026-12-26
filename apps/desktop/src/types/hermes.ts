@@ -1310,6 +1310,8 @@ export interface SkillInfo extends Partial<CatalogManagedInstallation> {
   description: string
   enabled: boolean
   name: string
+  /** Catalog folder path from GET /api/skills; disambiguates same-named skills. */
+  path?: string
   /** Total observed activity (use + view + patch). Absent on older backends. */
   usage?: number
   /** 'agent' = learned/local (editable), 'bundled' = ships with Hermes, 'hub' = installed,

@@ -16,11 +16,14 @@ export function getSkills(profile?: ProfileScope): Promise<SkillInfo[]> {
  *  learned — backing the Capabilities detail pane's full-skill view. */
 export function getSkillContent(
   name: string,
-  profile?: ProfileScope
+  profile?: ProfileScope,
+  path?: string
 ): Promise<{ content: string; name: string; path: string }> {
+  const pathParam = path !== undefined ? `&path=${encodeURIComponent(path)}` : ''
+
   return window.hermesDesktop.api<{ content: string; name: string; path: string }>({
     ...capabilityScoped(profile),
-    path: `/api/skills/content?name=${encodeURIComponent(name)}`
+    path: `/api/skills/content?name=${encodeURIComponent(name)}${pathParam}`
   })
 }
 
@@ -41,13 +44,14 @@ export function setSkillEnabled(
 export function setSkillLocked(
   name: string,
   locked: boolean,
-  profile?: ProfileScope
+  profile?: ProfileScope,
+  path?: string
 ): Promise<{ ok: boolean; name: string; locked: boolean }> {
   return window.hermesDesktop.api<{ ok: boolean; name: string; locked: boolean }>({
     ...capabilityScoped(profile),
     path: '/api/skills/lock',
     method: 'PUT',
-    body: { name, locked }
+    body: { name, locked, ...(path !== undefined ? { path } : {}) }
   })
 }
 
