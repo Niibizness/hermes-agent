@@ -547,7 +547,10 @@ def record_response_usage(
         # The provider just priced this request exactly: if the delta since the previous anchor
         # introduced images, the residual is their real per-image cost (learned before re-anchoring).
         calibrate_from_usage(agent, messages, context_prompt)
-        _new_anchor = capture_usage_anchor(context_prompt, aggregator_usage.output_tokens, messages)
+        _new_anchor = capture_usage_anchor(
+            context_prompt, aggregator_usage.output_tokens, messages,
+            previous=agent._usage_anchor,
+        )
         if _new_anchor is not None:
             set_usage_anchor(agent, _new_anchor, turn_base=api_call_count == 1)
             agent._current_response_anchor = _new_anchor
