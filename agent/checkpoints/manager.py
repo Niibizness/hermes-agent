@@ -84,6 +84,7 @@ _STORE_DIRNAME = "store"
 _REFS_PREFIX = "refs/hermes"
 # Commit-body line carrying a snapshot's exact take time (listings read only the subject).
 TAKEN_AT_TRAILER = "Hermes-Taken-At"
+OVERSIZE_PATHS_TRAILER = "Hermes-Oversize-Paths"
 _INDEXES_DIRNAME = "indexes"
 _PROJECTS_DIRNAME = "projects"
 _LEDGERS_DIRNAME = "ledgers"
@@ -1486,6 +1487,7 @@ class CheckpointManager:
         if restore_paths is not None:
             # Split into files present in the checkpoint (checkout) and
             # Hermes-created files absent from it (delete to restore state).
+            excluded_at_checkpoint = self._checkpoint_oversize_paths(store, abs_dir, commit_hash)
             checkout_targets: list[str] = []
             delete_targets: list[str] = []
             for rel in restore_paths:
@@ -1495,15 +1497,11 @@ class CheckpointManager:
                 )
                 if ok_in_commit:
                     checkout_targets.append(rel)
-                elif self._exceeds_size_cap(Path(abs_dir) / rel):
-                    # Absent from the checkpoint because ``max_file_size_mb``
-                    # kept it out (_drop_oversize_from_index), not because
-                    # Hermes created it. Deleting it would not restore a prior
-                    # state — no checkpoint holds one — it would destroy the
-                    # only copy. The ledger records a content hash, not whether
-                    # a write created or modified the file, so an oversize path
-                    # cannot be proven agent-created; leaving it costs a stale
-                    # file, deleting it costs the file.
+                elif rel in excluded_at_checkpoint or self._exceeds_size_cap(Path(abs_dir) / rel):
+                    # Absent because max_file_size_mb kept it out, not because Hermes created it.
+                    # The checkpoint records paths excluded at take time; current size is the
+                    # fallback for older checkpoints. Deleting would destroy the only copy — the
+                    # ledger has a hash, not creation proof, so keep it.
                     kept_oversize.append(rel)
                 else:
                     delete_targets.append(rel)
@@ -1661,7 +1659,8 @@ class CheckpointManager:
         if clean is None:
             logger.debug("Checkpoint could not drop newly excluded paths from the index")
             return False
-        ok, err, oversize = self._stage_with_oversize_preflight(store, working_dir, index_file)
+        ok, err, oversize, excluded_oversize = self._stage_with_oversize_preflight(
+            store, working_dir, index_file)
         if not ok:
             logger.debug("Checkpoint git-add failed: %s", err)
             return False
@@ -1672,7 +1671,7 @@ class CheckpointManager:
             logger.debug("Checkpoint oversize index cleanup failed")
             return False
 
-        changes = self._staged_changes(store, working_dir, index_file, ref_commit)
+        changes, late_oversize = self._staged_changes(store, working_dir, index_file, ref_commit)
         if changes is None:
             logger.debug("Checkpoint could not list staged changes in %s", working_dir)
             return False
@@ -1706,8 +1705,14 @@ class CheckpointManager:
             ) + _uncaptured_note(nested_repos)
 
         # Build commit (parent = current ref tip, if any). The body's exact take time lets a whole-tree
-        # /rollback tell a turn after the snapshot from one before it in the same git second.
-        message = f"{reason}\n\n{TAKEN_AT_TRAILER}: {time.time():.6f}"
+        # /rollback tell a turn after the snapshot from one before it in the same git second. The
+        # oversize trailer records paths omitted for size, so safe restore can keep them even if
+        # they later shrink below the cap and no longer look oversize to the on-disk rule.
+        trailers = [f"{TAKEN_AT_TRAILER}: {time.time():.6f}"]
+        excluded_paths = sorted(set(excluded_oversize) | set(late_oversize))
+        if excluded_paths:
+            trailers.append(f"{OVERSIZE_PATHS_TRAILER}: {json.dumps(excluded_paths, ensure_ascii=True, separators=(',', ':'))}")
+        message = f"{reason}\n\n" + "\n".join(trailers)
         commit_args = ["commit-tree", tree_sha, "-m", message, "--no-gpg-sign"]
         if has_ref:
             commit_args = ["commit-tree", tree_sha, "-p", ref_commit, "-m", message, "--no-gpg-sign"]
@@ -1740,14 +1745,14 @@ class CheckpointManager:
 
     def _staged_changes(
         self, store: Path, working_dir: str, index_file: Path, ref_commit: Optional[str],
-    ) -> Optional[str]:
+    ) -> tuple[Optional[str], list[str]]:
         """What the staged index would commit, after dropping files that grew past the cap during add.
 
         With a ref: ``diff-index --name-status -z`` against it (not HEAD — HEAD names a branch a
         bare store lacks, so every path would read as new). Without one: ``ls-files --cached -z``.
         Only those changed paths are stat'd on disk — the size safe restore will judge them by —
-        so a normal warm take spawns nothing extra. Returns ``""`` when nothing is left to
-        commit and None when a listing failed: an unchecked tree must not be committed.
+        so a normal warm take spawns nothing extra. Returns ``("", [])`` when nothing is left to
+        commit and ``(None, [])`` when a listing failed: an unchecked tree must not be committed.
         """
         if ref_commit is None:
             args = ["ls-files", "--cached", "-z"]
@@ -1755,7 +1760,7 @@ class CheckpointManager:
             args = ["diff-index", "--cached", "--no-renames", "--name-status", "-z", ref_commit]
         ok, listing, _ = _run_git(args, store, working_dir, index_file=index_file)
         if not ok:
-            return None
+            return None, []
         if ref_commit is None:
             paths = [p for p in listing.split("\x00") if p]
         else:
@@ -1763,14 +1768,14 @@ class CheckpointManager:
             paths = [p for status, p in zip(fields[0::2], fields[1::2]) if status != "D"]
         late = self._still_oversize(working_dir, paths)
         if not late:
-            return listing
+            return listing, []
         if not self._drop_oversize_from_index(store, working_dir, index_file, late):
-            return None
+            return None, []
         if ref_commit is None:
             dropped = set(late)
-            return "\x00".join(p for p in paths if p not in dropped)
+            return "\x00".join(p for p in paths if p not in dropped), late
         ok, listing, _ = _run_git(args, store, working_dir, index_file=index_file)
-        return listing if ok else None
+        return (listing if ok else None), late
 
     def _still_oversize(self, working_dir: str, paths: list[str]) -> list[str]:
         """The subset of ``paths`` over ``max_file_size_mb`` on disk right now."""
@@ -1800,6 +1805,27 @@ class CheckpointManager:
         )
         return ok
 
+    def _checkpoint_oversize_paths(
+        self, store: Path, working_dir: str, commit_hash: str,
+    ) -> set[str]:
+        """Paths left out of *commit_hash* for exceeding the size cap at take time."""
+        ok, commit_message, _ = _run_git(
+            ["log", "--format=%B", "-1", commit_hash], store, working_dir,
+        )
+        if not ok:
+            return set()
+        prefix = f"{OVERSIZE_PATHS_TRAILER}: "
+        for line in commit_message.splitlines():
+            if not line.startswith(prefix):
+                continue
+            try:
+                raw = json.loads(line[len(prefix):])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(raw, list):
+                return {path for path in raw if isinstance(path, str)}
+        return set()
+
     def _exceeds_size_cap(self, path: Path) -> bool:
         """Whether *path* is larger than ``max_file_size_mb``.
 
@@ -1813,20 +1839,23 @@ class CheckpointManager:
 
     def _stage_with_oversize_preflight(
         self, store: Path, working_dir: str, index_file: Path,
-    ) -> tuple[bool, str, list[str]]:
+    ) -> tuple[bool, str, list[str], list[str]]:
         """Stage the worktree without opening files already over the size cap.
 
-        Also returns the tracked paths left out for size: ``add -A`` keeps their old
-        entries, which the caller drops once a re-stat shows they are still over the cap.
+        Also returns (tracked paths left out for size, all paths over the cap at preflight):
+        ``add -A`` keeps the tracked entries, which the caller drops once a re-stat shows they
+        are still over the cap, and the full list is recorded on the checkpoint for safe restore.
         """
         add_args = _stage_all_args(store.parent, working_dir)
         oversize_pathspec: Optional[Path] = None
         tracked_oversize: list[str] = []
+        all_oversize: list[str] = []
         if self.max_file_size_mb > 0:
             listed = self._oversize_paths_for_staging(store, working_dir, index_file)
             if listed is None:
-                return False, "oversize preflight failed", []
+                return False, "oversize preflight failed", [], []
             oversize, tracked_oversize = listed
+            all_oversize = oversize
             if oversize:
                 # git refuses command-line pathspecs beside --pathspec-from-file, so the
                 # store self-exclusion rides in the same file.
@@ -1842,7 +1871,7 @@ class CheckpointManager:
                 add_args, store, working_dir,
                 timeout=_GIT_TIMEOUT * 2, index_file=index_file,
             )
-            return ok, err, tracked_oversize
+            return ok, err, tracked_oversize, all_oversize
         finally:
             if oversize_pathspec is not None:
                 _unlink_quiet(oversize_pathspec)

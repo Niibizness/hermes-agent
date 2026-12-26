@@ -480,6 +480,25 @@ class TestSafeRestore:
         assert corpus.read_bytes().startswith(b"agent appended")
         assert "corpus.jsonl" in result.get("skipped_oversize", [])
 
+    def test_safe_restore_keeps_a_capped_file_that_later_shrank_below_the_cap(
+        self, work_dir, checkpoint_base, monkeypatch,
+    ):
+        """The checkpoint excludes the file for size, not because Hermes created it."""
+        m = self._capped_mgr(checkpoint_base, monkeypatch)
+        corpus = work_dir / "corpus.jsonl"
+        corpus.write_bytes(b"original\n" + b"x" * (2 * 1024 * 1024))
+        base = self._checkpoint(m, work_dir)
+
+        corpus.write_bytes(b"agent replaced it with a small version\n")
+        m.record_agent_write(str(corpus))
+
+        result = m.restore(str(work_dir), base, safe=True)
+
+        assert result["success"] is True
+        assert corpus.exists(), "safe restore deleted a capped file after it shrank"
+        assert corpus.read_bytes() == b"agent replaced it with a small version\n"
+        assert "corpus.jsonl" in result.get("skipped_oversize", [])
+
     def test_safe_restore_still_reverts_a_file_that_grew_past_the_cap(
         self, work_dir, checkpoint_base, monkeypatch,
     ):
