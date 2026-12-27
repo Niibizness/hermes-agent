@@ -54,11 +54,13 @@ from agent.compaction._feasibility import (
     _aux_inherits_main_route, _configured_compression_context_length, _configured_custom_providers,
     check_compression_model_feasibility, lazy_compression_feasibility_check, lift_structural_backoff, replay_compression_warning,
 )
-from agent.compaction.conversation_compression_anchors import (
+from agent.compaction.transcript_anchors import (
     conversation_history_after_compression, _is_real_user_message, _compressed_has_busy_steer, _replace_message_content,
     _PRUNED_SKILL_RELOAD_NOTICE_HEADER, _pruned_skill_reload_notice, _merge_anchor_into_user_message,
     _insert_real_user_anchor, _ensure_compressed_has_user_turn, _stamp_scoped_twins,
+    _ensure_compressed_keeps_last_assistant_reply,
 )
+from agent.compaction.context_accounting import set_usage_anchor
 from agent.compaction.conversation_compression_fence import CompressionCommitFence
 from agent.compaction.conversation_compression_lease import (
     _CompressionActivityHeartbeat,
@@ -83,7 +85,6 @@ from agent.model_metadata import estimate_messages_tokens_rough, estimate_reques
 from agent.prompt_refresh import refresh_if_seeded
 from agent.system_prompt import RequestState
 from agent.session_activity import ActivityProvenance, compaction_persists_session_activity, normalize_activity_provenance
-from agent.compaction.usage_anchor import set_usage_anchor
 from process_identity import holder_namespace_token
 from agent.compaction.conversation_compression_watermark import held_history_predates_commit, held_watermark
 from agent.compaction.conversation_compression_store import (
@@ -1574,8 +1575,6 @@ def compress_context(
         # next render drops it from the surface (#118900). It runs FIRST: the
         # todo fold rewrites the trailing user row, and both later passes place themselves around the tail, so the
         # reply has to be back in its chronological slot before they look.
-        from agent.compaction.conversation_compression_reply_anchor import _ensure_compressed_keeps_last_assistant_reply
-
         # `/compress here N` hands only the HEAD in as `messages` and carries the kept tail
         # separately: the head's last assistant is an OLD reply the user explicitly asked to
         # fold, not the just-delivered one (which lives in the verbatim tail), so the guard

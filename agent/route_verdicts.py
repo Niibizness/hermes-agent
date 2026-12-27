@@ -16,7 +16,7 @@ import copy
 from typing import Any
 
 from agent.turn_retry_state import RouteAttemptTally
-from agent.compaction.usage_anchor import set_usage_anchor
+from agent.compaction.context_accounting import set_usage_anchor
 
 ROUTE_REJECTION_FIELDS = (
     "_reasoning_disable_rejected", "_reasoning_floor_required", "_reasoning_effort_rejected",
