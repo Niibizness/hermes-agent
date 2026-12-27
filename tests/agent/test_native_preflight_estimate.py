@@ -4,14 +4,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from agent.codex_responses_adapter import estimate_native_responses_preflight_tokens
+from agent.compaction.context_accounting import capture_usage_anchor
 from agent.compaction.context_breakdown import compute_session_context_breakdown
+from agent.compaction.turn.preflight_flow import TurnCompactionGuard, compress_after_tool_results
 from agent.model_metadata import estimate_request_tokens_rough
 from agent.turn_context import _preflight_request_tokens
 
 
 def _paused_compaction_guard():
-    from agent.compaction.turn_compaction_guard import TurnCompactionGuard
-
     guard = TurnCompactionGuard()
     guard.paused = True
     return guard
@@ -68,26 +68,24 @@ def _history_with_checkpoint():
 
 
 def test_post_tool_generic_pressure_counts_system_and_tools_once(monkeypatch):
-    from agent.compaction.turn_preflight import compress_after_tool_results
-
     observed = []
     compressor = SimpleNamespace(last_prompt_tokens=0, should_compress=lambda n: observed.append(n))
     agent = _codex_agent(api_mode="chat_completions", context_compressor=compressor,
                          tools=[{"type": "function", "function": {"name": "lookup", "description": "tool" * 50}}])
-    monkeypatch.setattr("agent.compaction.turn_preflight.ensure_compression_feasibility_checked", lambda *_: None)
+    monkeypatch.setattr("agent.compaction._feasibility.ensure_compression_feasibility_checked", lambda *_: None)
     messages = [{"role": "user", "content": "ask"}, {"role": "tool", "content": "result"}]
     system = "system prompt " * 200
     compress_after_tool_results(
         agent, messages=messages, active_system_prompt=system, system_message=None, user_message="ask",
         conversation_history=[], compression_attempts=0, max_compression_attempts=1,
         effective_task_id=None, final_response=None, turn_exit_reason=None, current_turn_user_idx=0,
-    turn_compaction_guard=_paused_compaction_guard())
+        turn_compaction_guard=_paused_compaction_guard(),
+    )
     assert observed == [estimate_request_tokens_rough(messages, system_prompt=system, tools=agent.tools)]
 
 
 def test_usage_anchor_skips_native_history_conversion(monkeypatch):
     from agent.turn_request_assembly import assemble_api_request
-    from agent.usage_anchor import capture_usage_anchor
 
     messages = [{"role": "user", "content": "ask"}]
     agent = _codex_agent(
