@@ -11,6 +11,7 @@ from pathlib import Path
 import sqlite3
 import time
 import uuid
+import weakref
 
 from gateway.config import Platform
 from gateway.session_contract import (
@@ -215,6 +216,18 @@ def _retire_sibling(old):
     task.add_done_callback(_log_abandoned_teardown)
 
 
+_SPANNING: "weakref.WeakSet[AuthorityConnection]" = weakref.WeakSet()  # connections that reached a sibling profile
+
+
+def release_siblings_of(authority):
+    """*authority* retired: a socket that stays open for days must not keep it (and its store) until it closes."""
+    for connection in list(_SPANNING):
+        sibling = connection._siblings.get(authority.profile_id)
+        if sibling is not None and sibling.authority is authority:
+            del connection._siblings[authority.profile_id]
+            _retire_sibling(sibling)
+
+
 def _stopping(runner):
     # Draining resets after teardown, but the runner is no longer running.
     return (getattr(runner, '_turn_warmup_cancelled', False) or getattr(runner, '_draining', False)
@@ -322,6 +335,10 @@ class AuthorityConnection:
         self.handed_back = set()  # sessions this live client detached without closing (the TUI's switcher)
         self._identity, self._operator, self._siblings = identity, operator, {}
         authority.events[self.actor.transport_id] = transport
+        # Here, not where the socket's code is imported: this module is as old as mem_trim in a gateway that is
+        # still running from before an update, and tui_gateway.ws is not.
+        from hermes_cli.mem_trim import freeze_client_code
+        freeze_client_code()
 
     @property
     def host_scoped(self):
@@ -368,6 +385,7 @@ class AuthorityConnection:
                     identity = dict(self._identity, profile_id=sibling.profile_id, instance_id=sibling.instance_id)
                     connection = AuthorityConnection(sibling, self.transport, identity, operator=self._operator)
                     self._siblings[sibling.profile_id] = connection
+                    _SPANNING.add(self)
                     if previous is not None:
                         _retire_sibling(previous)
                 return connection
