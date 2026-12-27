@@ -67,7 +67,8 @@ from agent.compaction.stubs import (
     fallback_tool_action,
     unfinished_outcome,
 )
-from agent.compaction.conversation_compression_scaffolding import is_user_role_scaffolding
+from agent.compaction._scaffolding import is_user_role_scaffolding
+from agent.compaction.summary_input import BEFORE_SUMMARY_RULE, TYPED_TURNS_POINTER, typed_summary_messages
 from agent.error_classifier import ClassifiedError, FailoverReason, classify_api_error
 from agent.message_metadata import data_use_requirement, typed_ask_text
 from agent.model_metadata import estimate_messages_tokens_rough
@@ -124,12 +125,6 @@ def _today_for_prompt() -> str:
         return _hermes_now().strftime("%Y-%m-%d")
     except Exception:  # pragma: no cover - clock resolution is best-effort
         return ""
-
-
-BEFORE_SUMMARY_RULE = (
-    f"{BEFORE_SUMMARY_LABEL} applies only to the marked record, never to subsequent unmarked turns. "
-    "That record predates the previous summary. Keep what still holds, but where it conflicts with the previous summary or a later turn, it loses."
-)
 
 
 def label_records_before_summary(turns: Sequence[dict[str, Any]], records: Sequence[str]) -> list[str]:

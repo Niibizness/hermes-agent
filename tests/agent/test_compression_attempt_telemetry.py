@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import pytest
 
-from agent.compaction.turn_compaction_guard import TurnCompactionGuard
-from agent.compaction.turn_preflight import compress_after_tool_results, run_preflight_compression
+from agent.compaction.turn.compaction_guard import TurnCompactionGuard
+from agent.compaction.turn.preflight import compress_after_tool_results, run_preflight_compression
 from agent.conversation_compression import _emit_aborted_attempt_telemetry, compress_context
 from agent.context_compressor import ContextCompressor
 from tests.fakes.fake_llm_provider import Text
