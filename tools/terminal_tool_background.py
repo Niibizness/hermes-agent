@@ -8,6 +8,7 @@ monkeypatch points authoritative.
 import json
 import logging
 import sys
+from functools import partial
 from typing import Any, List, Optional
 
 from tools.user_device.routes import current_call
@@ -320,6 +321,9 @@ def yield_to_background_handler(
         return {
             "output": output_so_far, "returncode": None, "yielded_session_id": session.id, "pid": session.pid,
         }
+    # Hides *output_so_far*: its cuts are cleared of secrets while their other side is still known.
+    from agent.redact import redact_terminal_output  # health: allow PLC0415 -- as on main: not loaded with this module
+    setattr(_handler, "hide", partial(redact_terminal_output, command=command))  # noqa: B010 -- a function attribute
     return _handler
 
 
