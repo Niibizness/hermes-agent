@@ -637,8 +637,9 @@ export function reasoningGroupSnippet(
   live: boolean,
   preview: ReturnType<typeof createReasoningPreview>
 ) {
+  // Only null hides the disclosure. A readable body can lose all its text when
+  // markdown markers are stripped from the preview.
   let fallback: string | null = null
-
   const first = Math.max(0, start)
 
   for (let i = live ? end : first; i >= first && i <= end; i += live ? -1 : 1) {

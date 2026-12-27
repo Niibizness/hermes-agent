@@ -128,3 +128,44 @@ it('segments only a small window of a long line', () => {
   expect(Math.max(...segment.mock.calls.map(([input]) => String(input).length))).toBeLessThanOrEqual(200)
   segment.mockRestore()
 })
+
+// Every mounted group's selectors run on every thread store update. In a long chat scrolled back to
+// its start that is hundreds of groups, so an update that changed none of their text must not clean
+// and clip it again.
+it('reuses the group preview until the text or live state changes', () => {
+  const segment = vi.spyOn(Intl.Segmenter.prototype, 'segment')
+  const preview = createReasoningPreview()
+  const read = (text: string, live: boolean) =>
+    reasoningGroupSnippet([{ type: 'tool-call' }, { text, type: 'reasoning' }], 0, 1, live, preview)
+
+  try {
+    const first = read(words(0, 90), false)
+    const made = segment.mock.calls.length
+    expect(made).toBeGreaterThan(0)
+
+    // The runtime hands out new part objects for unchanged text.
+    for (let update = 0; update < 50; update++) {
+      expect(read(words(0, 90), false)).toBe(first)
+    }
+
+    expect(segment.mock.calls.length).toBe(made)
+    expect(read(words(0, 90), true)).toMatch(/word89$/)
+    expect(read(words(0, 120), true)).toMatch(/word119$/)
+  } finally {
+    segment.mockRestore()
+  }
+})
+
+it.each([true, false])('hides groups with no readable reasoning in range (live=%s)', live => {
+  const preview = createReasoningPreview()
+  const parts = [
+    { type: 'tool-call' },
+    { type: 'reasoning', text: '<think></think>' },
+    { type: 'reasoning', text: '\u200b' },
+    { type: 'reasoning', text: 'First token' }
+  ]
+
+  expect(reasoningGroupSnippet(parts, 0, 0, live, preview)).toBeNull()
+  expect(reasoningGroupSnippet(parts, 0, 2, live, preview)).toBeNull()
+  expect(reasoningGroupSnippet(parts, 0, 3, live, preview)).toBe('First token')
+})
