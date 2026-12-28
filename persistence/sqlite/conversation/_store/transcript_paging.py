@@ -30,7 +30,9 @@ from persistence.sqlite.conversation._store.stored_reads import (
     _transcript_durable_firsts,
 )
 from persistence.sqlite.conversation._store.tool_preview import (
+    NOT_PLAIN_TOOL_OUTPUT_SQL,
     fetch_rows_by_ids_with_preview,
+    is_plain_tool_output,
     read_plain_rows_with_preview,
 )
 
@@ -78,8 +80,9 @@ def _read_lineage_page(
     with_pagination: bool,
     tool_preview_chars: Optional[int],
     extra_whole_tool_names: frozenset[str],
+    omit_tool_outputs: bool,
 ) -> tuple[list[Any], bool, Optional[TranscriptCursor]]:
-    tail_page = read_lineage_tail_page(
+    tail_page = None if omit_tool_outputs else read_lineage_tail_page(
         holder, conn, session_ids, display=display, active_clause=active_clause,
         limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
     )
@@ -90,8 +93,11 @@ def _read_lineage_page(
         fetched = read_identities(holder, conn, session_ids, display=display, active_clause=active_clause)
         first_ids, sort_positions = {}, {}
         deduped = _dedupe_display_generations(
-            holder, fetched, drop_removed=display, projected=True, first_ids=first_ids, sort_positions=sort_positions,
+            holder, fetched, drop_removed=display, drop_model_only=display,
+            projected=True, first_ids=first_ids, sort_positions=sort_positions,
         )
+        if omit_tool_outputs:
+            deduped = [row for row in deduped if not is_plain_tool_output(row)]
         selected, has_more = slice_lineage_rows(
             deduped, first_ids, sort_positions,
             limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
@@ -128,6 +134,7 @@ def _read_indexed_display_page(
     with_pagination: bool,
     tool_preview_chars: Optional[int],
     extra_whole_tool_names: frozenset[str],
+    omit_tool_outputs: bool,
 ) -> tuple[list[Any], bool, Optional[TranscriptCursor]]:
     want_more = with_pagination and limit is not None and limit >= 0 and offset >= 0
     probe_limit = (limit + 1) if (want_more and limit is not None) else limit
@@ -140,6 +147,7 @@ def _read_indexed_display_page(
         raw = _display_rows_from_conn(
             conn, session_id, limit=probe_limit, offset=offset, latest=latest, after=after_slot,
             tool_preview_chars=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names,
+            omit_tool_outputs=omit_tool_outputs,
         )
         has_more = want_more and limit is not None and len(raw) > limit
         selected = (raw[-limit:] if latest else raw[:limit]) if (has_more and limit is not None) else raw
@@ -172,7 +180,10 @@ def _read_plain_page(
     with_pagination: bool,
     tool_preview_chars: Optional[int],
     extra_whole_tool_names: frozenset[str],
+    omit_tool_outputs: bool,
 ) -> tuple[list[Any], bool, Optional[TranscriptCursor]]:
+    if omit_tool_outputs:
+        active_clause += NOT_PLAIN_TOOL_OUTPUT_SQL
     before_id = None if before_cursor is None else int(before_cursor.durable_id)
     want_more = with_pagination and limit is not None and limit >= 0 and offset >= 0
     probe_limit = (limit + 1) if (want_more and limit is not None) else limit
@@ -226,6 +237,7 @@ def get_messages_page(
     lineage_owner: Optional[str] = None,
     tool_preview_chars: Optional[int] = None,
     extra_whole_tool_names: frozenset[str] = frozenset(),
+    omit_tool_outputs: bool = False,
     with_pagination: bool = True,
 ) -> tuple[list[dict[str, Any]], bool, Optional[TranscriptCursor]]:
     """Read one page of messages with optional ``has_more`` and backward ``next_cursor``."""
@@ -257,12 +269,14 @@ def get_messages_page(
             active_clause=active_clause, limit=limit, offset=offset, latest=latest,
             before_cursor=before_cursor, with_pagination=with_pagination,
             tool_preview_chars=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names,
+            omit_tool_outputs=omit_tool_outputs,
         ))
     elif include_compacted and not include_inactive and _ensure_display_order(holder, session_id):
         rows, has_more, next_cursor = _read_indexed_display_page(
             holder, session_id, limit=limit, offset=offset, latest=latest,
             before_cursor=before_cursor, with_pagination=with_pagination,
             tool_preview_chars=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names,
+            omit_tool_outputs=omit_tool_outputs,
         )
     elif include_compacted:
         legacy_key = None if before_cursor is None else (before_cursor.position, int(before_cursor.durable_id))
@@ -270,6 +284,7 @@ def get_messages_page(
             holder, session_id, active_clause=active_clause, limit=limit, offset=offset,
             latest=latest, before_cursor=legacy_key, tool_preview_chars=tool_preview_chars,
             extra_whole_tool_names=extra_whole_tool_names,
+            omit_tool_outputs=omit_tool_outputs,
         )
         if not with_pagination:
             has_more, next_cursor = False, None
@@ -286,6 +301,7 @@ def get_messages_page(
             limit=limit, offset=offset, latest=latest, after_id=after_id,
             before_cursor=before_cursor, with_pagination=with_pagination,
             tool_preview_chars=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names,
+            omit_tool_outputs=omit_tool_outputs,
         )
     return (
         [_row_to_message_dict(holder, row, warn_context="get_messages", summary_flag=True) for row in rows],
