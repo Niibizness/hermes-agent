@@ -31,6 +31,7 @@ import {
   endCliAttempt,
   isCurrentCliAttempt
 } from '@/store/cli-sign-in-attempt'
+import { otherMachineName } from '@/store/connection-names'
 import {
   $freeTierStatus,
   ackFreeTierNotice,
@@ -51,7 +52,7 @@ import { captureOnboardingScope, type OnboardingScope } from '@/store/onboarding
 import { credentialOwnerKey, credentialScope, type CredentialOwner } from '@/store/credential-scope'
 import { $activeGatewayProfile } from '@/store/profile'
 import { requestRoute } from '@/store/recovery-requests'
-import { setModelPickerOpen } from '@/store/session'
+import { $connection, setModelPickerOpen } from '@/store/session'
 import { $setupGuideOnboarding } from '@/store/shell-policy'
 import type { AppHandoffStatus, OAuthPollResponse, OAuthProvider, OAuthStartResponse } from '@/types/hermes'
 
@@ -789,9 +790,7 @@ export function requestDesktopOnboarding(reason = DEFAULT_ONBOARDING_REASON, own
   // the making, and a credential probe that fires meanwhile would drop the
   // provider picker over it; onboarding hands over to the picker
   // itself when the account fails.
-  afterOnboardingSurfaceClear(() => patch({
-    reason: reason.trim() || DEFAULT_ONBOARDING_REASON, requested: true, targetScope
-  }))
+  afterOnboardingSurfaceClear(() => patch({ reason: reason.trim() || DEFAULT_ONBOARDING_REASON, requested: true, targetScope }))
 }
 
 /** Credential warning delivered passively (session create/activate/resume
@@ -1673,13 +1672,14 @@ export async function recheckExternalSignin(ctx: OnboardingContext) {
   // A `saved_model` card's command saved its own pick (for a discontinued login, another provider):
   // confirm that choice instead of writing this card's provider back as the default (#161244).
   const target: DefaultsSource = provider.completion === 'saved_model' ? SAVED_MODEL : [provider.id]
+  const machine = otherMachineName(ctx.scope?.connectionId || $connection.get()?.connectionId)
   await completeWithModelConfirm(ctx, provider.name, target, reason =>
     setFlow({
       status: 'error',
       provider,
       message:
         reason?.trim() ||
-        `Hermes still cannot reach ${provider.name}. Run \`${provider.cli_command}\` in a terminal first.`
+        `Hermes still cannot reach ${provider.name}. Run \`${provider.cli_command}\` in a terminal${machine ? ` on ${machine}` : ''} first.`
     })
   )
 }
