@@ -1,17 +1,17 @@
 {
   "cli-code.claude": {
     "prefix_bytes": {
-      "combined": 48033,
+      "combined": 47992,
       "skills_index": 2593,
       "system": 14130,
-      "tool_schemas": 33903
+      "tool_schemas": 33862
     },
     "prompt_tokens": {
       "context": 134,
       "stable": 2463,
       "volatile": 918
     },
-    "tool_tokens": 8380,
+    "tool_tokens": 8369,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -39,17 +39,17 @@
   },
   "cli.claude": {
     "prefix_bytes": {
-      "combined": 45031,
+      "combined": 44990,
       "skills_index": 2593,
       "system": 11128,
-      "tool_schemas": 33903
+      "tool_schemas": 33862
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 1852,
       "volatile": 918
     },
-    "tool_tokens": 8380,
+    "tool_tokens": 8369,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -77,17 +77,17 @@
   },
   "cli.gemini": {
     "prefix_bytes": {
-      "combined": 45890,
+      "combined": 45849,
       "skills_index": 2593,
       "system": 11987,
-      "tool_schemas": 33903
+      "tool_schemas": 33862
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 2067,
       "volatile": 916
     },
-    "tool_tokens": 8380,
+    "tool_tokens": 8369,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -115,17 +115,17 @@
   },
   "cli.gpt": {
     "prefix_bytes": {
-      "combined": 45337,
+      "combined": 45296,
       "skills_index": 2593,
       "system": 11113,
-      "tool_schemas": 34224
+      "tool_schemas": 34183
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 1852,
       "volatile": 914
     },
-    "tool_tokens": 8460,
+    "tool_tokens": 8450,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -153,17 +153,17 @@
   },
   "cli.hermes": {
     "prefix_bytes": {
-      "combined": 43420,
+      "combined": 43379,
       "skills_index": 2593,
       "system": 9517,
-      "tool_schemas": 33903
+      "tool_schemas": 33862
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 1449,
       "volatile": 918
     },
-    "tool_tokens": 8380,
+    "tool_tokens": 8369,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -191,17 +191,17 @@
   },
   "cron.claude": {
     "prefix_bytes": {
-      "combined": 41693,
+      "combined": 41652,
       "skills_index": 2593,
       "system": 7790,
-      "tool_schemas": 33903
+      "tool_schemas": 33862
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 1018,
       "volatile": 918
     },
-    "tool_tokens": 8380,
+    "tool_tokens": 8369,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -229,17 +229,17 @@
   },
   "desktop.claude": {
     "prefix_bytes": {
-      "combined": 48846,
+      "combined": 48805,
       "skills_index": 2593,
       "system": 12362,
-      "tool_schemas": 36484
+      "tool_schemas": 36443
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 2159,
       "volatile": 919
     },
-    "tool_tokens": 9035,
+    "tool_tokens": 9025,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -268,17 +268,17 @@
   },
   "discord.claude": {
     "prefix_bytes": {
-      "combined": 45110,
+      "combined": 45069,
       "skills_index": 2593,
       "system": 11207,
-      "tool_schemas": 33903
+      "tool_schemas": 33862
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 1871,
       "volatile": 919
     },
-    "tool_tokens": 8380,
+    "tool_tokens": 8369,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -306,17 +306,17 @@
   },
   "telegram.claude": {
     "prefix_bytes": {
-      "combined": 45455,
+      "combined": 45414,
       "skills_index": 2593,
       "system": 11552,
-      "tool_schemas": 33903
+      "tool_schemas": 33862
     },
     "prompt_tokens": {
       "context": 0,
       "stable": 1958,
       "volatile": 919
     },
-    "tool_tokens": 8380,
+    "tool_tokens": 8369,
     "tools": [
       "browser_cdp",
       "browser_dialog",

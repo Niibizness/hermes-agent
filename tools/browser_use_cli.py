@@ -1234,11 +1234,12 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
 
 
 _HEADER_BASE = (
-    "Drive a browser for JS pages, logins, forms and clicks. Start code with a plain-language # step label "
-    "for the user (one line, max 60 chars). Each call runs fresh Python. print() results. Browser and "
-    "$BH_AGENT_WORKSPACE (result.workspace) persist. agent_helpers.py there auto-imports. "
-    "Batch related steps. For long extractions, append batches to workspace JSON/CSV across calls to survive "
-    "timeouts. Aggregate, deduplicate and verify counts in Python."
+    "Drive a real browser (Browser Use CLI) for JS pages, logins, forms and clicks. Start code with a "
+    "plain-language # UI step label (one line, max 60 chars). Fresh Python with stdlib per call. print() "
+    "results. Browser and $BH_AGENT_WORKSPACE (result.workspace) persist. Functions in agent_helpers.py "
+    "there auto-import. Batch navigate/wait/extract/act in one call. For long or multi-item tasks, append "
+    "batches to workspace JSON/CSV across calls to survive timeouts. Reread, dedupe, count and sort in "
+    "Python. Check totals against the request before answering."
 )
 
 _HEADER_VISION = (
@@ -1247,8 +1248,8 @@ _HEADER_VISION = (
 )
 
 _TEXT_FIRST = (
-    "page_list() to read the page and its controls, click_ref(ref) and fill_ref(ref, text) to act on them, and js() for "
-    "extracting data."
+    "page_info() for state, js() for DOM text, fill_input() for inputs, js(\"document.querySelector('…').click()\") "
+    "for clicks."
 )
 
 # The non-native header states a transport fact (screenshots do not ride back inside THIS
@@ -1273,18 +1274,18 @@ _HEADER_LIGHTPANDA = (
 # Pinned quick-reference for the CLI's pre-imported helpers, replacing the live
 # ``browser-use skill`` fetch (uncontrolled third-party text in every schema: version
 # drift, supply-chain exposure, byte-unstable prompt). A/B benchmarked ~equal.
+# Older transcripts may show page_list(find='') listing visible text and controls in order with control
+# refs valid across calls until navigation or redraw. The removed click_ref(ref) and fill_ref(ref, text)
+# used real input and returned changes to print without relisting. Only advertise live DOM/CDP helpers.
 _HELPERS_DIGEST = (
     "\n\nPre-imported helpers: new_tab(url) for FIRST navigation, goto_url(url) for current tab, "
-    "then wait_for_load(). page_info() shows state. js(expr) returns its value; wrap function "
-    "bodies as js('(() => {...})()'). page_list(find='') lists the page's visible text and "
-    "controls, each with a ref; click_ref(ref) and fill_ref(ref, text) act with real input and "
-    "return what changed — print that instead of listing again; refs last across calls until the "
-    "page navigates or redraws the control. fill_input(selector, text), click_at_xy(x, y) in "
-    "viewport, capture_screenshot() saves and prints path. Raw cdp('Domain.method', **kwargs): "
-    "filter cdp('Accessibility.getFullAXTree')['nodes'] by role/name before printing. Pass "
-    "backendDOMNodeId to cdp('DOM.getBoxModel', backendNodeId=n) for coordinates. "
-    "ensure_real_tab() recovers stale tabs. Never guess credentials. Follow vault guidance if "
-    "present, otherwise stop and ask the user."
+    "then wait_for_load(). page_info() summarizes state. js(expr) returns its value, e.g. js('document.title'). "
+    "A bare arrow stays uncalled. Use js('(() => {...})()'). fill_input(selector, text) types "
+    "by CSS selector. click_at_xy(x, y) clicks viewport coordinates. capture_screenshot() saves and prints "
+    "the path. Raw cdp('Domain.method', **kwargs): filter cdp('Accessibility.getFullAXTree')['nodes'] "
+    "(thousands of nodes) by role/name in Python before printing. Pass a node's backendDOMNodeId to "
+    "cdp('DOM.getBoxModel', backendNodeId=n) for click coordinates. ensure_real_tab() recovers stale/internal "
+    "tabs. Never guess credentials. Follow vault guidance if present, otherwise stop and ask the user."
 )
 
 
