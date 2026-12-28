@@ -55,6 +55,7 @@ const COMPARED_FIELDS = [
   // The inline resend offer and its payload: a refresh that learns or loses it
   // changes whether the notice is actionable.
   'failedTurnRetry',
+  'runtimeFooter',
   'hidden',
   'branchGroupId',
   'interim',
@@ -212,6 +213,7 @@ function mediaClipsDiffer(a: ChatMessage, b: ChatMessage): boolean {
 }
 
 const displayDescriptorsDiffer = (a: ChatMessage, b: ChatMessage) =>
+  a.runtimeFooter !== b.runtimeFooter ||
   mediaClipsDiffer(a, b) ||
   a.scheduledReport?.title !== b.scheduledReport?.title ||
   a.scheduledReport?.body !== b.scheduledReport?.body ||
