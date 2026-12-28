@@ -1825,6 +1825,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     }
     providers: {
       connectAccount: string
+      signInCheckFailed: string
       haveApiKey: string
       intro: string
       connected: string
@@ -3529,7 +3530,10 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       revert: string
       revertAll: string
       revertConfirm: string
+      revertFolderConfirm: string
       revertAllConfirm: string
+      revertAllCount: (count: number, newFolders: number) => string
+      listTruncated: (shown: number, total: number) => string
       staged: string
       noChanges: string
       notRepo: string
