@@ -338,27 +338,36 @@ async function uploadRetryMedia(
     return []
   }
 
-  const destination = captureSubmissionDestination(storedSessionId ?? sessionId, requestGateway)
+  const destination = captureSubmissionDestination(storedSessionId ?? sessionId, requestGateway, undefined, {
+    ambient: true
+  })
+  // This path reads the image from its owner's filesystem before POSTing its
+  // bytes. An unresolved SSH owner must fail here, not read this machine's
+  // copy and upload it to the ambient local backend (HADESK-1362).
+  const resolvedOwner = await destination.assertResolved('image.attach', sessionId)
   const owner =
-    typeof destination.owner === 'object' && destination.owner
+    typeof resolvedOwner === 'object' && resolvedOwner
       ? {
-          connectionId: destination.owner.connectionId || undefined,
-          profile: destination.owner.targetProfile || destination.owner.profile || undefined
+          connectionId: resolvedOwner.connectionId || undefined,
+          profile: resolvedOwner.targetProfile || resolvedOwner.profile || undefined
         }
-      : typeof destination.owner === 'string'
-        ? { profile: destination.owner }
+      : typeof resolvedOwner === 'string'
+        ? { profile: resolvedOwner }
         : undefined
   const attachments: { mime: string; path: string }[] = []
 
   const images = paths.map(path => ({ path, kind: 'image' as const, local: localPaths.has(path) }))
   for (const { path, kind, local } of [...images, ...clips]) {
     const label = path.split(/[\\/]/).pop() || path
-    // Unstaged clips belong to this machine. Let the uploader use its local attach reader.
+    // Read staged paths through the session owner's filesystem. Unstaged images
+    // are local-first, and the uploader can stream unstaged clips from this machine.
     const dataUrl = kind === 'image'
       ? local ? await readDesktopFileDataUrlLocalFirst(path) : await readDesktopFileDataUrl(path, { owner, sessionId })
       : local ? undefined : await readDesktopFileDataUrl(path, { owner, sessionId }, 'media-attach')
     const attachment: ComposerAttachment = { id: `retry-${kind}:${path}`, kind, label, path }
-    const staged = await uploadServerOwnedImage(attachment, destination, path, label, sessionId, kind !== 'image', dataUrl)
+    const staged = await uploadServerOwnedImage(
+      attachment, destination, path, label, sessionId, kind !== 'image', sessionId, dataUrl
+    )
 
     if (!staged.path || !staged.mime) {
       throw new Error(`Could not attach ${label}`)

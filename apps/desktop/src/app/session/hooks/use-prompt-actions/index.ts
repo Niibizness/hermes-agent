@@ -23,7 +23,8 @@ import {
   $composerAttachments,
   type ComposerAttachment,
   createComposerAttachmentOccurrenceId,
-  patchMainComposerAttachmentOccurrence
+  patchMainComposerAttachmentOccurrence,
+  updateComposerAttachment
 } from '@/store/composer'
 import { serverOwnsComposerQueue } from '@/store/composer-queue'
 import { resetSessionBackground } from '@/store/composer-status'
@@ -190,6 +191,10 @@ export async function uploadComposerAttachment(
   attachment: ComposerAttachment,
   opts: {
     backendCwd?: null | string
+    /** True when `requestGateway` is the window's ambient dispatcher, not a
+     *  gateway already pinned to the chat's owner. Only an ambient request is
+     *  re-resolved/failed closed here (see captureSubmissionDestination). */
+    ambientRequestGateway?: boolean
     remote: boolean
     requestGateway: GatewayRequest
     sessionId: string
@@ -204,7 +209,9 @@ export async function uploadComposerAttachment(
 ): Promise<ComposerAttachment> {
   const { backendCwd, remote, storedSessionId, onRecovered, onSessionRecovered, terminalBackend } = opts
 
-  const destination = captureSubmissionDestination(storedSessionId ?? opts.sessionId, opts.requestGateway)
+  const destination = captureSubmissionDestination(storedSessionId ?? opts.sessionId, opts.requestGateway, undefined, {
+    ambient: opts.ambientRequestGateway
+  })
   const requestGateway = destination.requestGateway
 
   const path = attachment.path ?? ''
@@ -231,7 +238,7 @@ export async function uploadComposerAttachment(
   if (attachment.kind === 'image' && serverOwnsComposerQueue(storedSessionId ?? opts.sessionId)) {
     // Pin HTTP to the same owner before the native byte read yields. Images
     // are immutable admission payloads, never legacy agent.pending_images.
-    return await uploadServerOwnedImage(attachment, destination, path, label, opts.sessionId)
+    return await uploadServerOwnedImage(attachment, destination, path, label, opts.sessionId, false, opts.sessionId)
   }
 
   // Read bytes/paths ONCE, outside the retry. Only the session-scoped RPC is
@@ -505,7 +512,8 @@ export function usePromptActions({
 
       const uploadRequest =
         options.requestGateway ??
-        captureSubmissionDestination(storedSessionId ?? sessionId, requestGateway).requestGateway
+        captureSubmissionDestination(storedSessionId ?? sessionId, requestGateway, undefined, { ambient: true })
+          .requestGateway
 
       const backendCwd = $currentCwd.get()
       const terminalBackend = $terminalBackend.get()
@@ -562,7 +570,7 @@ export function usePromptActions({
           })
 
           // Update-only: never resurrect a chip the user removed mid-upload.
-          if (updateComposerAttachments) {
+          if (updateComposerAttachments && original.occurrenceId !== undefined) {
             patchMainComposerAttachmentOccurrence(original, {
               attachedSessionId: nextAttachment.attachedSessionId,
               label: nextAttachment.label,
@@ -572,6 +580,10 @@ export function usePromptActions({
               stagedUpload: nextAttachment.stagedUpload,
               uploadState: nextAttachment.uploadState
             })
+          } else if (updateComposerAttachments && $composerAttachments.get().includes(original)) {
+            // Legacy chips are removed by object identity after admission.
+            // Store the exact staged object only if the original is still present.
+            updateComposerAttachment(nextAttachment)
           }
 
           synced.push(nextAttachment)
@@ -603,12 +615,15 @@ export function usePromptActions({
 
       try {
         const staged = await uploadComposerAttachment(attachment, {
+          ambientRequestGateway: true,
           backendCwd: $currentCwd.get(),
           remote,
           requestGateway,
           sessionId,
           terminalBackend: $terminalBackend.get()
         })
+        // Only patch the original occurrence. A removed or re-added chip must
+        // stay untouched, even when a pending send still needs the staged result.
         patchMainComposerAttachmentOccurrence(attachment, {
           attachedSessionId: staged.attachedSessionId,
           refText: staged.refText,
