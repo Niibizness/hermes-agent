@@ -3086,6 +3086,7 @@ export interface ProjectTreeSession {
   parent_session_id?: string | null
   pinned?: boolean | null
   unread?: boolean | null
+  last_read_at?: number | null
   archived?: boolean | null
   actual_cost_usd?: number | null
   estimated_cost_usd?: number | null
@@ -3869,7 +3870,7 @@ export interface SessionListParams {
 export interface SessionListResult {
   sessions: SessionListRow[]
 }
-/** ``methods_session._session_row_summary``; ``resolved_id`` only on a title lookup that followed a compression lineage to its tip. */
+/** ``methods_profiles._session_row_summary``; ``resolved_id`` only on a title lookup that followed a compression lineage to its tip. */
 export interface SessionListRow {
   id: string
   resolved_id?: string | null
@@ -3879,6 +3880,8 @@ export interface SessionListRow {
   message_count?: number
   live_message_count?: number | null
   source?: string
+  unread?: boolean
+  last_read_at?: number | null
   _lineage_root_id?: string | null
 }
 export interface SessionMostRecentParams {
@@ -6060,6 +6063,8 @@ export interface CanonicalSessionListRow {
   workspace?: string | null
   last_active_at?: number | null
   pinned?: boolean | null
+  unread?: boolean | null
+  last_read_at?: number | null
 }
 export interface CanonicalInterruptParams {
   profile?: string | null
