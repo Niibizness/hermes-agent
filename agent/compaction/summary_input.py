@@ -193,6 +193,7 @@ class SummaryInputSamplingMixin:
 
     if TYPE_CHECKING:
         _SUMMARY_INPUT_MAX_CHARS: int
+        tail_mode: str
 
     # Lean-mode sampling slice count: 8 keeps slices ~20K chars at the 160K cap.
     _SAMPLED_INPUT_SLICES: int = 8
@@ -207,7 +208,7 @@ class SummaryInputSamplingMixin:
         """
         compressor = cast("ContextCompressor", self)
         records = compressor._serialize_records_for_summary(turns)
-        lean = getattr(compressor, "tail_mode", "lean") == "lean"
+        lean = compressor.tail_mode == "lean"
         searchable = compressor._session_search_available()
         language = compressor._summary_language_anchor(turns) if has_user else ""
         chronology = "\n\n" + BEFORE_SUMMARY_RULE if any(map(is_before_summary, turns)) else ""
