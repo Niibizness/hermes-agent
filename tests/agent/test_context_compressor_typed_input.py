@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from agent.context_compressor import ContextCompressor
+from agent.compaction.context_compressor import ContextCompressor
 from agent.model_metadata import estimate_messages_tokens_rough
 
 
@@ -53,7 +53,7 @@ def _summarizer_messages(turns):
     resp = MagicMock()
     resp.choices = [MagicMock()]
     resp.choices[0].message.content = "## Historical Task Snapshot\nDone."
-    with patch("agent.context_compressor.call_llm", return_value=resp) as mock_call:
+    with patch("agent.compaction.context_compressor.call_llm", return_value=resp) as mock_call:
         assert compressor._generate_summary(turns) is not None
     return compressor, mock_call.call_args.kwargs["messages"]
 

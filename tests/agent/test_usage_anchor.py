@@ -389,7 +389,7 @@ class TestCodexAppServerAnchor:
 
     def test_zero_input_releases_preflight_without_losing_codex_output(self):
         from agent.codex_runtime import _record_codex_app_server_usage
-        from agent.context_compressor import ContextCompressor
+        from agent.compaction.context_compressor import ContextCompressor
 
         agent = self._agent()
         cc = agent.context_compressor = ContextCompressor(model=agent.model, config_context_length=100_000)
@@ -414,7 +414,7 @@ class TestCodexAppServerAnchor:
         route for an idle read, while a catalog guess or a window merely assigned to the compressor is not."""
         from agent import model_metadata
         from agent.codex_runtime import _record_codex_app_server_usage
-        from agent.context_compressor import ContextCompressor
+        from agent.compaction.context_compressor import ContextCompressor
         from agent.compaction.context_accounting import persist_usage_anchor
         from persistence.workers.vocabulary import CONTEXT_ROUTE_MODEL_CONFIG_KEY
         from gateway.session_tui_reads import _idle_lookup

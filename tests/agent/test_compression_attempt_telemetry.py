@@ -6,11 +6,11 @@ from unittest.mock import patch
 
 import pytest
 
+from agent.compaction.context_compressor import ContextCompressor
 from agent.compaction.conversation_compression import _emit_aborted_attempt_telemetry, compress_context
 from agent.compaction.turn.preflight_flow import (
     TurnCompactionGuard, compress_after_tool_results, run_preflight_compression,
 )
-from agent.context_compressor import ContextCompressor
 from tests.fakes.fake_llm_provider import Text
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import storage_handle

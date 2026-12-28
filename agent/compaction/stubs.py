@@ -11,8 +11,8 @@ One module owns every way compaction shortens a tool result without an LLM:
 - **Prune call sites** — after a tool round, at turn start on a cold cache, on a route change, and the
   idle-chat offload.
 
-Origin-module (``agent.context_compressor``) symbols are read through ``_cc()`` at call time: it avoids
-the import cycle and keeps tests that patch ``agent.context_compressor.X`` effective. Nothing here imports
+Origin-module (``agent.compaction.context_compressor``) symbols are read through ``_cc()`` at call time: it avoids
+the import cycle and keeps tests that patch ``agent.compaction.context_compressor.X`` effective. Nothing here imports
 ``agent.conversation_loop`` at module level (cycle).
 """
 
@@ -35,7 +35,7 @@ from agent.compaction.attempt import is_demoted_stub, without_skill_safety_rule
 # Log name parity with the origin module (the prune's commit/skip lines have always logged there).
 
 if TYPE_CHECKING:
-    from agent.context_compressor import ContextCompressor
+    from agent.compaction.context_compressor import ContextCompressor
 
 logger = logging.getLogger("agent.context_compressor")
 
@@ -252,8 +252,8 @@ def _payload_failure_suffix(payload: dict) -> str:
 
 def _cc():
     """The origin module, resolved lazily: avoids the import cycle and keeps tests that patch
-    ``agent.context_compressor.X`` effective (attributes are read at call time)."""
-    from agent import context_compressor
+    ``agent.compaction.context_compressor.X`` effective (attributes are read at call time)."""
+    from agent.compaction import context_compressor
     return context_compressor
 
 

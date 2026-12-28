@@ -285,7 +285,7 @@ class TestInPlaceAntiGrowthGuard:
                 {"role": "tool", "tool_call_id": "c3", "content": "keep-me " + ("z" * 100)},
                 {"role": "assistant", "content": "msg 7"},
             ]
-            from agent.context_compressor import _HandoffScan
+            from agent.compaction.context_compressor import _HandoffScan
             from tools.results import has_archive_pointer
 
             seed_messages(db, sid, *original)
