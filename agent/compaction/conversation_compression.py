@@ -342,11 +342,14 @@ def _automatic_compression_gate_blocks(agent: Any, bypass_cooldown: bool, *, inc
         return None
     reason, reason_fn = None, getattr(compressor, "_compression_block_reason", None)
     if callable(reason_fn):  # engines predating it name no reason
+        reason = "unknown"
         with _swallow('compression block-reason read failed', exc_info=True):
             reason = (
                 reason_fn(ignore_cooldown=True) if ignore and accepts_keyword_argument(reason_fn, "ignore_cooldown")
                 else reason_fn()
             )
+        if reason is None:
+            return None  # the latch lapsed after the verdict read: nothing blocks the pass now
     reason = reason if isinstance(reason, str) and reason else "unknown"
     _mark_compression_blocked_transient(agent, compressor, reason)
     return reason
@@ -1678,6 +1681,9 @@ def compress_context(
                 "context compression done: session=%s messages=%d->%d rough_tokens=~%s awaiting_real_usage=true",
                 agent.session_id or "none", _pre_msg_count, len(compressed), f"{_compressed_est:,}",
             )
+            from agent.compaction.turn.preflight_flow import note_overflow_progress
+
+            note_overflow_progress(agent)  # every committed compaction, whichever path asked for it
             _reset_read_dedup_caches(task_id, session_id=agent.session_id or "", agent=agent, messages=compressed)
             with contextlib.suppress(Exception):
                 from tools.vision_tools_history_budget import forget_compacted_attachments
