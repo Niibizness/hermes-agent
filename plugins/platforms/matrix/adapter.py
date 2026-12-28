@@ -78,7 +78,8 @@ from gateway.platforms.base import (
     SendResult, resolve_proxy_url, proxy_kwargs_for_aiohttp, safe_proxy_url_for_log, ssrf_redirect_guard, describe_proxy_error,
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
-from gateway.platforms.helpers import ThreadParticipationTracker, authorization_ready, hash_for_log
+from gateway.platforms.helpers import (
+    MD_LINK_LABEL, ThreadParticipationTracker, authorization_ready, hash_for_log, unescape_md_link_label)
 from plugins.platforms.matrix.media_download import MatrixMediaTooLarge, download_mxc_capped, read_body_capped
 from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitize_matrix_markdown, _sanitize_matrix_html
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
@@ -2831,7 +2832,7 @@ class MatrixAdapter(BasePlatformAdapter):
             return text
         protected, placeholders = self._protect_outbound_mention_regions(text)
         linked = _OUTBOUND_MENTION_RE.sub(lambda m: f"[{m.group(1)}](https://matrix.to/#/{m.group(1)})", protected)
-        for idx, original in enumerate(placeholders):
+        for idx, original in reversed(list(enumerate(placeholders))):  # a link holds the code stashed before it
             linked = linked.replace(f"\x00MENTION_PROTECTED{idx}\x00", original)
         return linked
 
@@ -2844,7 +2845,7 @@ class MatrixAdapter(BasePlatformAdapter):
             placeholders.append(fragment)
             return f"\x00MENTION_PROTECTED{idx}\x00"
         protected = text or ""
-        for pattern in (r"```[\s\S]*?```", r"`[^`\n]+`", r"\[[^\]]+\]\([^)]+\)"):
+        for pattern in (r"```[\s\S]*?```", r"`[^`\n]+`", r"\[" + MD_LINK_LABEL + r"\]\([^)]+\)"):
             protected = re.sub(pattern, lambda match: _protect(match.group(0)), protected)
         return protected, placeholders
 
@@ -2911,14 +2912,13 @@ class MatrixAdapter(BasePlatformAdapter):
         if not body:
             return ""
         body = self._strip_leading_pill(body, (content or {}).get("formatted_body"))
-        if self._user_id:
-            body = body.replace(self._user_id, "")
-        localpart = self._user_localpart()
-        if localpart:
-            body = re.sub(r'(?<![\w])@' + re.escape(localpart) + r'\b', '', body, flags=re.IGNORECASE)
-        # Normalize spacing after mention removal.
-        body = re.sub(r'[ \t]{2,}', ' ', body)
-        body = re.sub(r'\s+([,.;:!?])', r'\1', body)
+        tokens = [re.escape(self._user_id)] if self._user_id else []
+        if localpart := self._user_localpart():
+            tokens.append(r'(?<![\w])@' + re.escape(localpart) + r'\b')
+        for token in tokens:
+            # Only the mention's own spacing goes ("hi @bot, x" -> "hi, x"); indentation stays.
+            body = re.sub(r'[ \t]*' + token + r'(?=[,.;:!?])', '', body, flags=re.IGNORECASE)
+            body = re.sub(r'(?<!\S)' + token + r'[ \t]*|' + token, '', body, flags=re.IGNORECASE)
         return body.strip()
 
     async def _get_display_name(self, room_id: str, user_id: str) -> str:
@@ -2983,9 +2983,9 @@ class MatrixAdapter(BasePlatformAdapter):
         result = re.sub(r"`([^`\n]+)`", lambda m: _protect_html(f"<code>{_html_escape(m.group(1))}</code>"), result)
         # Protect markdown links before escaping.
         result = re.sub(
-            r"\[([^\]]+)\]\(([^)]+)\)",
+            r"\[(" + MD_LINK_LABEL + r")\]\(([^)]+)\)",
             lambda m: _protect_html(
-                f'<a href="{MatrixAdapter._sanitize_link_url(m.group(2))}">{_html_escape(m.group(1))}</a>'),
+                f'<a href="{MatrixAdapter._sanitize_link_url(m.group(2))}">{_html_escape(unescape_md_link_label(m.group(1)))}</a>'),
             result)
         result = "".join(p if p.startswith("\x00PROTECTED") else _html_escape(p)
                          for p in re.split(r"(\x00PROTECTED\d+\x00)", result))
@@ -3033,7 +3033,7 @@ class MatrixAdapter(BasePlatformAdapter):
         result = re.sub(r"\n", "<br>\n", result)
         result = re.sub(r"<br>\n(</?(?:pre|blockquote|h[1-6]|ul|ol|li|hr))", r"\n\1", result)
         result = re.sub(r"(</(?:pre|blockquote|h[1-6]|ul|ol|li)>)<br>", r"\1", result)
-        for idx, original in enumerate(placeholders):
+        for idx, original in reversed(list(enumerate(placeholders))):  # a link holds the code stashed before it
             result = result.replace(f"\x00PROTECTED{idx}\x00", original)
         return result
 
