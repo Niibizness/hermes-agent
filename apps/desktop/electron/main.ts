@@ -5,7 +5,7 @@ import { createHermesCloudRuntime, lateCloudTokenRoute, registerHermesCloudIpc }
 import { cloudSelectionChanges, cloudSelectionFailure, prepareCloudSelection } from './light-cloud-selection'
 import { lightToolsDir } from './light-tools'
 import type { GatewayEndpoint } from './local-gateway'
-import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, GATEWAY_RESTART_CLIENT_TIMEOUT_MS, gatewayOwnerProfile, localGatewayDial, nativeGatewayHttpHeaders, primaryGatewayLaunch, registerRemoteGatewayTickets, restartLocalGatewayBehind, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
+import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, GATEWAY_RESTART_CLIENT_TIMEOUT_MS, gatewayOwnerProfile, gatewayRestartReason, localGatewayDial, nativeGatewayHttpHeaders, primaryGatewayLaunch, registerRemoteGatewayTickets, restartLocalGatewayBehind, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
 import { attachRunningLocalGateway, profileBeforeConnect } from './local-gateway-attach'
 import { closeGatewayTicketBridges, createGatewayTicketResolver } from './local-gateway-python'
 import { looksBinary } from './looks-binary'
@@ -535,7 +535,6 @@ import {
   isAllProfilesSessionListRequest,
   isNotFoundApiError,
   isRemoteSessionRequestPath,
-  mergeRegistrySessionRows,
   ownerSessionScope,
   type RegistrySessionSource,
   remoteOwnerRoutePath,
@@ -582,6 +581,7 @@ import {
   rememberConnectionInstallId
 } from './registry-backend-identity'
 import { ensureRegistryLocalBackend, type RegistryLocalBackendDeps, registryLocalDescriptorKeys } from './registry-local-backend'
+import { mergeRegistrySessionRows, primaryRowsPerConnection } from './registry-session-merge'
 import { collectRegistrySessionSources } from './registry-session-sources'
 import { releaseHolderRetry } from './release-holder-consent'
 import { resolveRemoteLaunchTarget, waitForRemoteBackendWithCloudCascade } from './remote-launch-target'
@@ -1347,15 +1347,16 @@ const crashRecovery = createCrashRecoveryTracker({
 })
 
 // A deliberate exit is no crash and no GPU failure: settle every witness the next launch reads.
-function settleLinuxExit() {
+function settleExit() {
   crashRecovery.markCleanExit()
   nvidiaEglRecovery.cleanExit()
+  // #124843: a clean quit mid-boot must not trip next-launch --disable-gpu.
   clearLinuxGpuBootMarker(app.getPath('userData'), linuxGpuFallbackSticky)
 }
 
 // Linux: a runtime `--no-sandbox` kills renderers on /dev/shm (linux-sandbox-relaunch.ts).
 if (isPrimaryInstance) {
-  relaunchIfNoSandboxCameTooLate(relauncher, settleLinuxExit)
+  relaunchIfNoSandboxCameTooLate(relauncher, settleExit)
 }
 
 // ACTIVE_HERMES_ROOT — the canonical mutable Hermes install. Same path
@@ -10374,11 +10375,9 @@ async function dialPoolBackend(profile, entry, opts: { forceLocal?: boolean; poo
   return { ...connection, profile, logs: hermesLog.slice(-80), ...getWindowState() }
 }
 
-// Supervised restart of the per-host gateway Desktop attaches to (it never owns that process): the
-// `gateway ensure` resolver, spawn helper and quoting, against the profile owning the process, with
-// `--detach` (runGatewayOwnerRestart). A non-zero exit is logged, not thrown: the re-ensure reports
-// what answers.
-async function restartLocalGatewayOwner(ownerProfile: string): Promise<void> {
+// Supervised restart of the per-host gateway Desktop attaches to (it never owns that process), run as
+// `runGatewayOwnerRestart` against the profile owning it. False (logged, not thrown) when it failed.
+async function restartLocalGatewayOwner(ownerProfile: string): Promise<boolean> {
   const preflightOnce = { ran: false }
 
   const result = await runGatewayOwnerRestart(async args => {
@@ -10387,8 +10386,10 @@ async function restartLocalGatewayOwner(ownerProfile: string): Promise<void> {
     return preflightGateway.run(backend, ownerProfile, { once: preflightOnce, recheck: true, ensureOptions: { timeoutMs: GATEWAY_RESTART_CLIENT_TIMEOUT_MS, label: 'hermes gateway restart' } })
   }, ownerProfile)
 
-  const reason = `${result.stdout}\n${result.stderr}`.trim().split(/\r?\n/).filter(Boolean).pop()
+  const reason = gatewayRestartReason(result)
   rememberLog(`[gateway] hermes --profile ${ownerProfile} gateway restart exited ${result.code}${reason ? `: ${reason}` : ''}`)
+
+  return result.code === 0
 }
 
 // A ready gateway whose boot commit differs from this Hermes (it outlived `hermes update`) is
@@ -14665,7 +14666,7 @@ async function mergeRemoteProfileSessions(searchParams, remoteProfiles, registry
     const getRegistryJson = (descriptor, path) => fetchJsonForBackend(descriptor, path, { timeoutMs: 10_000 })
     // RT-42: count each backend (install_id) once; remote-override profiles are another backend.
     const identity = { primaryBackendId: await primaryBackendInstallId(), unknownPrimaryProfiles: remoteProfiles }
-    total += await mergeRegistrySessionRows(registrySources, remoteParams, getRegistryJson, merged, profileTotals, identity, answered, registryTotals)
+    total += await mergeRegistrySessionRows(registrySources, remoteParams, getRegistryJson, merged, profileTotals, identity, answered, registryTotals, await primaryRowsPerConnection(searchParams, rowsOf(base), globalRemoteSessions.aggregateBackend))
   }
 
   const recency = s => s?.[order] ?? s?.started_at ?? 0
@@ -16568,11 +16569,14 @@ app.whenReady().then(async () => {
 
   // Ahead of the launch guards, which can wait on a dialog. At a session end nobody can answer the active-work question.
   onSessionEnd({
+    app,
     powerMonitor,
     quit: () => app.quit(),
     settle: reason => {
-      settleLinuxExit()
+      settleExit()
       rememberLog(`[quit] the desktop session is ending (${reason})`)
+      // Windows ends the process without a quit, so the buffered line would be lost.
+      flushDesktopLogBufferSync()
       quitConfirmedWithActiveWork = true
     }
   })
@@ -16600,7 +16604,7 @@ app.whenReady().then(async () => {
 
   // Check the OS package swap once, even when this launch only connects to a remote gateway.
   const relaunchInfo: ConsumedRelaunch = consumePendingRelaunch(app, app.getVersion())
-  crashRecovery.beginRun()
+  crashRecovery.beginRun(relaunchInfo.wasUpdateRelaunch)
 
   if (IS_MAC && relaunchInfo.failedTarget) {
     void reportFailedMacUpdate(app.getVersion(), relaunchInfo.failedTarget, dialog, sendOpenUpdatesRequested, rememberLog)
@@ -16949,8 +16953,7 @@ app.on('before-quit', event => {
   // (#55920).
   appQuitting = true
   quitInProgress = true
-  nvidiaEglRecovery.cleanExit()
-  crashRecovery.markCleanExit()
+  settleExit()
 
   minimizeToTray.beginQuit()
   mainProcessLagWatchdog.stop()
@@ -17015,9 +17018,6 @@ app.on('before-quit', event => {
       void 0
     }
   }
-
-  // #124843: a clean quit mid-boot must not trip next-launch --disable-gpu.
-  clearLinuxGpuBootMarker(app.getPath('userData'), linuxGpuFallbackSticky)
 
   // The always-on-top overlay isn't a "real" app window; close it so a stray
   // pet can't keep the process alive or float over a quit app.

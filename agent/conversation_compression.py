@@ -797,8 +797,6 @@ def _salvage_or_refuse_grown_transcript(
     """Anti-growth guard for a transcript about to be stored (in-place commits before the gateway can inspect).
     Compares like-for-like rough estimates; on growth tries one mechanical salvage pass, else treats the attempt as a
     refused no-op. Returns None when refused or not measurable."""
-    if not agent._session_db:
-        return compressed
     try:
         original_messages = messages_before_compression if messages_before_compression is not None else messages
         # Exempt newly attached native checkpoints: plaintext stays locally, while eligible replay shrinks the wire.
@@ -807,6 +805,8 @@ def _salvage_or_refuse_grown_transcript(
         _rough_in = estimate_messages_tokens_rough(original_messages)
         _rough_out = estimate_messages_tokens_rough(compressed)
         if _rough_out > _rough_in:
+            if not agent._session_db and _rough_out < agent.context_compressor.threshold_tokens:
+                return compressed  # nothing is stored, and no chat this small is lost to growth
             # Todo refresh and user-turn anchoring can tip a break-even result after the compressor checks it.
             from agent.context_compressor import salvage_grown_transcript
             _salvaged = salvage_grown_transcript(original_messages, compressed, budget=_rough_in, session_id=agent.session_id)
