@@ -272,27 +272,37 @@ def spawn_background_process(
             result_data["notify_on_complete"] = True
             if proc_session.watcher_platform:
                 _register_completion_watcher(process_registry, proc_session, session_key)
-            from agent.delegation_context import is_delegated_child_context
-            if is_delegated_child_context():
-                result_data["notify_on_complete"] = False
-                result_data["subagent_note"] = _SUBAGENT_NOTIFY_NOTE
-            elif heartbeat_seconds and "completion_delivery" in result_data:
-                # A finite turn's stop gate delivers the completion only; nothing routes a heartbeat.
-                result_data["heartbeat_ignored"] = "heartbeats are not delivered in a one-shot run"
-            elif heartbeat_seconds:
-                # Heartbeats ride the same delivery path as the completion notice, so they are
-                # only armed where that notice can actually reach the agent.
-                result_data["heartbeat_seconds"] = process_registry.arm_heartbeat(proc_session, heartbeat_seconds)
+            _arm_heartbeat_after_completion(process_registry, proc_session, result_data, heartbeat_seconds)
         elif heartbeat_seconds:
             result_data["heartbeat_ignored"] = "heartbeat needs notify=true delivery, which this session cannot receive"
-        if watch_patterns and "notify_unsupported" not in result_data:
-            result_data["watch_patterns"] = list(watch_patterns)
+        if watch_patterns:
+            proc_session.watch_patterns = list(watch_patterns)
+            result_data["watch_patterns"] = proc_session.watch_patterns
+        if notify_on_complete or watch_patterns:
+            # The spawn checkpointed before these flags and the chat routing were set; persist
+            # them so a restart's recovery re-arms the completion instead of a silent process.
+            process_registry._write_checkpoint()
         return json.dumps(result_data, ensure_ascii=False)
     except Exception as e:
         return json.dumps({
             "output": "", "exit_code": -1,
             "error": _redact_terminal_error_text(f"Failed to start background process: {e}"),
         }, ensure_ascii=False)
+
+
+def _arm_heartbeat_after_completion(process_registry, proc_session, result_data, heartbeat_seconds) -> None:
+    """Route a heartbeat onto the completion-delivery path the session actually has."""
+    from agent.delegation_context import is_delegated_child_context  # health: allow PLC0415 -- lazy like the spawn-path imports above (startup stays import-light)
+    if is_delegated_child_context():
+        result_data["notify_on_complete"] = False
+        result_data["subagent_note"] = _SUBAGENT_NOTIFY_NOTE
+    elif heartbeat_seconds and "completion_delivery" in result_data:
+        # A finite turn's stop gate delivers the completion only; nothing routes a heartbeat.
+        result_data["heartbeat_ignored"] = "heartbeats are not delivered in a one-shot run"
+    elif heartbeat_seconds:
+        # Heartbeats ride the same delivery path as the completion notice, so they are
+        # only armed where that notice can actually reach the agent.
+        result_data["heartbeat_seconds"] = process_registry.arm_heartbeat(proc_session, heartbeat_seconds)
 
 
 _SUBAGENT_NOTIFY_NOTE = (
@@ -352,3 +362,4 @@ def _stamp_routing_if_gateway(process_registry, session, session_key) -> None:
     _stamp_gateway_routing(session, get_session_env)
     if session.watcher_platform:
         _register_completion_watcher(process_registry, session, session_key)
+    process_registry._write_checkpoint()  # adopt_local checkpointed before the routing existed
