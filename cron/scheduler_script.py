@@ -562,6 +562,9 @@ def _run_job_script(
         # env itself — no raw copy at the spawn site (test_subprocess_env_guard).
         env = build_subprocess_env(strip_launch_profile=True)
         env.update(env_overlay)
+        # Tells a `hermes kanban` command in the script that no person ran it. Not HERMES_CRON_SESSION: that
+        # would also put `hermes chat -q` in a script under approvals.cron_mode.
+        env["HERMES_CRON_SCRIPT"] = "1"
         run_id = None
         if sys.platform != "win32":
             run_id = uuid.uuid4().hex
