@@ -22,7 +22,7 @@ from persistence.sqlite._schema_ddl import (
     _MERGE_DISPLAY_META, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _legacy_reset_child_sql, _sql_json_extract,
 )
 from persistence.sqlite.conversation._store.sql_common import (
-    _COMPRESSION_LOCK_ROW_SQL, _CONTINUATION_EDGE_SQL, _ENDED_ROW_SQL, _RESUME_SUBAGENT_CHILD_CLAUSE, _id_chunks, _in_one_read, _placeholders,
+    _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESUME_SUBAGENT_CHILD_CLAUSE, _id_chunks, _in_one_read, _placeholders,
 )
 from functools import partial
 from persistence.sqlite.conversation._store.compaction_display import (
@@ -30,6 +30,7 @@ from persistence.sqlite.conversation._store.compaction_display import (
     prepare_repaired_replies,
 )
 from persistence.sqlite.conversation._store.display_reconcile import DisplayCheck, check_display_keys, reconcile_display_orders
+from persistence.sqlite.conversation._store.local_lineage import is_overflow_reset
 from persistence.sqlite.conversation._store.removed_copies import DigestCopies
 from persistence.sqlite.conversation._store.uid_projection import UidGroups, recall_visible_sql, resolve_uid_rows, slot_sql, uid_admit_sql
 from persistence.sqlite.conversation._store.uid_carry import (
@@ -499,7 +500,7 @@ def _reaction_row_query(holder: StoreHolder, session_id: str, message_row_id: in
     compression lineage (active + compacted rows, with row ids) — so a row is "in this session" when
     its owner is any lineage segment, not only the tip, and a rewound row is not. Explicit ``/branch``
     copies keep their own rows (``_resume_lineage_ids``)."""
-    lineage = _resume_lineage_ids(holder, session_id)
+    lineage = _resume_lineage_ids(holder, session_id, display=True)
     return _DISPLAY_META_ROW_SQL.format(ids="SELECT value FROM json_each(?)"), (message_row_id, json.dumps(lineage))
 
 
@@ -1508,7 +1509,7 @@ def get_messages_as_conversation(holder: StoreHolder, session_id: str, include_a
     per-request repair forever), preserving summary markers before repair so derivative context
     cannot merge with an original user turn; the stored transcript is never mutated."""
     display = include_compacted and not include_inactive  # removed rows too: see drop_removed
-    segments = _resume_lineage_ids(holder, session_id) if include_ancestors else [session_id]
+    segments = _resume_lineage_ids(holder, session_id, display=display) if include_ancestors else [session_id]
     rows = _fetch_conversation_rows(holder, segments,
         _active_clause(include_inactive, include_compacted), with_session_id=False, with_compacted=display)
     if include_compacted:
@@ -1669,7 +1670,7 @@ def resume_projections(holder: StoreHolder, session_id: str, *, with_ancestor_pr
                        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Optional[list[dict[str, Any]]]]:
     """Active model context (summary markers kept for pre-compress checkpointing), deduped display
     history (incl. in-place compacted rows, #92080) and optional ancestor prefix in one message-row SELECT."""
-    segments = _resume_lineage_ids(holder, session_id)
+    segments = _resume_lineage_ids(holder, session_id, display=True)
     rows = _fetch_conversation_rows(holder, segments, "", with_session_id=True, with_compacted=True)
     # Active-only model context; drop gateway's first-turn session_meta bookkeeping row.
     model_history = _rows_to_conversation(holder,
@@ -1683,43 +1684,60 @@ def resume_projections(holder: StoreHolder, session_id: str, *, with_ancestor_pr
     return model_history, display_history, (_ancestor_prefix_from_rows(holder, session_id, display_rows) if with_ancestor_prefix else None)
 
 
-def _resume_lineage_ids(holder: ReadHolder, session_id: str, *, owner: Optional[str] = None) -> list[str]:
-    """Session ids a display resume materializes: the VERIFIED compression lineage (root → tip; each
-    hop's parent ended ``compression`` and the child is a genuine continuation), or the session alone
-    for anything else — an explicit ``/branch`` copy, an API fork, a reset child, or a plain session.
-    The raw parent walker ``_session_lineage_root_to_tip`` is intentionally NOT used here: it crosses
-    fork/reset boundaries and misclassifies API forks (parent ended ``branched``, no marker) as
-    compression lineages. Shared with the resume guard so it counts exactly what a resume loads."""
+def _lineage_rows(holder: ReadHolder, session_id: str, *, display: bool) -> dict[str, dict[str, Any]]:
+    """Prefetch candidate hops in one read, omitting each segment's stored system prompt.
+    UNION bounds cycles. Only the row walk below decides which candidates belong to the lineage."""
     from persistence.sqlite.conversation._store.compression import _CHAIN_CAP
 
-    # UNION visits each id once, including on corrupt cycles. Keep prompt and tool blobs out of the walk.
-    rows = holder._read_all(f"""
-        WITH RECURSIVE ancestors(id) AS (
-            SELECT id FROM sessions WHERE id = ?
+    rows = holder._read_all("""
+        WITH RECURSIVE candidates(id, parent_session_id) AS (
+            SELECT id, parent_session_id FROM sessions WHERE id = ?
             UNION
-            SELECT p.id FROM ancestors a JOIN sessions c ON c.id = a.id
-            JOIN sessions p ON p.id = c.parent_session_id
-            WHERE {_CONTINUATION_EDGE_SQL}
+            SELECT p.id, p.parent_session_id FROM candidates c JOIN sessions p ON p.id = c.parent_session_id
+            WHERE p.end_reason = 'compression' OR (? AND p.end_reason = 'session_reset')
             LIMIT ?
         )
-        SELECT s.id, s.parent_session_id, s.profile_name FROM ancestors a JOIN sessions s ON s.id = a.id
-    """, (session_id, _CHAIN_CAP + 1))
-    if owner is not None and (not rows or any(row["profile_name"] not in (None, owner) for row in rows)):
+        SELECT s.id, s.parent_session_id, s.source, s.chat_id, s.end_reason, s.model_config, s.profile_name
+        FROM candidates c JOIN sessions s ON s.id = c.id
+    """, (session_id, display, _CHAIN_CAP + 1))
+    return {row["id"]: dict(row) for row in rows}
+
+
+def _resume_lineage_ids(holder: ReadHolder, session_id: str, *, owner: Optional[str] = None,
+                        display: bool = False) -> list[str]:
+    """Verified compression lineage (root to tip) shared by display resume and its size guard.
+    Stop at branch, delegate, tool, reset and API fork boundaries. Display reads also cross
+    automatic overflow resets. With ``owner``, raise ``NotFound`` for a missing session or any
+    included segment owned by another profile."""
+    if not session_id and owner is None:
+        return [session_id]
+    holder.flush_for_read()
+    rows = _lineage_rows(holder, session_id, display=display)
+    current = rows.pop(session_id, None)
+    if owner is not None and (not current or current["profile_name"] not in (None, owner)):
         raise NotFound("session", session_id)
-    parents = {row["id"]: row["parent_session_id"] for row in rows}
-    chain = []
-    current = session_id
-    while current in parents:
-        chain.append(current)
-        current = parents.pop(current)
-    return list(reversed(chain)) or [session_id]
+    if not current or _is_explicit_fork_child_row(holder, current):
+        return [session_id]
+    chain = [session_id]
+    while parent_id := current["parent_session_id"]:
+        parent = rows.pop(parent_id, None)
+        if not parent:
+            break
+        continues = parent["end_reason"] == "compression" and not _is_explicit_fork_child_row(holder, current, include_reset=True)
+        if not continues and not (display and is_overflow_reset(holder, current, parent)):
+            break
+        if owner is not None and parent["profile_name"] not in (None, owner):
+            raise NotFound("session", session_id)
+        chain.append(parent_id)
+        current = parent
+    return list(reversed(chain))
 
 
 def _resume_count_scope(holder: StoreHolder, session_id: str, tip_only: bool) -> tuple[list[str], str]:
     """``tip_only``: the tip's ACTIVE rows (model restore); else the full-lineage DISPLAY set."""
     if tip_only:
         return [session_id], "active = 1"
-    return _resume_lineage_ids(holder, session_id), "(active = 1 OR compacted = 1)"
+    return _resume_lineage_ids(holder, session_id, display=True), "(active = 1 OR compacted = 1)"
 
 
 def assert_resume_safe(holder: StoreHolder, session_id: str, max_messages: int, *, tip_only: bool = False) -> int:
@@ -1746,7 +1764,7 @@ def get_ancestor_display_prefix(holder: StoreHolder, session_id: str) -> list[di
     """Ancestor-only display messages of a lineage (row ``session_id != tip``) that ``session.resume``
     prepends. Identified by row origin, not ``display[:len(display) - len(model)]``, so alternation
     repair cannot overcount."""
-    session_ids = _resume_lineage_ids(holder, session_id)
+    session_ids = _resume_lineage_ids(holder, session_id, display=True)
     if len(session_ids) <= 1:
         return []
     rows = _dedupe_display_generations(holder, _fetch_conversation_rows(holder,

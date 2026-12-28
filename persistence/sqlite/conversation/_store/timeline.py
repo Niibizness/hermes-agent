@@ -253,7 +253,7 @@ def _lineage_read(db, session_id, read):
     if not db._read_one("SELECT 1 FROM sessions WHERE id = ? AND parent_session_id IS NOT NULL", (session_id,)):
         return None
     with db.transcript_read_snapshot():
-        lineage = _resume_lineage_ids(db, session_id)
+        lineage = _resume_lineage_ids(db, session_id, display=True)
         return (read(lineage),) if len(lineage) > 1 else None
 
 

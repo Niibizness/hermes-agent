@@ -129,7 +129,10 @@ class LineageRepository(Protocol):
         ...
 
     def resume_lineage_ids(self, session_id: SessionId, *, owner: Optional[str] = None) -> tuple[SessionId, ...]:
-        """The segments a display resume of the session reads, root first: its verified compression lineage (each hop a compression continuation of a parent ended by compression), or the session alone for a fork, reset or tool child, a plain session and an unknown id. With ``owner``, raise ``NotFound`` for a missing session or a segment owned by another profile."""
+        """Return display segments root first, following verified compression continuations and
+        automatic overflow resets of local chats. Forks, other resets, tool children, plain sessions
+        and unknown ids return only the requested id. With ``owner``, raise ``NotFound`` for a missing
+        session or any included segment owned by another profile."""
         ...
 
     def delegated_child_lineage_ids(self, session_id: SessionId) -> tuple[SessionId, ...]:
