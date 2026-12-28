@@ -48,7 +48,7 @@ class _Agent:
     def _build_system_prompt(self, system_message):
         return system_message
 
-    def commit_memory_session(self, _messages):
+    def flush_memory_session(self, _messages):
         pass
 
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 
+import agent.compaction.context_compressor as cc
 from agent.compaction.context_compressor import ContextCompressor, _summarize_tool_result
 from agent.compaction.stubs import tool_output_text
 
@@ -144,8 +145,6 @@ def test_pressure_ignores_thinking_that_will_not_replay(monkeypatch):
 
 
 def test_pressure_prices_unchanged_rows_once(monkeypatch):
-    from agent import context_compressor as cc
-
     comp = _compressor()
     rows = _transcript()
     estimate = cc._estimate_msg_budget_tokens
