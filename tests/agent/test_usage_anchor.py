@@ -124,18 +124,18 @@ class TestAnchorArithmetic:
 
 class TestAnchorInvalidation:
     def test_cached_image_prefix_detects_nested_edits(self, monkeypatch):
-        from agent.compaction import usage_anchor
+        from agent.compaction import context_accounting
 
         messages = _history_with_images(3)
         anchor = capture_usage_anchor(1000, 50, messages)
-        original = usage_anchor.message_fingerprint
+        original = context_accounting.message_fingerprint
         hashed = []
 
         def count_hash(msg):
             hashed.append(msg)
             return original(msg)
 
-        monkeypatch.setattr(usage_anchor, "message_fingerprint", count_hash)
+        monkeypatch.setattr(context_accounting, "message_fingerprint", count_hash)
         assert anchored_context_tokens(messages, anchor) == 1050
         assert not hashed
         appended = _msg("user", "continue")
