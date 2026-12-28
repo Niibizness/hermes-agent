@@ -157,22 +157,22 @@ async def _stream_slack_file(
             target = redirect_target_from_response(response) if response.status_code in (301, 302, 303, 307, 308) else None
             if not target:
                 return await _read_slack_download_body(response, html_label, max_bytes)
-            if not await asyncio.to_thread(is_safe_url, target):
+        if not await asyncio.to_thread(is_safe_url, target):
+            raise ValueError(
+                "Blocked unsafe Slack file redirect (SSRF protection): "
+                f"{safe_url_for_log(target)}")
+        if not is_slack_file_url(target):
+            if is_slack_signin_redirect(target):
                 raise ValueError(
-                    "Blocked unsafe Slack file redirect (SSRF protection): "
-                    f"{safe_url_for_log(target)}")
-            if not is_slack_file_url(target):
-                if is_slack_signin_redirect(target):
-                    raise ValueError(
-                        f"Slack returned HTML instead of {html_label} (sign-in redirect); "
-                        "check bot token scopes and file permissions")
-                raise ValueError(
-                    "Blocked non-Slack-CDN file redirect (token-exfiltration protection): "
-                    f"{safe_url_for_log(target)}")
-            if redirects == 3:
-                raise ValueError("Too many Slack file redirects (maximum 3)")
-            url = target
-            redirects += 1
+                    f"Slack returned HTML instead of {html_label} (sign-in redirect); "
+                    "check bot token scopes and file permissions")
+            raise ValueError(
+                "Blocked non-Slack-CDN file redirect (token-exfiltration protection): "
+                f"{safe_url_for_log(target)}")
+        if redirects == 3:
+            raise ValueError("Too many Slack file redirects (maximum 3)")
+        url = target
+        redirects += 1
 
 
 async def _read_error_text_limited(
@@ -6496,9 +6496,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         re-validated; an HTML body (sign-in page) is rejected so bogus bytes are never cached.
         Stream under ``max_bytes`` (default: the inbound media cap) before the cache helpers run."""
         import httpx
-        from utils.url_safety import (
-            create_ssrf_safe_async_client, is_safe_url,
-        )
+        from utils.url_safety import create_ssrf_safe_async_client, is_safe_url
         if not await asyncio.to_thread(is_safe_url, url):
             raise ValueError(
                 f"Blocked unsafe Slack file URL (SSRF protection): {safe_url_for_log(url)}")

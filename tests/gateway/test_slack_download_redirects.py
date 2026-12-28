@@ -66,7 +66,7 @@ def test_download_stops_at_cap_and_checks_each_hop_off_loop(adapter, install_tra
             pytest.fail("read past the limit")
 
     monkeypatch.setattr("utils.url_safety.is_safe_url", check)
-    monkeypatch.setattr("gateway.platforms.base.get_inbound_media_max_bytes", lambda: 4)
+    _set_media_cap(monkeypatch, 4)
     install_transport(lambda req: httpx.Response(302, headers={"location": ORIGIN})
                       if str(req.url) == START else httpx.Response(200, stream=Body()))
     with pytest.raises(ValueError, match="too large"):

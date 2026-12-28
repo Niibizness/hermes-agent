@@ -642,7 +642,7 @@ async def _cache_media_from_url(url: str, ext: str, retries: int, *, media_type:
                                 cache_fn, log_label: str) -> str:
     """Shared downloader behind ``cache_*_from_url``: SSRF-checked (pre-flight + per-redirect;
     raises ValueError), size-capped, linear-backoff retries on timeouts / 429 / 5xx."""
-    from utils.url_safety import create_ssrf_safe_async_client, async_is_safe_url
+    from utils.url_safety import async_is_safe_url, create_ssrf_safe_async_client
     import httpx
     if not await async_is_safe_url(url):
         raise ValueError(f"Blocked unsafe URL (SSRF protection): {safe_url_for_log(url)}")
