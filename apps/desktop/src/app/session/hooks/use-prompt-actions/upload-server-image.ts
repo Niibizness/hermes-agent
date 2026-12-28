@@ -1,4 +1,5 @@
 import { hermesApi, uploadLocalFile } from '@/api/client'
+import { isReadFileErrorResult } from '@/lib/desktop-fs'
 import type { ComposerAttachment } from '@/store/composer'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $connection } from '@/store/session'
@@ -8,6 +9,16 @@ import { readFileDataUrlForAttach } from './utils'
 
 function imagePreviewDataUrl(attachment: ComposerAttachment): string | null {
   return attachment.previewUrl?.includes(';base64,') ? attachment.previewUrl : null
+}
+
+async function readAttachmentDataUrl(path: string, clip: boolean, label: string): Promise<string> {
+  const dataUrl = clip ? await readFileDataUrlForAttach(path) : await window.hermesDesktop?.readFileDataUrl(path)
+
+  if (!dataUrl || isReadFileErrorResult(dataUrl)) {
+    throw new Error(`Could not read ${label}`)
+  }
+
+  return dataUrl
 }
 
 /**
@@ -62,12 +73,7 @@ export async function uploadServerOwnedImage(
       })
 
   if (!result) {
-    const dataUrl =
-      inHand ?? (clip ? await readFileDataUrlForAttach(path) : await window.hermesDesktop?.readFileDataUrl(path))
-
-    if (!dataUrl) {
-      throw new Error(`Could not read ${label}`)
-    }
+    const dataUrl = inHand ?? (await readAttachmentDataUrl(path, clip, label))
 
     assertUnnamedPrimaryUnchanged()
 
