@@ -358,11 +358,12 @@ declare global {
         // backend under the new HERMES_HOME (reloads the window). Pass null to
         // clear the preference.
         set: (name: string | null) => Promise<DesktopActiveProfile>
-        // Browser host only: stream a profile archive from the gateway and trigger a browser download.
+        // Save a profile archive from the gateway that owns it on this computer: Electron asks where
+        // (null when canceled) and streams it there, the browser host triggers a browser download.
         downloadArchive?: (
           name: string,
-          options?: { connectionId?: null | string; extraFiles?: Record<string, string> }
-        ) => Promise<{ filename: string }>
+          options?: { connectionId?: null | string; extraFiles?: Record<string, string>; title?: string }
+        ) => Promise<null | { filename: string; path?: string }>
       }
       api: <T>(request: HermesApiRequest) => Promise<T>
       notify: (payload: HermesNotification) => Promise<boolean>
@@ -1716,6 +1717,8 @@ export interface DesktopOauthLoginOptions {
   kind?: DesktopConnectionKind
   /** Draft auth mode ('oauth' | 'token') the save will persist. */
   authMode?: 'oauth' | 'token'
+  /** The gateway refused the saved session: only a new one counts as signed in, and it stays until then. */
+  renew?: boolean
 }
 
 export interface DesktopOauthLoginResult {
