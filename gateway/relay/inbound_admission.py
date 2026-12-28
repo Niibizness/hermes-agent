@@ -1,11 +1,21 @@
 """Native admission of a connector-delivered relay message (``RelayAdapter._on_inbound``)."""
 import asyncio
 import logging
-from datetime import UTC, datetime
 
+from gateway.bot_loop_guard import configured_bot_user
+from gateway.config import PlatformConfig
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger("gateway.relay.adapter")
+
+
+def mark_configured_bot(adapter, source):
+    """Mark *source* as a bot when the operator listed its sender in the relay's ``bot_users``. The wire
+    carries no bot flag, and ``_event_from_wire`` skips ``build_source``, where native adapters apply it.
+    Read from ``platforms.relay.extra.<platform>`` and from the flat relay ``extra``."""
+    section = PlatformConfig(extra=adapter._relay_platform_extra(source.platform.value))
+    if configured_bot_user(section, source.user_id) or configured_bot_user(adapter.config, source.user_id):
+        source.is_bot = True
 
 
 async def admit_forwarded_command(adapter, event):
@@ -58,8 +68,6 @@ async def _admit_after(previous, adapter, runner, event, native):
         await asyncio.wait([previous])  # its outcome is its own frame's ACK, not this one's
     await adapter._localize_inbound_media(event)
     if native:
-        # Local arrival time must not change the fingerprint of a retried delivery.
-        event.timestamp = datetime.fromtimestamp(0, UTC)
         await _admit(adapter, runner, event)
     else:
         await adapter.handle_message(event)
