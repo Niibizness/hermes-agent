@@ -115,14 +115,14 @@
   },
   "cli.gpt": {
     "prefix_bytes": {
-      "combined": 46132,
+      "combined": 46520,
       "skills_index": 2593,
-      "system": 11955,
+      "system": 12343,
       "tool_schemas": 34177
     },
     "prompt_tokens": {
       "context": 0,
-      "stable": 2062,
+      "stable": 2159,
       "volatile": 914
     },
     "tool_tokens": 8448,
