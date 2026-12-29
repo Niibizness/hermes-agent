@@ -179,6 +179,8 @@ _BILLING_ERROR_CODES = frozenset({
     # Nous paid model behind an empty credit balance arrives as a 404 (#115702).
     "insufficient_credits_for_paid_model",
 })
+# Anthropic ``error.details.error_code`` → our code: its monthly cap, and one model that needs paid credits.
+_DETAIL_WALL_CODES = {"enforced_spend_limit_reached": "monthly_cap", "credits_required": "model_credits"}
 
 # Transient rate limiting. Bedrock "Throttling error: Too many tokens" also
 # contains an overflow phrase; rate limit is matched first so throttle wins.
@@ -829,6 +831,7 @@ _ERROR_CODE_VERDICTS: dict[str, Verdict] = {
     **dict.fromkeys((*_CONTEXT_OVERFLOW_ERROR_CODES, "max_tokens_exceeded"), _V_CONTEXT_OVERFLOW),
     **dict.fromkeys(_MEMORY_CEILING_ERROR_CODES, _V_OVERLOADED),
     "invalid_encrypted_content": _V_INVALID_ENCRYPTED, "provider_policy_may_restrict": _V_POLICY_BLOCKED,
+    "monthly_cap": _V_BILLING, "model_credits": {**_V_MODEL_ENTITLEMENT, "error_context": {"model_credits": True}},
 }
 
 # Provider-native status codes that arrive as a bare ``{"error": {"code": …}}`` body
@@ -874,6 +877,7 @@ class _Ctx:
         self.error_type = type(self.error).__name__
         self.error_code = _extract_error_code(self.body)
         self.code = self.error_code.lower()
+        self.bare_type = "" if "error" in self.body else str(self.body.get("type") or "").strip().lower()
         if self.rate_limit_error is not None:
             self.headers = _headers_of(self.rate_limit_error) or {}
         else:
@@ -1126,17 +1130,16 @@ def _moa_special_cases(c: _Ctx) -> Optional[Verdict]:
     return next((verdict for kind, verdict in typed if isinstance(c.error, kind)), None)
 
 
-def _by_error_code(c: _Ctx) -> Optional[Verdict]:
-    """Structured error codes from the response body."""
+def _by_error_code(c: _Ctx, last_resort: bool = False) -> Optional[Verdict]:
+    """Structured error codes from the response body. An unwrapped stream error's bare type counts here only when it
+    names billing: any other is generic, so the message is read first and the type only as the ``last_resort``."""
     # Request-validation failure as plain-text ``event: error`` SSE data behind
     # HTTP 200: retrying cannot succeed, a configured fallback still may.
     if c.code == PROVIDER_STREAM_NON_JSON_ERROR_CODE and "request validation failed:" in c.msg:
         return _V_FORMAT_ERROR
-    verdict = _ERROR_CODE_VERDICTS.get(c.code)
-    if verdict is None:
-        family = _PROVIDER_CODE_FAMILIES.get(c.provider_slug, c.provider_slug)
-        verdict = _PROVIDER_CODE_VERDICTS.get(family, {}).get(c.code)
-    return verdict
+    code = c.code or (c.bare_type if last_resort or c.bare_type in _BILLING_ERROR_CODES else "")
+    family = _PROVIDER_CODE_FAMILIES.get(c.provider_slug, c.provider_slug)
+    return _ERROR_CODE_VERDICTS.get(code) or _PROVIDER_CODE_VERDICTS.get(family, {}).get(code)
 
 
 def _by_message(c: _Ctx) -> Optional[Verdict]:
@@ -1204,10 +1207,10 @@ def _by_status(c: _Ctx) -> Optional[Verdict]:
 
 # Stage order: plugin hooks → the provider's own profile hook → provider-specific special cases →
 # HTTP status → MoA shapes → structured error code → message patterns → SSL → disconnect +
-# large session → transport types → unknown (retryable with backoff).
+# large session → transport types → bare stream error type → unknown (retryable with backoff).
 _STAGES: Sequence[Callable[[_Ctx], Optional[Verdict]]] = (
     _plugin_verdict, _profile_verdict, _provider_special_cases, _by_status, _moa_special_cases,
-    _by_error_code, _by_message, _by_transport,
+    _by_error_code, _by_message, _by_transport, lambda c: _by_error_code(c, last_resort=True),
 )
 
 
@@ -1430,10 +1433,9 @@ def _throttle_behind_auth_status(c: _Ctx) -> Optional[Verdict]:
 
 
 def _status_429(c: _Ctx) -> Verdict:
-    # A structured billing code is decisive (LiteLLM stamps ``terminal_quota_exhausted``, a hard cap, on
-    # 429s), and this handler always returns, so _by_error_code never sees the code.
-    if c.code in _BILLING_ERROR_CODES:
-        return _V_BILLING
+    # A structured wall code is decisive (LiteLLM's ``terminal_quota_exhausted``); _by_error_code never sees a 429's.
+    if c.code in _BILLING_ERROR_CODES or c.code in _DETAIL_WALL_CODES.values():
+        return _ERROR_CODE_VERDICTS[c.code]
     # Z.AI/Zhipu reuse 429 for server-wide overload: back off on the same key (#14038).
     if any(p in c.msg for p in _OVERLOADED_PATTERNS):
         return _V_OVERLOADED
@@ -1923,10 +1925,7 @@ def _status_code_from_body(body: Any) -> Optional[int]:
         return None
     error_obj = _error_obj(body)
     candidates = [error_obj.get(k) for k in ("status_code", "status", "http_status", "code")] + [body.get("code")]
-    return next(
-        (c for c in candidates if isinstance(c, int) and not isinstance(c, bool) and 400 <= c < 600),
-        None,
-    )
+    return next((c for c in candidates if isinstance(c, int) and not isinstance(c, bool) and 400 <= c < 600), None)
 
 
 def _extract_status_code(error: Exception) -> Optional[int]:
@@ -1969,8 +1968,10 @@ def _code_from_payload(payload: Any, top_keys: Sequence[str], peek_message: bool
 
 
 def _extract_error_code(body: dict) -> str:
-    """Extract an error code string from the response body."""
-    return _code_from_payload(body, ("code", "error_code", "errorCode"), True) if body else ""
+    """The body's error code; Anthropic's walls carry ``type: rate_limit_error`` like a throttle, so ``details`` wins."""
+    details = _error_payload(body).get("details")
+    wall = _DETAIL_WALL_CODES.get(str(details.get("error_code"))) if isinstance(details, dict) else None
+    return wall or (_code_from_payload(body, ("code", "error_code", "errorCode"), True) if body else "")
 
 
 def _extract_message(error: Exception, body: dict) -> str:
