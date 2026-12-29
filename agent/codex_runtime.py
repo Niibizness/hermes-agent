@@ -846,6 +846,9 @@ def _finish_codex_turn(agent, turn, messages: list[dict[str, Any]], *, original_
             agent._turns_since_memory = 0
         if should_review_skills:
             restart_skill_review_count(agent)
+    from agent.background_review import with_owed_background_review
+    should_review_memory, should_review_skills = with_owed_background_review(
+        agent, should_review_memory, should_review_skills)
     # External memory sync skipped on interrupt/error (no partial transcripts).
     if not turn.interrupted and turn.error is None:
         _call_guarded(getattr(agent, "_sync_external_memory_for_turn", None), "external memory sync raised", kwargs=dict(
@@ -1466,6 +1469,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         return bool(agent._interrupt_requested)
 
     def _open_codex_stream(next_api_kwargs: dict[str, Any]):
+        from agent.transports.codex_websocket import open_responses_stream
         from hermes_cli.providers import is_actual_route
 
         if is_actual_route(
@@ -1477,7 +1481,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             )
         stream_kwargs = _sanitize_consumer_codex_request(agent, next_api_kwargs)
         stream_kwargs["stream"] = True
-        return api_timed_open(agent, active_client.responses.create, **bypass_sdk_request_transform(stream_kwargs))
+        return api_timed_open(agent, functools.partial(open_responses_stream, agent, active_client),
+                              **bypass_sdk_request_transform(stream_kwargs))
 
     def _log_failure(exc: BaseException) -> None:
         request_body_bytes, exception_chain = _codex_request_failure_details(exc)
