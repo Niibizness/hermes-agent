@@ -127,8 +127,7 @@ from session_rules.turns import (
 # The historical logger name: the stubs and attempt mixins log under it too, and log filters name it.
 logger = logging.getLogger("agent.context_compressor")
 
-# This module's earlier path. A process that loaded it before ``hermes update`` keeps that module object (and
-# the compressors and summary-route pins it made) while code loaded after the update imports this path.
+# This module's earlier path: a process that loaded it before ``hermes update`` keeps that module object, its compressors and summary-route pins, while code loaded after the update imports this path.
 _PRIOR_PATHS = ("agent.context_compressor",)
 
 
@@ -928,8 +927,7 @@ class ContextCompressor(
         runtime_changed = (model, provider, base_url, api_mode) != (self.model, self.provider, self.base_url, self.api_mode)
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
         self.context_length = context_length
-        # max_tokens=None means "unspecified": keep the existing output reservation.
-        # A switch that genuinely changes the output budget passes the new value explicitly. (#43547)
+        # None keeps the reservation (same-route recompute, #43547); a route change calls set_output_reservation first.
         if max_tokens is not None:
             self.max_tokens = self._coerce_max_tokens(max_tokens)
         if runtime_changed:
@@ -976,6 +974,9 @@ class ContextCompressor(
 
     # Structural no-op (nothing eligible) is not an ineffective attempt: defer retries instead of striking.
     _STRUCTURAL_NO_OP_BACKOFF_SECONDS = 300.0
+
+    def set_output_reservation(self, max_tokens: Any) -> None:  # a route change; the next update_model() applies it
+        self.max_tokens = self._coerce_max_tokens(max_tokens)
 
     @staticmethod
     def _coerce_max_tokens(value: Any) -> int | None:
@@ -1512,8 +1513,7 @@ class ContextCompressor(
 
     def _summary_input_window(self) -> int:
         # Floor for a pinned stall retry or a main-model retry: neither took the probed route.
-        return (MINIMUM_CONTEXT_LENGTH if _SUMMARY_ROUTE_PIN.get() or self._summary_model_fallen_back
-                else (self._aux_context_ceiling or MINIMUM_CONTEXT_LENGTH))
+        return MINIMUM_CONTEXT_LENGTH if _SUMMARY_ROUTE_PIN.get() or self._summary_model_fallen_back else (self._aux_context_ceiling or MINIMUM_CONTEXT_LENGTH)
 
     def _compute_summary_budget(self, turns_to_summarize: list[dict[str, Any]]) -> int:
         """Scale the summary token budget with content size and context window."""
