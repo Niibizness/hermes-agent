@@ -20,7 +20,7 @@ from agent.compaction.policy import MESSAGE_COUNT_LIMIT
 from agent.error_classifier_missing_model import _MODEL_NOT_FOUND_MATCHERS
 from agent.provider_error_resets import body_reset
 from agent.retry_utils import (
-    _from_cause_chain, _status_of, parse_retry_after_seconds, provider_error_source, reset_delay_from_message, reset_envelope,
+    _from_cause_chain, _status_of, parse_retry_after_seconds, provider_error_source, reset_delay_from_message, reset_envelope, unwrap_error_list,
 )
 
 logger = logging.getLogger(__name__)
@@ -323,7 +323,7 @@ _CONTEXT_OVERFLOW_PATTERNS = (
     "prompt exceeds max length", "prompt too long", "max_tokens", "maximum number of tokens",
     "exceeds the max_model_len", "max_model_len", "prompt length", "input is too long", "maximum model length",
     "context length exceeded", "truncating input",
-    "slot context", "n_ctx_slot",
+    "slot context", "n_ctx_slot", "cannot truncate prompt with n_keep",
     "超过最大长度", "上下文长度",
     "tokens in request more than max tokens allowed",
     "input is too long", "max input token", "input token", "exceeds the maximum number of input tokens",
@@ -356,8 +356,8 @@ _400_AUTH_ERROR_INFO_REASONS = frozenset({"API_KEY_INVALID"})
 
 def _error_info_reasons(c: _Ctx) -> set[str]:
     """``reason`` of every ``google.rpc.ErrorInfo``-shaped entry in ``error.details``, plus the one a native
-    client already parsed onto the exception (``error.details["reason"]``): a body that arrived as a JSON
-    list never reaches ``c.body``, so that parsed reason is the only copy."""
+    client already parsed onto the exception (``error.details["reason"]``): when that client left no readable
+    body, the parsed reason is the only copy."""
     details = _error_obj(c.body).get("details")
     reasons = {str(d.get("reason")) for d in details if isinstance(d, dict)} if isinstance(details, list) else set()
     parsed = getattr(c.error, "details", None)
@@ -451,7 +451,7 @@ _MOA_ADAPTER_SHAPE_BUGS = (
 # model_not_found: the model exists, fallback can't help, body has the fix URL.
 _PROVIDER_POLICY_BLOCKED_PATTERNS = (
     "no endpoints available matching your guardrail", "no endpoints available matching your data policy",
-    "no endpoints found matching your data policy",
+    "no endpoints found matching your data policy", "your organization's provider policy is in force",
 )
 
 # Upstream account ban relayed by an aggregator, often as HTTP 200 + an SSE error
@@ -828,7 +828,7 @@ _ERROR_CODE_VERDICTS: dict[str, Verdict] = {
     **dict.fromkeys(("model_not_found", "model_not_available", "invalid_model"), _V_MODEL_NOT_FOUND),
     **dict.fromkeys((*_CONTEXT_OVERFLOW_ERROR_CODES, "max_tokens_exceeded"), _V_CONTEXT_OVERFLOW),
     **dict.fromkeys(_MEMORY_CEILING_ERROR_CODES, _V_OVERLOADED),
-    "invalid_encrypted_content": _V_INVALID_ENCRYPTED,
+    "invalid_encrypted_content": _V_INVALID_ENCRYPTED, "provider_policy_may_restrict": _V_POLICY_BLOCKED,
 }
 
 # Provider-native status codes that arrive as a bare ``{"error": {"code": …}}`` body
@@ -1406,9 +1406,9 @@ def _status_403(c: _Ctx) -> Verdict:
 
 
 def _status_404(c: _Ctx) -> Verdict:
-    # Structured billing code first, as in _status_429: _by_error_code never sees a 404's code.
-    if c.code in _BILLING_ERROR_CODES:
-        return _V_BILLING
+    # Structured billing or policy code first, as in _status_429: _by_error_code never sees a 404's code.
+    if c.code in _BILLING_ERROR_CODES or c.code == "provider_policy_may_restrict":
+        return _ERROR_CODE_VERDICTS[c.code]
     verdict = _first_match(c.msg, _404_RULES)
     if verdict is not None:
         return verdict
@@ -1879,7 +1879,7 @@ def is_cert_verify_failure(error: Exception) -> bool:
 
 
 def _body_of(exc: Any) -> Optional[dict]:
-    body = getattr(exc, "body", None)
+    body = unwrap_error_list(getattr(exc, "body", None))
     if isinstance(body, dict):
         return body
     response = getattr(exc, "response", None)
@@ -1887,7 +1887,7 @@ def _body_of(exc: Any) -> Optional[dict]:
         err = response.get("Error")
         return {"error": {"message": err.get("Message")}} if isinstance(err, dict) else None
     try:
-        json_body = response.json() if response is not None else None
+        json_body = unwrap_error_list(response.json()) if response is not None else None
     except Exception:
         return None
     return json_body if isinstance(json_body, dict) else None
