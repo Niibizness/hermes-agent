@@ -8,7 +8,7 @@
         "type": "string"
       },
       "session": {
-        "description": "Isolated session name. Reuse for related calls. Omit for the shared default.",
+        "description": "Isolated session, own daemon; no shared tabs. Reuse for related calls.",
         "type": "string"
       },
       "timeout_s": {
