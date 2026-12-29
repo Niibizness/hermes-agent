@@ -537,7 +537,7 @@ class ContextCompressor(
     def bind_session_state(self, session_db: Any = None, session_id: str = "", *, persistence: Any = None) -> None:
         """Bind the current session row so durable cooldowns can round-trip. ``persistence`` is the storage
         interface handle beside ``session_db``; binding the same store again without one keeps its handle."""
-        if (session_id or "") != self._session_id:
+        if not (same_session := (session_id or "") == self._session_id):
             self._save_prepared_summary()
         if persistence is None and session_db is not None and session_db is self._session_db:
             persistence = self._persistence
@@ -558,6 +558,7 @@ class ContextCompressor(
         self._load_fallback_probe_at()
         self._load_consecutive_overload_aborts()
         self._load_proactive_prune_rearm_tokens()
+        self._restore_compression_count(carry=same_session)
 
     def on_session_start(self, session_id: str, **kwargs) -> None:
         """Bind session-scoped compression state for a new or resumed session."""
@@ -572,6 +573,7 @@ class ContextCompressor(
         previous_ineffective_count = self._ineffective_compression_count
         previous_overload_aborts = self._consecutive_overload_aborts
         previous_probe_at = self._fallback_probe_at
+        previous_compression_count = self.compression_count
         if boundary_reason == "compression" and old_session_id:
             # Parent row carries the streak/strike state across the rotation.
             def _parent(method: str, label: str, current: int) -> int:
@@ -588,6 +590,8 @@ class ContextCompressor(
             previous_overload_aborts = _parent(
                 "get_compression_overload_streak", "compression parent overload streak", previous_overload_aborts,
             )
+            previous_compression_count = max(previous_compression_count, _parent(
+                "get_compression_count", "compression parent count", previous_compression_count))
         self.bind_session_state(session_db, session_id, persistence=persistence)
         if boundary_reason == "compression":
             # Rotation creates a fresh child row first; carry the streak until boundary bookkeeping persists it.
@@ -602,6 +606,7 @@ class ContextCompressor(
             if self._consecutive_overload_aborts != previous_overload_aborts:
                 self._consecutive_overload_aborts = previous_overload_aborts
                 self._persist_consecutive_overload_aborts()
+            self.carry_compression_count(previous_compression_count)
 
     def _load_proactive_prune_rearm_tokens(self) -> None:
         """Restore the cache-boundary runway and the cold-prune credit for a resumed durable session."""
@@ -661,9 +666,6 @@ class ContextCompressor(
         """Load the durable anti-thrash strike count so a restart never disarms a guard."""
         self._ineffective_compression_count = self._durable_value_or(
             self._ineffective_compression_count, "get_compression_ineffective_count", "compression ineffective count", int, 0)
-
-    def _persist_ineffective_compression_count(self) -> None:
-        self._durable_write("set_compression_ineffective_count", "compression ineffective count", self._ineffective_compression_count)
 
     def _load_anti_thrash_recovery_deadline(self) -> None:
         """Restore the durable recovery deadline (wall-clock epoch); missing storage leaves it disarmed.
@@ -1489,9 +1491,7 @@ class ContextCompressor(
         """
         # The explicit None check is redundant with the predicate; it narrows
         # ``current_tokens`` for the type checker on the format below.
-        if current_tokens is None or not self._billed_basis_over_threshold(
-            current_tokens
-        ):
+        if current_tokens is None or not self._billed_basis_over_threshold(current_tokens):
             self._last_reclaim_block_warn = None
             return
         key = (reason, int(self._proactive_prune_rearm_tokens))

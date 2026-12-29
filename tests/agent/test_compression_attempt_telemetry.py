@@ -1,5 +1,6 @@
 import json
 import logging
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -8,6 +9,7 @@ import pytest
 
 from agent.compaction.context_compressor import ContextCompressor
 from agent.compaction.conversation_compression import _emit_aborted_attempt_telemetry, compress_context
+from agent.compaction.host_defaults import CompactionHostDefaults
 from agent.compaction.turn.preflight_flow import (
     TurnCompactionGuard, compress_after_tool_results, run_preflight_compression,
 )
@@ -21,7 +23,7 @@ class _TodoStore:
         return ""
 
 
-class _Agent:
+class _Agent(CompactionHostDefaults):
     def __init__(self, compressor):
         self.context_compressor = compressor
         self.session_id = "session-telemetry-test"
@@ -30,11 +32,18 @@ class _Agent:
         self.provider = "test-provider"
         self.tools = []
         self._compression_feasibility_checked = True
+        self._compression_feasibility_route = None
         self.compression_in_place = False
         self._memory_manager = None
         self._session_db = None
         self._todo_store = _TodoStore()
         self._cached_system_prompt = None
+        # Always set on a real AIAgent (agent_init); the rest come from CompactionHostDefaults like AIAgent's.
+        self._hard_interrupt_requested = threading.Event()
+        self.api_mode = "chat_completions"
+        self.compression_checkpoint_required = False
+        self._persist_disabled = False
+        self._persist_user_message_idx = None
 
     def _emit_status(self, _message):
         pass
