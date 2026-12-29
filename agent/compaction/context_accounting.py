@@ -343,12 +343,14 @@ def set_usage_anchor(agent: Any, anchor: Optional[dict[str, Any]], *, turn_base:
 
 
 def record_usage_anchor(agent: Any, prompt_tokens: int, completion_tokens: int, messages: list[dict[str, Any]],
-                        *, turn_base: bool = False) -> None:
-    """Re-use unchanged row digests on the next reading. Missing usage keeps the prior anchor."""
+                        *, turn_base: bool = False) -> Optional[dict[str, Any]]:
+    """Re-use unchanged row digests on the next reading. Missing usage keeps the prior anchor.
+    Returns the anchor this reading installed, or None when usage was unusable."""
     anchor = capture_usage_anchor(prompt_tokens, completion_tokens, messages, previous=getattr(agent, "_usage_anchor", None))
     if anchor is not None:
         agent._current_response_anchor = anchor
         set_usage_anchor(agent, anchor, turn_base=turn_base)
+    return anchor
 
 
 def _pricing_route(agent: Any) -> dict[str, Any]:

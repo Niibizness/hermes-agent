@@ -16,9 +16,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent.context_engine.contract import ContextEngine
-from agent.compaction.context_accounting import (
-    calibrate_from_usage, capture_usage_anchor, record_usage_anchor, set_usage_anchor,
-)
+from agent.codex_persistent_turn import reading_recorded
+from agent.compaction.context_accounting import calibrate_from_usage, record_usage_anchor
 from agent.moa_accounting import has_moa_accounting, has_token_usage, positive_finite_usd
 from agent.stream_diag import api_timing_field
 from agent.usage_pricing import (
@@ -486,6 +485,14 @@ def _resolve_aggregator_pricing_route(
     return model, provider, base_url
 
 
+def _settle_persistent_reading(agent: Any, anchor: Any) -> None:
+    """reading_recorded when this reading installed a fresh anchor: record_usage_anchor
+    returns the captured anchor, so ``anchor is not None`` is exactly upstream's
+    ``_new_anchor is not None`` gate (kept prior anchors read as None)."""
+    if anchor is not None:
+        reading_recorded(agent)
+
+
 def record_response_usage(
     agent: Any, response: Any, *, messages: list[dict[str, Any]], api_call_count: int,
     api_duration: float, compression_attempts: int, max_compression_attempts: int,
@@ -563,9 +570,10 @@ def record_response_usage(
         # The provider just priced this request exactly: if the delta since the previous anchor
         # introduced images, the residual is their real per-image cost (learned before re-anchoring).
         calibrate_from_usage(agent, messages, context_prompt)
-        record_usage_anchor(
+        anchor = record_usage_anchor(
             agent, context_prompt, aggregator_usage.output_tokens, messages, turn_base=api_call_count == 1
         )
+        _settle_persistent_reading(agent, anchor)
         _compression_threshold = int(getattr(compressor, "threshold_tokens", 0) or 0)
         if _loop_mod()._should_rearm_compression_budget(
             compression_attempts, completed_compaction_pending=_completed_compaction_pending,
