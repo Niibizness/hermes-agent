@@ -1500,7 +1500,7 @@ def acquire_scoped_lock(
 def _acquire_scoped_lock_at(
     lock_path: Path, scope: str, identity: str, metadata: Optional[dict[str, Any]]
 ) -> tuple[bool, Optional[dict[str, Any]]]:
-    from gateway.status_scoped_locks import _scoped_lock_record_is_stale
+    from gateway.status_scoped_locks import _publish_json_excl, _remove_dead_scoped_lock, _scoped_lock_record_is_stale
 
     # An existing lock this token may not read (left by an elevated gateway) must raise here:
     # ``_read_json_file`` would call it empty and O_EXCL "in use", a conflict with no holder.
@@ -1515,42 +1515,36 @@ def _acquire_scoped_lock_at(
     profile = _profile_label_for_home(_get_process_hermes_home())
     if profile:
         record["profile"] = profile
+    present = lock_path.exists()  # probed BEFORE the read: a lock published since is a rival's, not a leftover
     existing = _read_json_file(lock_path)
-    if existing is None and lock_path.exists():
-        # Empty/invalid JSON: previous process died between O_EXCL create and json.dump().
-        _unlink_quietly(lock_path)
+    if existing is None and present:
+        _remove_dead_scoped_lock(lock_path)  # empty/invalid JSON: a writer died mid-write
     if existing:
         existing_pid = _pid_from_record(existing)
-        # Same live PID as this process: always self-reacquire. ``start_time`` is a PID-reuse guard for
-        # *other* PIDs; it cannot distinguish two processes that share the caller's own PID (impossible
-        # while we are alive). Requiring start_time equality here falsely rejects reconnects when the
-        # on-disk record has ``start_time: null`` (older writers / psutil failure at first write) while the fresh
-        # record has a real value — the gateway then reports itself as the foreign squatter of its token (#81468).
+        # Same live PID as this process: always self-reacquire. ``start_time`` guards against PID
+        # reuse for *other* PIDs only; it cannot tell apart processes sharing the caller's own PID
+        # while we live. Requiring start_time equality falsely rejects reconnects when the on-disk
+        # record has ``start_time: null`` (older writers / psutil failure): we'd squat our own token (#81468).
         from gateway.status_scoped_locks import scoped_lock_pid_is_ours
         if existing_pid == os.getpid() and scoped_lock_pid_is_ours(existing):
             _write_json_file(lock_path, record)
             return True, existing
         if not _scoped_lock_record_is_stale(existing, existing_pid):
             return False, existing
-        # Keep the tombstone + exclusive create for older writers without the guard.
-        with contextlib.suppress(OSError):
-            tombstone = lock_path.with_name(lock_path.name + ".stale")
-            os.replace(lock_path, tombstone)
-            _unlink_quietly(tombstone)
+        _remove_dead_scoped_lock(lock_path)
     try:
-        _write_json_excl(lock_path, record)
+        _publish_json_excl(lock_path, record)
     except FileExistsError:
         return False, _read_json_file(lock_path)
     return True, None
 
 
 # ── --replace takeover marker ─────────────────────────────────────────
-# SIGTERM exits the gateway with code 1 so Restart=on-failure revives it after unexpected
-# kills -- which would also revive a --replace target (flap loop against the replacer). The
-# replacer therefore writes a short-lived marker naming the target PID + start_time BEFORE
-# SIGTERM; the target's shutdown handler treats a matching marker as a planned takeover and
-# exits 0. Unlinked once consumed, so a stale one can grief at most one future shutdown on
-# the same PID, within _TAKEOVER_MARKER_TTL_S.
+# SIGTERM exits the gateway with code 1, so Restart=on-failure revives it after unexpected
+# kills -- also reviving a --replace target (flap loop against the replacer). The replacer
+# therefore writes a short-lived marker naming the target PID + start_time BEFORE SIGTERM;
+# the target's shutdown handler treats a matching marker as a planned takeover and exits 0.
+# Unlinked once consumed: a stale one can grief one future shutdown max, within _TAKEOVER_MARKER_TTL_S.
 # When a new gateway starts with ``--replace``, it SIGTERMs the existing gateway so it can take over the bot
 # token. ``hermes.service`` + ``hermes- gateway.service``). See #5646.
 _TAKEOVER_MARKER_FILENAME = ".gateway-takeover.json"
