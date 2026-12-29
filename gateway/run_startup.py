@@ -106,6 +106,8 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         config: GatewayConfig
         adapters: dict[Platform, BasePlatformAdapter]
         session_store: SessionStore
+    # Contacts' messages of the start, a list until this process owns the rows held for them.
+    _early_peer_writes: Optional[list[tuple]] = None
 
     @staticmethod
     def _log_agent_budget() -> None:
@@ -310,12 +312,15 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         if settle and (planned_restart_notification_pending or await boot_owes_a_message(self)):
             await asyncio.sleep(1.0)  # let fresh adapters settle first (helps Discord thread deliveries)
         claimed = await self._claim_pending_obligations()
+        early, self._early_peer_writes = self._early_peer_writes or [], None
 
         async def _boot_sends() -> None:
             await self._send_restart_notification()
             if planned_restart_notification_pending:
                 await self._replay_pending_planned_restart_notification()
             await self._redeliver_claimed_obligations(claimed)
+            for adapter, chat_id, text in early:  # wrote before the rows held for them were this process's
+                await adapter.redeliver_after_peer_wrote(chat_id, text)
 
         boot_task = asyncio.create_task(_boot_sends())
         timeout = _startup_restore_drain_timeout_secs()
@@ -335,20 +340,21 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         """Clear resume flags and return rows safe to redeliver. Startup recovery is best-effort;
         runtime reconnect recovery (``require_success``) is stricter: if the session-store write
         fails the response must not be sent, or the turn could be resumed too."""
+        from gateway.run_restored_delivery import claimed_resume_turn
         sendable = []
         for row in claimed:
-            session_key = row.get("session_key") or ""
-            if not session_key:
+            turn = claimed_resume_turn(self.session_store, row)
+            if turn is None:
                 sendable.append(row)
                 continue
+            session_key, turn_token = turn
             # Keep the claim while retrying the store alone. Releasing a pending orphan
             # as a transport failure would require another reconnect to wake it.
             for delay in (0, *SETTLE_RETRY_DELAYS):
                 if delay:
                     await asyncio.sleep(delay)
                 try:
-                    await self.async_session_store.clear_resume_pending(
-                        session_key, expected_turn_token=row.get("turn_token"))
+                    await self.async_session_store.clear_resume_pending(session_key, expected_turn_token=turn_token)
                     break
                 except Exception:
                     logger.debug("clear_resume_pending failed for %s", session_key, exc_info=True)
@@ -465,6 +471,8 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
             if row.get("needs_marker"):
                 content = row.get("marker", RECOVERED_MARKER) + content
             metadata = {"thread_id": row["thread_id"]} if row.get("thread_id") else None
+            if row.get("held_since"):
+                row["last_error"] = None  # dispatched: a cancelled send may have landed, so it is not held again
             try:
                 relay = getattr(adapter, "platform", None) is Platform.RELAY and row["platform"] != "relay"
                 send = (send_relay_obligation(self, adapter, row, content, metadata) if relay else
@@ -503,10 +511,11 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         return await self._redeliver_claimed_obligations(await self._claim_pending_obligations())
 
     async def _redeliver_failed_obligations_for_platform(
-        self, platform: Platform, *, profile: Optional[str] = None, relay_adapter=None, timer: bool = False,
+        self, platform: Platform, *, profile: Optional[str] = None, relay_adapter=None,
+        timer: bool = False, claim_rows=None,
     ) -> int:
         """Reconnect recovers this bot's live failures and orphans missed at boot.
-        A deadline timer only needs the live-owner sweep."""
+        Timers sweep live failures only. A peer message supplies its own chat-specific claim."""
         target = (platform.value, profile or "default")
         claim, owned = None, []
         try:
@@ -516,19 +525,19 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
                     return 0
                 # Cancelling this task cannot stop the worker thread committing the claim: shield it so
                 # a stop landing mid-claim still learns which rows it now owns.
-                targets = set()
-                if not timer:
-                    eligible = {target}
+                targets: set[tuple[str, Optional[str]]] = set()
+                if not timer and claim_rows is None:
+                    eligible: set[tuple[str, Optional[str]]] = {target}
                     if target[1] == "default":
                         eligible.add((platform.value, None))
                     targets = deliverable_targets(self) & eligible
-                claim = asyncio.ensure_future(asyncio.to_thread(
+                claim = asyncio.ensure_future(asyncio.to_thread(claim_rows or partial(
                     claim_for_adapter, platform.value, profile=profile, recoverable_targets=targets,
                     relay_reconnected=relay_adapter is not None,
-                ))
+                )))
                 claimed = await asyncio.shield(claim)
             except Exception:
-                logger.debug("runtime delivery ledger sweep failed after %s reconnect", platform.value, exc_info=True)
+                logger.debug("runtime delivery ledger sweep failed for %s", platform.value, exc_info=True)
                 return 0
             if not claimed:
                 return 0
@@ -1679,6 +1688,7 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         self._startup_restore_in_progress = True
         self._startup_restore_queue = deque()
         self._startup_restore_tasks = []
+        self._early_peer_writes = []
         # Fresh boot: the gate opens while the turn machinery is still cold (skeleton prompts). Warm NOW
         # to overlap the connects; the inbound gate awaits it (bounded), the rest of the start does not.
         self._start_startup_warmup()

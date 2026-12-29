@@ -9,9 +9,11 @@ import pytest
 
 from persistence.authority.coordination import (
     OBLIGATION_FLOOD_MARKER,
+    OBLIGATION_PEER_WAIT_ERROR,
     OBLIGATION_RECONNECTED_MARKER,
     ClaimedObligation,
     FailedObligationRow,
+    InterruptedTurn,
     OwnerStamp,
     RecordedOwner,
     RetryCandidate,
@@ -51,6 +53,20 @@ def test_turn_identity_and_routing_survive_atomic_attempt_and_crash_claims(backe
         ("first", route, True), ("second", route, True)}
 
 
+def test_peer_wait_adoption_preserves_turn_identity_and_age(backend, scope_a, clock):
+    coord = backend.open(scope_a).coordination
+    for oid, token in (("saved", "first"), ("legacy", None)):
+        coord.record_delivery_obligation(obligation_id=oid, session_key="chat", platform="telegram",
+                                         chat_id="42", thread_id=None, content=oid, owner=OLD, turn_token=token)
+        coord.mark_obligation_failed(obligation_id=oid, error=OBLIGATION_PEER_WAIT_ERROR)
+    held = coord.sweep_recoverable_obligations(owner=ME, dead_owners=DEAD, deliverable_targets=frozenset())
+    assert {(r.turn_token, r.held_since, r.attempts) for r in held} == {("first", NOW, 0), (None, NOW, 0)}
+    assert coord.list_pending_obligation_turns(interrupted={"chat": InterruptedTurn("second", NOW + 1)}) == set()
+    # Only the tokenless reply can take the observed interruption's token.
+    assert coord.list_pending_obligation_turns(interrupted={"chat": InterruptedTurn("second", NOW)}) == {
+        ("chat", "first"), ("chat", "second")}
+
+
 def test_flood_policy_helpers():
     assert is_flood_error("flood_control:12") and is_flood_error("Flood control exceeded. Retry in 7 seconds")
     assert not is_flood_error("send_path_degraded") and not is_flood_error(None)
@@ -74,7 +90,7 @@ def test_owners_and_failed_rows_are_read_by_exact_stamp(backend, scope_a, clock)
     assert coord.list_owned_failed_obligations(owner=OwnerStamp(pid=22, started_at=None)) == ()
     assert coord.list_owned_failed_obligations(owner=ME, target=("telegram", "default")) == ()
     assert coord.list_owned_failed_obligations(owner=ME, target=("telegram", "bot")) == coord.list_owned_failed_obligations(owner=ME)
-    assert coord.list_runtime_retry_candidates("telegram", profile="bot", owner=ME) == (RetryCandidate(obligation_id="o-mine", updated_at=NOW, last_error="x" * 500, attempts=0),)
+    assert coord.list_runtime_retry_candidates("telegram", profile="bot", owner=ME) == (RetryCandidate(obligation_id="o-mine", updated_at=NOW, last_error="x" * 500, attempts=0, session_key="sk-o-mine", chat_id="42", created_at=NOW),)
     assert coord.list_runtime_retry_candidates("telegram", owner=ME) == ()
     assert coord.list_runtime_retry_candidates("telegram", profile="bot", owner=OwnerStamp(pid=22, started_at=None)) == ()
 
@@ -98,10 +114,17 @@ def test_an_abandoned_row_is_owed_to_nobody(backend, scope_a, clock):
         record(coord, oid, owner=owner)
         coord.mark_obligation_failed(obligation_id=oid, error="boom")
         coord.mark_obligation_abandoned(obligation_id=oid, error="blocked")
-    assert coord.list_obligation_owners() == frozenset() and coord.list_pending_obligation_sessions() == frozenset()
+    assert coord.list_obligation_owners() == frozenset() and coord.list_pending_obligation_turns() == frozenset()
     assert coord.list_owned_failed_obligations(owner=ME) == ()
     assert coord.list_runtime_retry_candidates("telegram", owner=ME) == ()
     assert coord.sweep_recoverable_obligations(owner=ME, dead_owners=DEAD) == ()
+    # CONTRACT: a runtime ``drop`` abandons only a row that is still as the candidate read saw it.
+    record(coord, "o-held", owner=ME)
+    coord.mark_obligation_failed(obligation_id="o-held", error=OBLIGATION_PEER_WAIT_ERROR)
+    for attempts, left in ((1, 1), (0, 0)):
+        drop = RetryDue(obligation_id="o-held", updated_at=NOW, last_error=OBLIGATION_PEER_WAIT_ERROR, attempts=attempts, not_before=NOW, drop=True)
+        assert coord.sweep_failed_obligations_for_runtime("telegram", owner=ME, due=[drop]) == ()
+        assert len(coord.list_runtime_retry_candidates("telegram", owner=ME)) == left
 
 
 def test_release_runtime_claim_refunds_only_this_owners_attempting_row(backend, scope_a, clock):

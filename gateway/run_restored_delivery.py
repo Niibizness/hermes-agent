@@ -4,6 +4,7 @@ import logging
 from typing import Any, Optional
 
 from gateway.config import Platform
+from persistence.authority.coordination import InterruptedTurn, obligation_turn
 
 logger = logging.getLogger("gateway.run")
 
@@ -29,6 +30,20 @@ async def boot_owes_a_message(runner: Any) -> bool:
         return True
 
 
+def _interrupted_turn(entry: Any) -> InterruptedTurn:
+    started = getattr(entry, "resume_turn_started_at", None)
+    return InterruptedTurn(getattr(entry, "resume_turn_token", None), started.timestamp() if started else None)
+
+
+def claimed_resume_turn(store: Any, row: dict) -> Optional[tuple[str, Optional[str]]]:
+    """A held reply can predate the current interruption, even within the same conversation."""
+    key, held_since = row.get("session_key"), row.get("held_since")
+    if not key:
+        return None
+    entry = store.lookup_by_session_key(key) if held_since is not None and store is not None else None
+    return obligation_turn(key, row.get("turn_token"), held_since, _interrupted_turn(entry) if entry else None)
+
+
 def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None) -> Optional[list]:
     """Snapshot pending entries unless enumeration fails or the boot loop breaker trips."""
     relay = runner._primary_adapters().get(Platform.RELAY) if platform == Platform.RELAY else None
@@ -36,8 +51,10 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None) 
     try:
         runner.session_store._ensure_loaded()
         from gateway.delivery_ledger import ledger_enabled, pending_resume_turns
-        # An older reply in the same conversation must not suppress a newer interruption.
-        owed = pending_resume_turns() if ledger_enabled() else set()
+        with runner.session_store._lock:
+            interrupted = {key: _interrupted_turn(entry) for key, entry in
+                           runner.session_store._entries.items() if entry.resume_pending}
+        owed = pending_resume_turns(interrupted) if ledger_enabled() else set()
         with runner.session_store._lock:
             candidates = [
                 entry for entry in runner.session_store._entries.values()

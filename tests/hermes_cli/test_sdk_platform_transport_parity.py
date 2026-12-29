@@ -515,7 +515,7 @@ def test_no_ledger_sweep_repeats_a_permanent_refusal(ledgered, monkeypatch, fiel
     later = delivery_ledger.time.time() + 3600
     assert delivery_ledger.sweep_failed_for_runtime("telegram", later) == []
     monkeypatch.setattr(delivery_ledger, "_owner_alive", lambda *_: False)  # the next boot
-    assert delivery_ledger.sweep_recoverable(later) == [] and delivery_ledger.pending_resume_sessions() == set()
+    assert delivery_ledger.sweep_recoverable(later) == [] and delivery_ledger.pending_resume_turns() == set()
 
 
 def test_a_redelivery_refused_for_good_is_the_last_one(ledgered):

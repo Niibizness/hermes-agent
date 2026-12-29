@@ -300,6 +300,7 @@ class SessionLifecycleMixin(SessionStoreHost):
             # its pending marker with it so a saved answer owns that same interruption.
             if token and entry.resume_pending:
                 candidate["resume_turn_token"] = token
+                candidate["resume_turn_started_at"] = _iso(started_at)
             touched = _now() if started_at is not None else None
             if touched is not None:
                 # Keeps the legacy 120s startup heuristic working for an older binary during a
@@ -317,6 +318,7 @@ class SessionLifecycleMixin(SessionStoreHost):
             current.active_turn_started_at = started_at
             if token and current.resume_pending:
                 current.resume_turn_token = token
+                current.resume_turn_started_at = started_at
             if touched is not None:
                 current.updated_at = touched
             return True
@@ -420,6 +422,7 @@ class SessionLifecycleMixin(SessionStoreHost):
                 return False
             if _is_live_turn_marker(entry, epoch_now, max_age_seconds):
                 entry.resume_turn_token = entry.active_turn_token
+                entry.resume_turn_started_at = entry.active_turn_started_at
                 if entry.resume_pending:
                     # A drain-timeout marker is more specific; keep it.
                     if entry.last_resume_marked_at is None:
@@ -458,6 +461,7 @@ class SessionLifecycleMixin(SessionStoreHost):
             entry.resume_reason = reason
             entry.resume_turn_token = entry.active_turn_token
             entry.last_resume_marked_at = _now()
+            entry.resume_turn_started_at = entry.active_turn_started_at
         return self._update_entry(session_key, _apply)
 
     def clear_resume_pending(self, session_key: str, *, expected_turn_token: object = _ANY_TURN) -> bool:

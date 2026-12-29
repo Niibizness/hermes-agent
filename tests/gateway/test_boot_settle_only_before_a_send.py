@@ -34,7 +34,7 @@ def test_only_a_start_that_owes_a_message_waits_for_the_adapters(monkeypatch, ow
     monkeypatch.setattr("gateway.run_runtime.recover_gateway_native_sessions", nothing)
 
     monkeypatch.setattr("gateway.delivery_ledger.ledger_enabled", lambda: True)
-    monkeypatch.setattr("gateway.delivery_ledger.pending_resume_sessions", lambda: {"k"} if owed == "reply" else set())
+    monkeypatch.setattr("gateway.delivery_ledger.pending_resume_turns", lambda: {("k", None)} if owed == "reply" else set())
 
     async def claim():
         claims.append(1)
