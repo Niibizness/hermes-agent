@@ -463,8 +463,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # stream, never the projected block). getattr: a partial test runner has no resolver → stream.
         _resolve_reasoning = getattr(self._runner, "_show_reasoning_for_source", None)
         _reasoning_leads = bool(_resolve_reasoning(ctx.source)) if callable(_resolve_reasoning) else False
+        from gateway.session_context import turn_replies_on_github  # a PR comment cannot be edited: no previews
         want_stream_deltas = (not held and not ctx.scheduled_heartbeat and not _reasoning_leads
-                              and scfg.enabled_for(plat_streaming))
+                              and not turn_replies_on_github() and scfg.enabled_for(plat_streaming))
         # A finite (`-z`, `chat -q`) viewer prints only the terminal reply, like the classic quiet
         # CLI that never wired commentary. Commentary it cannot see must not be recorded as a
         # delivery, or a final that arrives as commentary (codex app-server) suppresses the reply.
@@ -1849,7 +1850,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             "partial": result.get("partial", False), "completed": result.get("completed"),
             "interrupted": result.get("interrupted", False), "interrupt_message": result.get("interrupt_message"),
             "error": result.get("error"),
-            **{key: result[key] for key in ("silence_turn_id",) if key in result},
+            **{key: result[key] for key in ("silence_turn_id", "answer_text") if key in result},
+            # Not ``answer_kept`` itself: settlement reads that key, and the API reports the ``partial`` it derives.
+            **({"runtime_reply": True} if result.get("answer_kept") is False else {}),
             **{key: result[key] for key in _FAILURE_DESCRIPTOR_KEYS if key in result},
             "compression_exhausted": result.get("compression_exhausted", False),
             "compression_deferred": result.get("compression_deferred", False),
@@ -1896,7 +1899,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     "response_transformed": bool(result.get("response_transformed")),
                     "agent_persisted": _agent_persisted_flag(result, agent),
                 }
-            return {"final_response": final_response, **common,
+            return {"final_response": final_response, **common, "runtime_reply": True,
                     "agent_persisted": _agent_persisted_flag(result, agent)}
         final_response = self._append_auto_media_tags(final_response, result, agent_history, history_media_paths)
         media_meta = {"auto_media_suffix": result["auto_media_suffix"]} if "auto_media_suffix" in result else {}
