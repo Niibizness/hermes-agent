@@ -60,6 +60,16 @@ import tempfile
 import time
 from pathlib import Path, PurePosixPath
 from agent.checkpoints.candidates import count_candidates
+from agent.checkpoints.ledger import (
+    _LEDGER_MAX_ENTRIES,
+    _LEDGER_MISSING,
+    _LEDGER_UNREADABLE,
+    _LEDGER_VALID,
+    _ledger_path,
+    _load_ledger,
+    _load_ledger_state,
+    _save_ledger,
+)
 from hermes_constants import get_hermes_home
 from hermes_cli._subprocess_compat import selected_git_env, windows_hide_flags
 from hermes_platform.resolver.git import resolve_usable_git
@@ -86,12 +96,8 @@ _REFS_PREFIX = "refs/hermes"
 TAKEN_AT_TRAILER = "Hermes-Taken-At"
 _INDEXES_DIRNAME = "indexes"
 _PROJECTS_DIRNAME = "projects"
-_LEDGERS_DIRNAME = "ledgers"
 _LEGACY_PREFIX = "legacy-"
 _PRUNE_MARKER_NAME = ".last_prune"
-
-# Agent-write ledger cap: newest entries retained per project.
-_LEDGER_MAX_ENTRIES = 2000
 
 DEFAULT_EXCLUDES = [
     # Dependency / build output
@@ -386,10 +392,6 @@ def _size_exceeds(path: str, cap_bytes: int) -> bool:
         return False
 
 
-def _ledger_path(store: Path, dir_hash: str) -> Path:
-    return store / _LEDGERS_DIRNAME / f"{dir_hash}.json"
-
-
 def _hash_file(path: Path) -> Optional[str]:
     """Streaming sha256 of a file's bytes. None if unreadable/missing."""
     try:
@@ -400,57 +402,6 @@ def _hash_file(path: Path) -> Optional[str]:
         return h.hexdigest()
     except OSError:
         return None
-
-
-_LEDGER_MISSING = "missing"
-_LEDGER_VALID = "valid"
-_LEDGER_UNREADABLE = "unreadable"
-
-
-def _load_ledger_state(store: Path, dir_hash: str) -> tuple[dict[str, dict], str]:
-    """Load the ledger and classify it as missing, valid or unreadable."""
-    try:
-        raw = _ledger_path(store, dir_hash).read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
-        return {}, _LEDGER_MISSING
-    except (OSError, ValueError):
-        return {}, _LEDGER_UNREADABLE
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return {}, _LEDGER_UNREADABLE
-    if not isinstance(data, dict):
-        return {}, _LEDGER_UNREADABLE
-    return data, _LEDGER_VALID
-
-
-def _load_ledger(store: Path, dir_hash: str) -> dict[str, dict]:
-    """Load the agent-write ledger: {relpath: {"sha256": ..., "ts": ...}}.
-
-    The ledger records the content hash of every file the last successful
-    ``write_file`` / ``patch`` produced, so restores can tell "Hermes wrote
-    this" apart from "the user hand-edited this afterwards".
-    """
-    return _load_ledger_state(store, dir_hash)[0]
-
-
-def _save_ledger(store: Path, dir_hash: str, ledger: dict[str, dict]) -> None:
-    """Persist the agent-write ledger, capped to the newest entries."""
-    try:
-        if len(ledger) > _LEDGER_MAX_ENTRIES:
-            newest = sorted(
-                ledger.items(),
-                key=lambda kv: kv[1].get("ts", 0) if isinstance(kv[1], dict) else 0,
-                reverse=True,
-            )[:_LEDGER_MAX_ENTRIES]
-            ledger = dict(newest)
-        path = _ledger_path(store, dir_hash)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(ledger), encoding="utf-8")
-        tmp.replace(path)
-    except OSError:
-        logger.debug("Failed to save agent-write ledger for %s", dir_hash, exc_info=True)
 
 
 def _ref_name(dir_hash: str) -> str:
@@ -1485,43 +1436,15 @@ class CheckpointManager:
         failed_deletes: list[str] = []
         restore_paths: Optional[list[str]] = None
         if safe and not file_path:
-            plan = self._safe_restore_plan(abs_dir, commit_hash)
-            if not plan.get("success"):
-                return {"success": False, "error": plan.get("error", "Safe-restore plan failed")}
-            if plan.get("ledger_empty"):
-                # No agent-write history to compare against — fall back to
-                # the classic full restore rather than restoring nothing.
-                restore_paths = None
-            else:
-                restore_paths = plan["restore"]
-                skipped_user_edits = plan["skipped"]
-                if not restore_paths:
-                    return {
-                        "success": True,
-                        "restored_to": commit_hash[:8],
-                        "reason": "nothing to restore (all changed files were user-edited)",
-                        "directory": abs_dir,
-                        "restored_files": [],
-                        "skipped_user_edits": skipped_user_edits,
-                        "skipped_oversize": [],
-                        "snapshot_taken": False,
-                    }
+            early, restore_paths, skipped_user_edits = self._prepare_safe_restore(abs_dir, commit_hash)
+            if early is not None:
+                return early
 
         # Take a pre-rollback snapshot so you can undo the undo.  Counted afresh: on a filesystem
         # whose directory timestamps do not move, a remembered refusal would lose the user's edits.
-        snapshot = self._take_status(
-            abs_dir, f"pre-rollback snapshot (restoring to {commit_hash[:8]})",
-            oversized=_dir_file_count(abs_dir, fresh=True) > _MAX_FILES, prune=False)
-        if snapshot == "failed":
-            # No recovery copy means a destructive checkout could not be undone. Refuse
-            # before touching any file rather than overwrite edits without the safety net.
-            return {
-                "success": False,
-                "error": ("Could not take the pre-rollback safety snapshot (the project "
-                          "could not be captured, or exceeds the checkpoint file limit); "
-                          "nothing was restored so your current files are intact."),
-            }
-        snapshot_taken = snapshot == "taken"
+        snapshot_taken, refusal = self._snapshot_before_restore(abs_dir, commit_hash)
+        if refusal is not None:
+            return refusal
 
         dir_hash = _project_hash(abs_dir)
         index_file = _index_path(store, dir_hash)
@@ -1667,6 +1590,45 @@ class CheckpointManager:
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
+
+    def _prepare_safe_restore(
+        self, abs_dir: str, commit_hash: str
+    ) -> tuple[Optional[dict], Optional[list[str]], list[str]]:
+        """Resolve a safe restore into (early result, paths, skipped) without mutating files."""
+        plan = self._safe_restore_plan(abs_dir, commit_hash)
+        if not plan.get("success"):
+            return {"success": False, "error": plan.get("error", "Safe-restore plan failed")}, None, []
+        if plan.get("ledger_empty"):
+            # No agent-write history to compare against — fall back to the classic full restore.
+            return None, None, []
+        restore_paths = plan["restore"]
+        skipped_user_edits = plan["skipped"]
+        if restore_paths:
+            return None, restore_paths, skipped_user_edits
+        return {
+            "success": True,
+            "restored_to": commit_hash[:8],
+            "reason": "nothing to restore (all changed files were user-edited)",
+            "directory": abs_dir,
+            "restored_files": [],
+            "skipped_user_edits": skipped_user_edits,
+            "skipped_oversize": [],
+            "snapshot_taken": False,
+        }, None, skipped_user_edits
+
+    def _snapshot_before_restore(self, abs_dir: str, commit_hash: str) -> tuple[bool, Optional[dict]]:
+        """Return (taken, refusal); a missing recovery copy blocks destructive rollback."""
+        snapshot = self._take_status(
+            abs_dir, f"pre-rollback snapshot (restoring to {commit_hash[:8]})",
+            oversized=_dir_file_count(abs_dir, fresh=True) > _MAX_FILES, prune=False)
+        if snapshot != "failed":
+            return snapshot == "taken", None
+        return False, {
+            "success": False,
+            "error": ("Could not take the pre-rollback safety snapshot (the project "
+                      "could not be captured, or exceeds the checkpoint file limit); "
+                      "nothing was restored so your current files are intact."),
+        }
 
     def _take(self, working_dir: str, reason: str, *, oversized: bool, prune: bool = True) -> bool:
         """Take a snapshot.  Returns True when a new checkpoint was written."""

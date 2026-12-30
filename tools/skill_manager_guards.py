@@ -10,6 +10,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from tools.skill_usage import read_skill_name
+
 logger = logging.getLogger("tools.skill_manager_tool")
 
 
@@ -149,7 +151,6 @@ def _skill_identities(name: str, skill_dir: Optional[Path] = None) -> list[str]:
     if skill_dir is not None:
         candidates.append(skill_dir.name)
         try:
-            from tools.skill_usage import read_skill_name
             candidates.append(read_skill_name(skill_dir / "SKILL.md", fallback=skill_dir.name))
         except Exception:
             logger.debug("frontmatter name lookup failed for %s", skill_dir, exc_info=True)

@@ -27,6 +27,7 @@ from agent.provider_media import GENERATED_SUBDIR
 from hermes_cli.archive_safe import archive_parts_or_empty, normalize_archive_parts
 from hermes_cli.backup_atomic import _atomic_output_path, publish_private_tree
 from hermes_cli.backup_integrity import verify_sqlite_integrity
+from hermes_cli.backup_snapshot_preflight import snapshot_db_sources_present, snapshot_epochs_restorable
 from hermes_cli.backup_members import _write_zip_file, restore_sandbox_member, sandbox_db_copy, sandbox_location
 from hermes_cli.backup_sqlite import _safe_copy_db
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
@@ -1436,40 +1437,6 @@ def restore_quick_snapshot(
         return False
 
 
-def _snapshot_epochs_restorable(files, entry_paths) -> bool:
-    """False (logged) when any listed ``state.db`` destination cannot prove its runtime epoch."""
-    for rel in files:
-        entry = entry_paths(rel)
-        if entry and entry[0].exists() and "state.db" in (entry[1].name, entry[1].resolve().name):
-            try:
-                _restore_destination_epoch(entry[1])
-            except OSError as exc:
-                logger.error("%s", exc)
-                return False
-    return True
-
-
-def _snapshot_db_sources_present(files, entry_paths) -> bool:
-    """False (logged) when any database the manifest declares is missing or blocked."""
-    for rel in files:
-        if rel.endswith(_SQLITE_SIDECAR_SUFFIXES):
-            continue
-        entry = entry_paths(rel)
-        is_db = str(rel).endswith(".db") or (
-            entry is not None and "state.db" in (entry[1].name, entry[1].resolve().name)
-        )
-        if not is_db:
-            continue
-        if entry is None:
-            logger.error("Manifest database path blocked: %s", rel)
-            return False
-        src, _dst = entry
-        if not src.is_file():
-            logger.error("Snapshot database listed in manifest is missing: %s", src)
-            return False
-    return True
-
-
 def quick_snapshot_dir(snapshot_id: str, hermes_home: Optional[Path] = None) -> Optional[Path]:
     """The directory of a restorable quick snapshot, or None for an invalid or missing id."""
     root = _quick_snapshot_root(hermes_home)
@@ -1523,9 +1490,11 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
         # Preflight every declared database source before changing the profile: a missing DB
         # with a readable config must not roll the config back, keep the newer DB, and report
         # success. Epoch safety and file completeness are likewise whole-profile preflights.
-        if not _snapshot_db_sources_present(meta.get("files", {}), _entry_paths):
+        if not snapshot_db_sources_present(meta.get("files", {}), _entry_paths, _SQLITE_SIDECAR_SUFFIXES):
             return False
-        if not _snapshot_epochs_restorable(meta.get("files", {}), _entry_paths):
+        if not snapshot_epochs_restorable(
+            meta.get("files", {}), _entry_paths, _restore_destination_epoch
+        ):
             return False
 
         restored = 0
