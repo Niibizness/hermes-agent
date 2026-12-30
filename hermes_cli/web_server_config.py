@@ -1021,6 +1021,8 @@ def _web_context_length_override(config: dict[str, Any]) -> Optional[int]:
     value = config.get("model_context_length")
     if isinstance(value, int):
         return value
+    if value is None:
+        return 0
     try:
         return int(value)
     except (TypeError, ValueError):
