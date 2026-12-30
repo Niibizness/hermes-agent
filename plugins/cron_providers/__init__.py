@@ -81,6 +81,9 @@ def load_cron_scheduler(name: str) -> Optional[CronScheduler]:
     if _loader.refused_as_disabled(name, provider_dir, bundled=_is_bundled(provider_dir), kind="Cron provider",
                                    logger=logger):
         return None
+    if _loader.removed_refusal(name, provider_dir, bundled=_is_bundled(provider_dir), kind="Cron provider",
+                               logger=logger):
+        return None
     return _loader.load_named(
         name, provider_dir, _load_provider_from_dir,
         kind="Cron provider", noun="provider", logger=logger)
@@ -91,6 +94,8 @@ def _load_provider_from_dir(provider_dir: Path) -> Optional[CronScheduler]:
     from cron.scheduler_provider import CronScheduler
     name = provider_dir.name
     is_bundled = _is_bundled(provider_dir)
+    if _loader.removed_refusal(name, provider_dir, bundled=is_bundled, kind="Cron provider", logger=logger):
+        return None
     namespace = None if is_bundled else _loader.user_namespace(_USER_NAMESPACE, provider_dir)
     module_name = f"{__package__}.{name}" if namespace is None else f"{namespace}.{name}"
     from hermes_cli.plugin_isolation import user_plugin_host

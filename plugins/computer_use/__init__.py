@@ -64,6 +64,9 @@ def load_computer_use_provider(name: str) -> Optional[ComputerUseProvider]:
     if _loader.refused_as_disabled(name, provider_dir, bundled=provider_dir.parent == _CU_PLUGINS_DIR,
                                    kind="Computer-use provider", logger=logger):
         return None
+    if _loader.removed_refusal(name, provider_dir, bundled=provider_dir.parent == _CU_PLUGINS_DIR,
+                               kind="Computer-use provider", logger=logger):
+        return None
     return _loader.load_named(name, provider_dir, _load_provider_from_dir, kind="Computer-use provider",
                               noun="provider", logger=logger)
 
@@ -76,6 +79,9 @@ def _load_provider_from_dir(provider_dir: Path) -> Optional[ComputerUseProvider]
     from hermes_cli.plugin_sdk import declared_computer_use
     from tools.computer_use.backend import ComputerUseProvider
     name = provider_dir.name
+    is_bundled = provider_dir.parent == _CU_PLUGINS_DIR
+    if _loader.removed_refusal(name, provider_dir, bundled=is_bundled, kind="Computer-use provider", logger=logger):
+        return None
     namespace = None if provider_dir.parent == _CU_PLUGINS_DIR else _loader.user_namespace(_USER_NAMESPACE, provider_dir)
     mod = _loader.load_plugin_module(
         f"{__package__}.{name}" if namespace is None else f"{namespace}.{name}", provider_dir,

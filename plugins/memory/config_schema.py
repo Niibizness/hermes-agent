@@ -102,18 +102,25 @@ def get_provider_config_schema(name: str) -> ProviderConfigSchema | None:
     from plugins.memory import find_provider_dir, parked_provider_notice
 
     provider_dir = find_provider_dir(name)
-    path = provider_dir / "config_schema.py" if provider_dir else None
-    if path is None or not path.is_file():
+    if provider_dir is None:
+        return None
+    path = provider_dir / "config_schema.py"
+    if not path.is_file():
         return None
     if notice := parked_provider_notice(name):
         raise ProviderTurnedOffError(notice)
+
+    from plugins import plugin_loader as _loader
+    from plugins.memory import _is_bundled
+    if _loader.removed_refusal(name, provider_dir, bundled=_is_bundled(provider_dir),
+                               kind="Memory provider", logger=_log):
+        return None
 
     key = str(path)
     if key in _SCHEMA_CACHE:
         return _SCHEMA_CACHE[key]
 
     try:
-        from plugins.memory import _is_bundled
         from hermes_cli.plugin_isolation import user_plugin_host
         host = None if _is_bundled(provider_dir) else user_plugin_host()
         if host is not None:  # plugins.isolation: host — a user schema file is user code too

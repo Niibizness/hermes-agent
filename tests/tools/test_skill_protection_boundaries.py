@@ -158,3 +158,60 @@ def test_archive_refuses_parent_with_locked_nested_skill(skills):
     assert "nested-child" in message
     assert (skills / "outer-archive" / "SKILL.md").exists()
     assert (skills / "outer-archive" / "nested-child" / "SKILL.md").exists()
+
+
+def test_background_review_delete_refuses_parent_with_user_owned_nested_skill(skills):
+    from tools.skill_provenance import reset_current_write_origin, set_current_write_origin
+
+    with _isolated(skills):
+        assert _create_skill("outer-bg-owned", _content("outer-bg-owned"))["success"]
+        assert _create_skill("umbrella", _content("umbrella"))["success"]
+        child = skills / "outer-bg-owned" / "nested-user"
+        child.mkdir()
+        (child / "SKILL.md").write_text(_content("nested-user"), encoding="utf-8")
+        skill_usage.record_created("outer-bg-owned", agent_created=True)
+
+        token = set_current_write_origin("background_review")
+        try:
+            result = json.loads(skill_manage(
+                action="delete", name="outer-bg-owned", absorbed_into="umbrella"))
+        finally:
+            reset_current_write_origin(token)
+
+    assert result["success"] is False
+    assert "nested-user" in result["error"]
+    assert "user-owned" in result["error"]
+    assert (skills / "outer-bg-owned" / "SKILL.md").exists()
+    assert (skills / "outer-bg-owned" / "nested-user" / "SKILL.md").exists()
+
+
+@pytest.mark.parametrize("context", ["background_review", "curator"])
+def test_autonomous_archive_refuses_parent_with_user_owned_nested_skill(skills, context):
+    from tools.skill_ledger import reset_ledger_actor, set_ledger_actor
+    from tools.skill_provenance import reset_current_write_origin, set_current_write_origin
+
+    with _isolated(skills):
+        assert _create_skill("outer-auto-owned", _content("outer-auto-owned"))["success"]
+        child = skills / "outer-auto-owned" / "nested-user"
+        child.mkdir()
+        (child / "SKILL.md").write_text(_content("nested-user"), encoding="utf-8")
+        skill_usage.record_created("outer-auto-owned", agent_created=True)
+
+        if context == "background_review":
+            token = set_current_write_origin("background_review")
+            try:
+                ok, message = skill_usage.archive_skill("outer-auto-owned")
+            finally:
+                reset_current_write_origin(token)
+        else:
+            token = set_ledger_actor("curator")
+            try:
+                ok, message = skill_usage.archive_skill("outer-auto-owned")
+            finally:
+                reset_ledger_actor(token)
+
+    assert ok is False
+    assert "nested-user" in message
+    assert "user-owned" in message
+    assert (skills / "outer-auto-owned" / "SKILL.md").exists()
+    assert (skills / "outer-auto-owned" / "nested-user" / "SKILL.md").exists()

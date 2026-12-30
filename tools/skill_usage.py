@@ -24,6 +24,7 @@ from hermes_constants import get_hermes_home
 from agent import skill_utils
 from agent.skill_utils import (
     external_skill_roots, is_excluded_skill_path, is_external_skill_path, iter_installed_skill_mds)
+from tools import skill_ledger, skill_provenance
 from utils import atomic_write_text
 from utils.files import read_regular_text
 
@@ -293,14 +294,22 @@ def _descendant_skill_dirs(skill_dir: Path) -> list[Path]:
     return dirs
 
 
+def _autonomous_skill_maintenance() -> bool:
+    """True for the background review fork or the curator's deterministic pass (not a user CLI action)."""
+    return skill_provenance.is_background_review() or skill_ledger.derive_actor() == "curator"
+
+
 def descendant_protection_guard(skill_dir: Path) -> Optional[str]:
     """Refusal message when *skill_dir* contains a separately locked, pinned or essential nested
-    skill whose own guards would be bypassed by recursively deleting/archiving the parent tree."""
+    skill whose own guards would be bypassed by recursively deleting/archiving the parent tree.
+    Autonomous maintenance also refuses to archive a nested skill the user owns (no
+    ``created_by: agent`` record), matching the child's own background-review delete guard."""
     skill_dir = Path(skill_dir)
     children = _descendant_skill_dirs(skill_dir)
     if not children:
         return None
     usage = load_usage()
+    autonomous = _autonomous_skill_maintenance()
     for child in children:
         name = read_skill_name(child / "SKILL.md", fallback=child.name)
         candidates = list(dict.fromkeys(c for c in (child.name, name) if c))
@@ -317,6 +326,11 @@ def descendant_protection_guard(skill_dir: Path) -> Optional[str]:
         if pinned:
             return (f"Refusing to delete or archive '{skill_dir.name}': it contains pinned nested "
                     f"skill '{pinned}'. Ask the user to run `hermes curator unpin {pinned}` first.")
+        if autonomous and not any(_is_curator_managed_record(usage.get(c)) for c in candidates):
+            label = candidates[0] if candidates else child.name
+            return (f"Refusing autonomous delete or archive of '{skill_dir.name}': it contains nested "
+                    f"skill '{label}', which is user-owned (not curator-managed). Run "
+                    f"`hermes curator adopt {label}` to opt it in.")
     return None
 
 
