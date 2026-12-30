@@ -493,6 +493,7 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 | `dashboard.compute_host_respawn_max` | `3` |  |  | [Advanced settings](./advanced-settings.md) |
 | `dashboard.drain_auth.min_secret_chars` | `43` |  |  | [Hermes Agent Configuration](../user-guide/configuration.mdx) |
 | `dashboard.drain_auth.scope` | `"drain"` |  |  | [Hermes Agent Configuration](../user-guide/configuration.mdx) |
+| `dashboard.hsts` | `false` |  |  | [Webapp Authentication](../user-guide/features/webapp-auth.md) |
 | `dashboard.oauth.client_id` | empty |  |  | [Webapp Authentication](../user-guide/features/webapp-auth.md) |
 | `dashboard.oauth.portal_url` | empty |  |  | [Webapp Authentication](../user-guide/features/webapp-auth.md) |
 | `dashboard.public_url` | empty |  |  | [Hermes Agent Configuration](../user-guide/configuration.mdx) |
@@ -574,6 +575,7 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 
 | Setting | Default | Environment | Flag | Explained in |
 |---|---|---|---|---|
+| `discord.allow_all_mentions_in_direct_sends` | `false` |  |  | [Discord](../user-guide/messaging/discord.md) |
 | `discord.allow_any_attachment` | `false` |  |  | [Discord](../user-guide/messaging/discord.md) |
 | `discord.allowed_channels` | empty |  |  | [Discord](../user-guide/messaging/discord.md) |
 | `discord.approval_mentions` | `false` |  |  | [Advanced settings](./advanced-settings.md) |
@@ -1133,7 +1135,7 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 | `security.allow_data_training_tiers_noninteractive` | `false` |  |  | [Configuring Models](../user-guide/configuring-models.md) |
 | `security.allow_lazy_installs` | `true` |  |  | [Hermes Docker Setup](../user-guide/docker.md) |
 | `security.allow_private_urls` | `false` |  |  | [Hermes Agent Configuration](../user-guide/configuration.mdx) |
-| `security.approval.transport` | `"builtin"` |  |  | [Build a Hermes Plugin](../developer-guide/plugins/index.md) |
+| `security.approval.transport` | `"builtin"` |  |  | [Plugins](../user-guide/features/plugins.md) |
 | `security.approval.transport_fallback` | `"deny"` |  |  | [Plugins](../user-guide/features/plugins.md) |
 | `security.fake_ip_ranges` | empty |  |  | [Security](../user-guide/security.md) |
 | `security.protected_instruction_extra_patterns` | empty |  |  | [Advanced settings](./advanced-settings.md) |
