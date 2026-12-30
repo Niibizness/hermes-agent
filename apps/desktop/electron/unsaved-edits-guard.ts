@@ -157,3 +157,24 @@ export function confirmTeardownDiscardsUnsaved(
 ): Promise<null | { error: string; message: string; ok: false }> {
   return confirmUpdateDiscardsUnsaved(options.reports(), options.parent(), options.host, options.action ?? 'update')
 }
+
+/** Re-check dirty drafts and seal every window with restart progress before teardown. */
+export async function confirmTeardownGatedUnsaved(
+  options: TeardownUnsavedCheckOptions & {
+    emitProgress: (payload: { message: string; percent: number; stage: 'restart' }) => void
+  }
+): Promise<null | { error: string; message: string; ok: false }> {
+  const declined = await confirmTeardownDiscardsUnsaved(options)
+
+  if (declined) {
+    return declined
+  }
+
+  options.emitProgress({
+    stage: 'restart',
+    message: 'Restarting Hermes to install the update.',
+    percent: 100
+  })
+
+  return null
+}

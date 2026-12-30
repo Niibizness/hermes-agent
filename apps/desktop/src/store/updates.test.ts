@@ -1651,7 +1651,6 @@ describe('startUpdatePoller', () => {
     startUpdatePoller()
     await vi.advanceTimersByTimeAsync(0)
     const progress = onProgressMock.mock.calls[0][0] as (event: DesktopUpdateProgress) => void
-
     progress({ at: 1, error: null, message: 'Checking saved-state compatibility.', percent: null, stage: 'prepare' })
     expect($updateApply.get().applying).toBe(true)
     progress({
@@ -1661,9 +1660,7 @@ describe('startUpdatePoller', () => {
       percent: null,
       stage: 'error'
     })
-
     expect($updateApply.get()).toMatchObject({ applying: false, stage: 'error', message: 'Hermes kept your install.' })
-
     progress({ at: 3, error: null, message: 'Checking saved-state compatibility.', percent: null, stage: 'prepare' })
     expect($updateApply.get().applying).toBe(true)
     progress({ at: 4, error: null, message: '', percent: null, stage: 'idle' })
@@ -1676,7 +1673,6 @@ describe('startUpdatePoller', () => {
     startUpdatePoller()
     await vi.advanceTimersByTimeAsync(0)
     const progress = onProgressMock.mock.calls[0][0] as (event: DesktopUpdateProgress) => void
-
     progress({
       at: 1,
       error: null,
@@ -1684,7 +1680,6 @@ describe('startUpdatePoller', () => {
       percent: 100,
       stage: 'restart'
     })
-
     expect($updateOverlayOpen.get()).toBe(true)
     expect($updateOverlayTarget.get()).toBe('client')
     expect($updateApply.get()).toMatchObject({ applying: false, stage: 'restart' })

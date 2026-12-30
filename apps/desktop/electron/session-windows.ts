@@ -216,6 +216,44 @@ export function sessionWindowKey(sessionId: unknown, owner?: unknown, fallbackPr
   return JSON.stringify([normalized.connectionId ?? LOCAL_CONNECTION_ID, normalized.profile, id])
 }
 
+/** Resolve a pop-out request into a canonical session id and owner route, or null. */
+function resolveSessionWindowTarget(
+  sessionId: unknown,
+  value: unknown,
+  fallbackProfile?: null | string
+): { id: string; owner: SessionWindowOwner } | null {
+  const id = typeof sessionId === 'string' ? sessionId.trim() : ''
+
+  if (!id) {
+    return null
+  }
+
+  const owner = normalizeSessionWindowOwner(value, fallbackProfile)
+
+  return owner ? { id, owner } : null
+}
+
+/** Open or focus a pop-out for the requested owner route. */
+function openSessionWindow(
+  registry: { openOrFocus: (sessionId: string, factory: () => unknown, owner?: SessionWindowOwner) => unknown },
+  sessionId: unknown,
+  { connectionId = null, profile = null, watch = false }: { connectionId?: null | string; profile?: null | string; watch?: boolean } = {},
+  fallbackProfile?: null | string,
+  spawn?: (options: { connectionId: null | string; sessionId: string; profile: string; watch: boolean }) => unknown
+): unknown {
+  const target = resolveSessionWindowTarget(sessionId, { connectionId, profile }, fallbackProfile)
+
+  if (!target || !spawn) {
+    return null
+  }
+
+  return registry.openOrFocus(
+    target.id,
+    () => spawn({ connectionId: target.owner.connectionId, sessionId: target.id, profile: target.owner.profile, watch }),
+    target.owner
+  )
+}
+
 // A small registry keyed by sessionId that guarantees one window per chat:
 // opening a session that already has a live window focuses it instead of
 // spawning a duplicate, and a window removes itself from the registry when it
@@ -288,6 +326,8 @@ export {
   createSessionWindowRegistry,
   instanceWindowBounds,
   LOCAL_CONNECTION_ID,
+  openSessionWindow,
+  resolveSessionWindowTarget,
   SESSION_WINDOW_MIN_HEIGHT,
   SESSION_WINDOW_MIN_WIDTH
 }

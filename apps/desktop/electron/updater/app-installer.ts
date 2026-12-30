@@ -324,6 +324,22 @@ export class AppInstallerStrategy {
     return refusal
   }
 
+  private async refreshPrepared(appinstallerUrl: string): Promise<string | undefined> {
+    if (!this.prepared || this.deps.feed || !this.deps.readDescriptorVersion) {
+      return undefined
+    }
+
+    const live = await this.readLiveFeed(appinstallerUrl).catch((): null => null)
+
+    if (live?.version && live.version !== this.prepared.version) {
+      this.prepared = null
+
+      return live.file
+    }
+
+    return undefined
+  }
+
   async apply(opts?: UpdaterApplyOptions): Promise<UpdaterApplyResultWire> {
     const asked = performance.now()
     let downloading = this.preparing !== null
@@ -385,17 +401,8 @@ export class AppInstallerStrategy {
       },
       async (stop: () => Promise<UpdaterApplyResultWire | null>): Promise<UpdaterApplyResultWire> => {
         let file: string
-        let prefetchedFile: string | undefined
+        let prefetchedFile = await this.refreshPrepared(appinstallerUrl)
         let downloaded: PreparedMsix | null = null
-
-        if (this.prepared && !this.deps.feed && this.deps.readDescriptorVersion) {
-          const live = await this.readLiveFeed(appinstallerUrl).catch((): null => null)
-
-          if (live?.version && live.version !== this.prepared.version) {
-            this.prepared = null
-            prefetchedFile = live.file
-          }
-        }
 
         if (this.prepared && !this.deps.feed) {
           file = this.prepared.descriptorFile
@@ -450,10 +457,10 @@ export class AppInstallerStrategy {
             : 'Applying the Hermes update — the window will close and the App Installer will finish.',
           percent: 100
         })
-        const refusal = await stop()
+        const stopRefusal = await stop()
 
-        if (refusal) {
-          return refusal
+        if (stopRefusal) {
+          return stopRefusal
         }
 
         // The relaunch waiter registers a staged package. Otherwise App Installer opens the local

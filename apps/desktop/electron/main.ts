@@ -62,6 +62,7 @@ import {
   withRetry
 } from './api-transport'
 import { installAppEntryNavigationGuard } from './app-entry-navigation'
+import { settleAppExit } from './app-clean-exit'
 import { appIconCandidates, resolveAppIcon, shouldOverrideDockIcon } from './app-icon'
 import { createAppRelauncher, relaunchApp, restartRelaunchArgs } from './app-relaunch'
 import {
@@ -371,7 +372,6 @@ import { purgeLegacyPortalCookiesOnce } from './legacy-portal-cookie-purge'
 import { fetchLinkTitle, resolveFaviconCached } from './link-metadata'
 import { CHROMIUM_LOG_FILENAME, enableLinuxCrashDiagnostics, linuxCrashDiagnostics } from './linux-crash-diagnostics'
 import {
-  clearLinuxGpuBootMarker,
   createLinuxGpuBootWindow,
   decideLinuxGpuLaunch,
   disableGpuSwitchNeededForReason,
@@ -639,6 +639,7 @@ import {
   createSessionWindowRegistry,
   instanceWindowBounds,
   normalizeSessionWindowOwner,
+  openSessionWindow,
   SESSION_WINDOW_MIN_HEIGHT,
   SESSION_WINDOW_MIN_WIDTH
 } from './session-windows'
@@ -683,7 +684,7 @@ import {
 } from './translucency'
 import { tryReadUiPreferences, uiPreferencesPath, uiPreferencesRoot } from './ui-preferences'
 import { registerMachineUiPreferences } from './ui-preferences-ipc'
-import { confirmQuit, confirmTeardownDiscardsUnsaved, confirmUpdateDiscardsUnsaved, installUnsavedEditsUnloadGuard, revealUnsavedWindow } from './unsaved-edits-guard'
+import { confirmQuit, confirmTeardownGatedUnsaved, confirmUpdateDiscardsUnsaved, installUnsavedEditsUnloadGuard, revealUnsavedWindow } from './unsaved-edits-guard'
 import {
   UPDATE_HANDOFF_DWELL_MS,
   UPDATE_WAIT_POLL_MS,
@@ -782,7 +783,6 @@ import {
 import {
   alreadyHasNoSandbox,
   buildNoSandboxRelaunchArgs,
-  clearWindowsSandboxBootMarker,
   decideWindowsSandboxLaunch,
   fallbackMarker,
   grantAllApplicationPackagesAcl,
@@ -1350,14 +1350,7 @@ const crashRecovery = createCrashRecoveryTracker({
 })
 
 // A deliberate exit is no crash and no GPU failure: settle every witness the next launch reads.
-function settleExit() {
-  crashRecovery.markCleanExit()
-  nvidiaEglRecovery.cleanExit()
-  // #124843: a clean quit mid-boot must not trip next-launch --disable-gpu.
-  clearLinuxGpuBootMarker(app.getPath('userData'), linuxGpuFallbackSticky)
-  // #38216/#121954: nor next-launch --no-sandbox. Sticky fallbacks keep their marker.
-  clearWindowsSandboxBootMarker(app.getPath('userData'), windowsSandboxFallbackSticky)
-}
+const settleExit = (): void => settleAppExit({ crashRecovery, nvidiaEglRecovery, userData: app.getPath('userData'), linuxGpuSticky: linuxGpuFallbackSticky, windowsSandboxSticky: windowsSandboxFallbackSticky })
 
 // Linux: a runtime `--no-sandbox` kills renderers on /dev/shm (linux-sandbox-relaunch.ts).
 if (isPrimaryInstance) {
@@ -4137,26 +4130,7 @@ const declinedRestartForUnsavedEdits = (action: UnsavedEditsAction = 'update') =
  * handoff stops backends. When it passes, broadcast a blocking restart progress
  * so every window seals against new edits while teardown runs.
  */
-async function confirmTeardownGatedUnsavedEdits(): Promise<UpdaterApplyResultWire | null> {
-  const declined = await confirmTeardownDiscardsUnsaved({
-    action: 'update',
-    host: dialog,
-    parent: () => BrowserWindow.getFocusedWindow() ?? unsavedEditsWindow(),
-    reports: () => activeWorkByWebContents.values()
-  })
-
-  if (declined) {
-    return declined
-  }
-
-  emitUpdateProgress({
-    stage: 'restart',
-    message: 'Restarting Hermes to install the update.',
-    percent: 100
-  })
-
-  return null
-}
+const confirmTeardownGatedUnsavedEdits = () => confirmTeardownGatedUnsaved({ action: 'update', host: dialog, parent: () => BrowserWindow.getFocusedWindow() ?? unsavedEditsWindow(), reports: () => activeWorkByWebContents.values(), emitProgress: emitUpdateProgress })
 
 // applyUpdates — hand off to the installer's --update flow, then exit.
 //
@@ -11120,32 +11094,7 @@ function spawnSecondaryWindow({
 }
 
 // Open (or focus) a standalone window for a single chat session.
-function createSessionWindow(
-  sessionId: unknown,
-  {
-    connectionId = null,
-    profile = null,
-    watch = false
-  }: { connectionId?: null | string; profile?: null | string; watch?: boolean } = {}
-) {
-  const id = typeof sessionId === 'string' ? sessionId.trim() : ''
-
-  if (!id) {
-    return null
-  }
-
-  const owner = normalizeSessionWindowOwner({ connectionId, profile }, primaryProfileKey())
-
-  if (!owner) {
-    return null
-  }
-
-  return sessionWindows.openOrFocus(
-    id,
-    () => spawnSecondaryWindow({ connectionId: owner.connectionId, sessionId: id, profile: owner.profile, watch }),
-    owner
-  )
-}
+const createSessionWindow = (sessionId: unknown, opts: { connectionId?: null | string; profile?: null | string; watch?: boolean } = {}) => openSessionWindow(sessionWindows, sessionId, opts, primaryProfileKey(), spawnSecondaryWindow)
 
 // Popped-out in-app Browser: same webview + address bar as a docked Browser
 // tab, in its own OS window. One window per tab id (re-open focuses); closing
@@ -12982,10 +12931,7 @@ ipcMain.handle('hermes:window:openSession', async (_event, sessionId, opts) => {
     return { ok: false, error: 'invalid-session-id' }
   }
 
-  const owner = normalizeSessionWindowOwner(
-    { connectionId: opts?.connectionId, profile: opts?.profile },
-    primaryProfileKey()
-  )
+  const owner = normalizeSessionWindowOwner(opts, primaryProfileKey())
 
   if (!owner) {
     return { ok: false, error: 'invalid-owner-route' }
