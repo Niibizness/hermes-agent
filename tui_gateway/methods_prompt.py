@@ -743,6 +743,11 @@ def _run_after_agent_ready(
 _TRUNCATION_PARAMS = (
     "truncate_before_user_ordinal", "truncate_before_row_id", "truncate_before_message_id")
 
+# Returned by ``_lock_in_submit_turn`` when another submit claimed the idle session
+# between prompt.submit's busy check and the final admission lock: the caller must
+# re-enter the busy loop instead of treating this as an ownership refusal.
+_SUBMIT_TURN_RETRY = object()
+
 #: The refusal reason when the owner's FIFO could not take a typed prompt (RT-37): transient, the
 #: gateway's turn ends on its own, so the client offers "send when the turn ends", not a new chat.
 SESSION_OWNER_BUSY = "SESSION_OWNER_BUSY"
@@ -823,6 +828,11 @@ def _lock_in_submit_turn(
     with _session_turn_admission(session) as admitted:
         if not admitted:
             return _err(rid, 5035, "backend is retiring; reconnect to continue"), fields
+        # The idle check ran before this lock: a concurrent submit can claim ``running``
+        # in between. Re-check before truncation/mutation and bounce to the busy loop so
+        # only one submit starts a turn (never truncate or overwrite its claim).
+        if session.get("running"):
+            return _SUBMIT_TURN_RETRY, fields
         # The ownership check above ran before this lock: the idle reaper (which releases under it) may have
         # freed the lease since, and another surface claimed and extended the transcript. Re-claim here,
         # before the cut and the turn's writes; a refusal (an ActiveSessionRefusal str) writes nothing.
@@ -868,6 +878,8 @@ def _claim_submit_turn(
             return _ok(rid, {"status": "cancelled"}), {}, None  # ty: ignore[unresolved-reference]  # server globals
     err, fields = _lock_in_submit_turn(
         rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind)
+    if err is _SUBMIT_TURN_RETRY:
+        return err, {}, None
     if isinstance(err, str):  # the idle reaper released the lease after the precheck; nothing was written
         return _slot_refusal(rid, sid, session, original, params, err, internal_hosted_submit), {}, None
     return err, fields, text
@@ -958,36 +970,41 @@ def _(rid, params: dict) -> dict:
     # history_lock is released (a non-interruptible tool may hold it); if the old turn
     # finished between the two acquisitions, retry the claim rather than strand this
     # prompt in a queue whose drain already ran.
-    while True:
-        with session["history_lock"]:
-            if not session.get("running"):
-                break
-            if internal_hosted_submit:
-                return _err(rid, 4091, "hosted room member session is busy")
-            busy_transport = t or session.get("transport")
-        if has_truncation:
-            # A rewind/edit/restore/regenerate must land as a truncation, never as a
-            # steered correction or a plain follow-up queued to run after the live
-            # turn — either would silently drop the history cut the user asked for.
-            # Signal busy so the caller's own interrupt-then-retry loop (already
-            # built for exactly this race — see desktop's `runRewindSubmit`) waits
-            # for `running` to clear and resubmits with the truncation intact.
-            return _err(rid, 4009, "session busy")
-        busy_response = _handle_busy_submit(
-            rid, sid, session, text, busy_transport, queued=bool(params.get("queued")), turn_author=turn_author,
-            display_kind=display_kind, display_metadata=display_metadata, goal_resume=params.get("goal_resume"),
-            hud_turn=hud_turn)
-        if busy_response is not None:
-            return busy_response
     raw_rebind_ids = params.get("rebind_survivor_row_ids")
     requested_rebind_ids = (
         {r for r in raw_rebind_ids if isinstance(r, int) and not isinstance(r, bool)}
         if isinstance(raw_rebind_ids, list) else None)
-    err, survivor_fields, text = _claim_submit_turn(
-        rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
-        internal_hosted_submit)
-    if err is not None:
-        return err
+    while True:
+        with session["history_lock"]:
+            busy = bool(session.get("running"))
+            if busy and internal_hosted_submit:
+                return _err(rid, 4091, "hosted room member session is busy")
+            busy_transport = t or session.get("transport")
+        if busy:
+            if has_truncation:
+                # A rewind/edit/restore/regenerate must land as a truncation, never as a
+                # steered correction or a plain follow-up queued to run after the live
+                # turn — either would silently drop the history cut the user asked for.
+                # Signal busy so the caller's own interrupt-then-retry loop (already
+                # built for exactly this race — see desktop's `runRewindSubmit`) waits
+                # for `running` to clear and resubmits with the truncation intact.
+                return _err(rid, 4009, "session busy")
+            busy_response = _handle_busy_submit(
+                rid, sid, session, text, busy_transport, queued=bool(params.get("queued")),
+                turn_author=turn_author, display_kind=display_kind, display_metadata=display_metadata,
+                goal_resume=params.get("goal_resume"), hud_turn=hud_turn)
+            if busy_response is not None:
+                return busy_response
+            continue
+        claim_err, claim_fields, claim_text = _claim_submit_turn(
+            rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
+            internal_hosted_submit)
+        if claim_err is _SUBMIT_TURN_RETRY:
+            continue  # another submit won the idle race: re-check running and take the busy path
+        if claim_err is not None:
+            return claim_err
+        survivor_fields, text = claim_fields, claim_text
+        break
     session["hud_turn"] = hud_turn  # only now: a queued or refused prompt never marks another's turn
     if turn_isolation:
         if turn_author:

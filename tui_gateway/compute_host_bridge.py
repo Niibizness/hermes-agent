@@ -305,18 +305,24 @@ def _apply_compute_host_metadata_mirror(session: dict, frame: dict | None) -> No
         session["_metadata_mirror_updated_at"] = time.time()
 
 
-def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -> None:
+def _on_compute_host_turn_done(
+    rid: str, sid: str, session: dict, frame: dict, *, dispatched_model_switch: Any = None,
+    dispatched_model_switch_known: bool = False,
+) -> None:
     with session["history_lock"]:
         _compute_host_adopt_frame_meta(session, frame)
         session["running"] = False
         session["last_active"] = time.time()
         _clear_inflight_turn(session)
         session.pop("_compute_host_open_request", None)
-    # The isolated turn carried the queued model switch to the compute host, whose
-    # turn thread applied it. Clear the server-side stash so it isn't re-forwarded
-    # (kept on error so the fail-open in-process path can still apply it).
-    if frame.get("type") != "turn.error":
-        session.pop("pending_model_switch", None)
+        # The isolated turn carried the queued model switch to the compute host, whose
+        # turn thread applied it. Clear ONLY the selection this turn dispatched; a newer
+        # pick stashed while it ran stays for the next frame. (kept on error so the
+        # fail-open in-process path can still apply it).
+        if frame.get("type") != "turn.error" and (
+                not dispatched_model_switch_known
+                or session.get("pending_model_switch") is dispatched_model_switch):
+            session.pop("pending_model_switch", None)
     if frame.get("type") == "turn.error":
         message = str(frame.get("message") or "compute host turn failed")
         _emit("message.complete", sid, {"text": f"Error: {message}", "status": "error"})
@@ -342,6 +348,9 @@ def _submit_prompt_to_compute_host(
     # Caller JSON-RPC ids may repeat across sockets and turns. Use an opaque
     # dispatch lifetime token, installed before a fast child can send activity.
     turn_id = frame["turn_id"] = frame["request_id"] = uuid.uuid4().hex
+    # The exact pending selection object this frame carries (identity, not equality: a
+    # same-model re-pick is still a newer selection and must survive the old turn's end).
+    dispatched_model_switch = frame.get("pending_model_switch")
     with session["history_lock"]:
         session["_compute_host_turn_id"] = turn_id
         session.pop("_compute_host_activity_ns", None)
@@ -355,7 +364,9 @@ def _submit_prompt_to_compute_host(
                     return
                 session.pop("_compute_host_turn_id", None)
                 session.pop("_compute_host_activity_ns", None)
-            _on_compute_host_turn_done(rid, sid, session, done)
+            _on_compute_host_turn_done(
+                rid, sid, session, done,
+                dispatched_model_switch=dispatched_model_switch, dispatched_model_switch_known=True)
     try:
         _get_compute_host_supervisor(cfg).submit_turn(frame, on_complete=_complete)
     except Exception as exc:

@@ -779,8 +779,14 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
         # model before the turn runs (#29923 review defect). Any config.yaml change is adopted on the NEXT
         # turn, after the finally-restore below.
         _apply_pending_model_switch(sid, session)
-        _sync_agent_model_with_config(sid, session)
-        _sync_agent_compression_with_config(sid, session)
+        # A deferred /model --once pick creates its restore snapshot during the switch. Move
+        # that newly created snapshot into THIS turn (and skip the config sync for the
+        # override) so the temporary model runs for one turn, not two.
+        if st.one_turn_restore is None:
+            st.one_turn_restore = session.pop("one_turn_model_restore", None)
+        if not st.one_turn_restore:
+            _sync_agent_model_with_config(sid, session)
+            _sync_agent_compression_with_config(sid, session)
     _sync_agent_fallback_with_config(sid, session)  # chain added after the chat opened reaches this turn
     _sync_bot_capabilities(sid, session)  # Bot Chat: adopt Settings->Capabilities edits
     user_device_sidecar.sync_agent(sid, session, lambda: _rebuild_for_user_device(sid, session))

@@ -251,10 +251,14 @@ class HostSupervisor:
             raise
         return request_id
 
-    def interrupt(self, sid: str, *, request_id: str | None = None) -> None:
+    def interrupt(self, sid: str, *, request_id: str | None = None, preserve_queued: bool = False) -> None:
         self.start()
-        self._send_frame(
-            {"type": "interrupt", "sid": sid, "request_id": request_id or uuid.uuid4().hex})
+        frame = {"type": "interrupt", "sid": sid, "request_id": request_id or uuid.uuid4().hex}
+        if preserve_queued:
+            # Busy replacement (interrupt-for-next-prompt): keep the child's queued-prompt
+            # generation/queue intact so the parent's queued replacement is admitted.
+            frame["preserve_queued"] = True
+        self._send_frame(frame)
 
     def has_pending_turn(self, sid: str) -> bool:
         """True when a host completion callback is still registered for ``sid``.

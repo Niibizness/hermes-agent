@@ -196,7 +196,10 @@ class ComputeHost:
                 return
             # In the child the shared helper interrupts the local agent and releases this
             # process's pending clarify Event (the parent only has a metadata mirror).
-            server._interrupt_session_turn(sid, session)
+            # A busy replacement interrupt must keep the child's queue generation so the
+            # replacement prompt queued in the parent is admitted (not rejected as stale).
+            server._interrupt_session_turn(
+                sid, session, preserve_queued=bool(frame.get("preserve_queued")))
             self._reply("interrupt.ack", sid, request_id, applied=True, applied_ns=now_ns())
         self._guarded(frame, "interrupt.ack", body, applied=False)
 

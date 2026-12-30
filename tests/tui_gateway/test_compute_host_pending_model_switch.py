@@ -78,3 +78,48 @@ def test_compute_host_turn_done_clears_pending_switch_on_success(monkeypatch):
         assert session["pending_model_switch"]["raw"] == "anthropic/claude-sonnet-4.6"
     finally:
         server._sessions.pop("sid-done", None)
+
+
+def test_selection_made_while_isolated_turn_runs_survives_its_completion(monkeypatch):
+    """A model picked after A's frame was sent is not erased when A completes."""
+    sid = "sid-switch-race"
+    frames = []
+    callbacks = []
+
+    class _Supervisor:
+        def submit_turn(self, frame, *, on_complete=None):
+            frames.append(frame)
+            callbacks.append(on_complete)
+            return frame["request_id"]
+
+    monkeypatch.setattr(server, "_emit", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_load_cfg", lambda: {})
+    monkeypatch.setattr(server, "_get_compute_host_supervisor", lambda cfg=None: _Supervisor())
+    session = _session(running=True, _compute_host_active=True)
+    server._sessions[sid] = session
+    try:
+        first = server._submit_prompt_to_compute_host("r1", sid, session, "turn A")
+        assert first["result"]["status"] == "streaming"
+        assert frames[0]["pending_model_switch"] is None
+
+        # User picks B while A is still running in the child.
+        config_resp = server.handle_request({
+            "id": "cfg", "method": "config.set",
+            "params": {"session_id": sid, "key": "model", "value": "anthropic/claude-sonnet-4.6"},
+        })
+        assert config_resp["result"]["deferred"] is True
+        pending_b = session["pending_model_switch"]
+        assert pending_b["raw"] == "anthropic/claude-sonnet-4.6"
+
+        callbacks[0]({"type": "turn.end", "sid": sid, "request_id": "r1",
+                      "session_info_emitted": True})
+        assert session.get("pending_model_switch") is pending_b
+
+        second = server._submit_prompt_to_compute_host("r2", sid, session, "turn B")
+        assert second["result"]["status"] == "streaming"
+        assert frames[1]["pending_model_switch"]["raw"] == "anthropic/claude-sonnet-4.6"
+        callbacks[1]({"type": "turn.end", "sid": sid, "request_id": "r2",
+                      "session_info_emitted": True})
+        assert "pending_model_switch" not in session
+    finally:
+        server._sessions.pop(sid, None)
