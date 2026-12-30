@@ -9,7 +9,7 @@ description: "The native Hermes desktop app and browser Webapp — chat with str
 
 The Hermes desktop app is a native app built around the **same** agent you get from the CLI and the gateway: same config, same API keys, same sessions, same skills, same memory. It drives the same Hermes Agent core through a graphical workspace. Everything you configure in the terminal carries over, and everything you do in the app shows up back in the CLI.
 
-It runs on **macOS (Apple Silicon), Windows, and Linux**. Packaged bundles cover macOS (DMG/ZIP) and Windows (Microsoft Store and `.appinstaller` MSIX). Linux AppImages are built on canary and opt-in `--with linux` stable releases, but no download page lists them yet. [Platform Support](../getting-started/platform-support.md) lists the OS versions each bundle requires and the installers to use on other systems.
+It runs on **macOS (Apple Silicon), Windows, and Linux**. Packaged bundles cover macOS (DMG/ZIP) and Windows (Microsoft Store and `.appinstaller` MSIX). Linux AppImages come with [Canary](../getting-started/updating.md#canary-nightly-builds) and with Stable releases that include Linux. [Platform Support](../getting-started/platform-support.md) lists the OS versions each bundle requires and the installers to use on other systems.
 
 :::tip[Which interface is which?]
 Hermes ships several front ends that all talk to the same agent and share state:
@@ -62,7 +62,10 @@ stays visible when sessions are hidden. Sessions appear only in Chats; other glo
 use that space, and returning to Chats preserves your sidebar visibility preference.
 
 Enabled plugins that contribute pages appear beneath Routines in the rail.
-Select a page to open it; use the Plugins tab in Capabilities to manage plugin settings. Pinned chats
+Select a page to open it; when you return to Chats you land back in the conversation you left,
+on the same machine and agent. If you were working in a split or a stacked tab, Chats brings that
+conversation back to the front for as long as its tab is open; a tab you closed stays closed, and
+choosing a different chat replaces it. Use the Plugins tab in Capabilities to manage plugin settings. Pinned chats
 live in Pinned and are not duplicated under their agents; pinned rows show the agent name, while
 rows under an agent show age.
 Drag the line under Pinned (or focus it and use the arrow keys, Home and End) to give Pinned more or
@@ -1120,7 +1123,7 @@ clearing the entry — the latch resets and the next boot dials fresh.
 
 The build downloads the Electron runtime (~114&nbsp;MB) from `github.com/electron/electron/releases`. If the installer hangs on the **Build desktop app** step with the live output repeating `retrying attempt=…`, GitHub is being blocked or throttled on your network (firewall, proxy, or region).
 
-The build does not fall back to a mirror on its own and does not retry a failed download: a build that fails for any reason leaves the previous app untouched (stage-and-swap, see [Updating](../getting-started/updating.md#what-happens-during-an-update)), the update itself fails, and `hermes desktop --build-only --force-build` (or the next `hermes update`) runs the build again. If the failure was a corrupt cached Electron zip, delete it from `@electron/get`'s cache (`~/.cache/electron/` on Linux, `~/Library/Caches/electron/` on macOS, `%LOCALAPPDATA%\electron\Cache` on Windows) before rebuilding. `@electron/get` SHASUM-checks every download, but the checksums come from the same host, so a mirror you point it at is trusted for both.
+The build does not fall back to a mirror on its own and does not retry a failed download: a build that fails for any reason leaves the previous app untouched (stage-and-swap, see [Updating](../getting-started/updating.md#what-happens-during-an-update)), the update itself fails, and `hermes desktop --build-only --force-build` (or the next `hermes update`) runs the build again. If the failure was a corrupt cached Electron zip, delete it from `@electron/get`'s cache (`~/.cache/electron/` on Linux, `~/Library/Caches/electron/` on macOS, `%LOCALAPPDATA%\electron\Cache` on Windows) before rebuilding. The Electron zip is checked against the SHA-256 list inside the lock-pinned `electron` npm package, so a mirror has to serve the original release files. If yours serves its own Electron build on purpose, set `electron_use_remote_checksums=1` (lower case) as well: the checksums then come from the mirror, which is trusted for both.
 
 To **use a mirror** (e.g. a corporate one, or `npmmirror.com`, the de-facto Electron community mirror), set `ELECTRON_MIRROR` before installing or rebuild manually — the build honors it and never overrides one you've set:
 

@@ -35,7 +35,7 @@ from hermes_cli.config_providers import (
 )
 from hermes_cli.web_models import ConfigUpdate, EnvVarUpdate, EnvVarDelete, EnvVarReveal, CustomEndpointUpdate
 from typing import Any, Dict, List, Optional, Tuple
-from utils.url_safety import is_always_blocked_url
+from utils.url_safety import is_cloud_metadata_host
 
 _log = logging.getLogger("hermes_cli.web_server")
 config_router = APIRouter()
@@ -1276,9 +1276,12 @@ async def _probe_openai_compatible_models(base_url: str, headers: Optional[dict]
     base = base_url.rstrip("/")
     alternate = base[:-3].rstrip("/") if base.lower().endswith("/v1") else base + "/v1"
     resolved, resp = base, None
-    # Loopback and LAN stay probeable (local model servers are what this endpoint is for), but a
-    # caller-typed URL never reaches the cloud-metadata floor.
-    if is_always_blocked_url(base + "/models"):
+    # Reject typed metadata hosts before opening a client. The request hook checks the actual peer.
+    try:
+        host = urllib.parse.urlsplit(base).hostname
+    except ValueError:
+        return resolved, None
+    if is_cloud_metadata_host(host or ""):
         return resolved, None
     best_rank = -1
     async with _endpoint_probe_client(base, 8.0) as client:
@@ -1341,6 +1344,30 @@ async def _probe_transport_route(client, base_url: str, mode: str, model: str, h
             f"does not serve the {_TRANSPORT_LABELS[mode]} API. Pick the API mode it does serve.")
 
 
+async def _refuse_metadata_service(request) -> None:
+    """httpx ``request`` hook: a user-entered endpoint never reaches a cloud metadata service. The
+    address is checked on the open connection, before the request is sent, so a name that resolves
+    there is refused too. Loopback, LAN and other link-local model servers stay reachable."""
+    import httpx
+
+    def refuse(host: str) -> None:
+        if is_cloud_metadata_host(host):
+            raise httpx.ConnectError(f"{host} is a cloud metadata service", request=request)
+
+    async def on_event(name: str, info: dict) -> None:
+        if name != "connection.connect_tcp.complete":
+            return
+        stream = info["return_value"]
+        try:
+            refuse((stream.get_extra_info("server_addr") or ("",))[0])
+        except httpx.ConnectError:
+            await stream.aclose()
+            raise
+
+    refuse(request.url.host)
+    request.extensions["trace"] = on_event
+
+
 def _endpoint_probe_client(url: str, timeout: float):
     """httpx client for a user-entered endpoint probe. Local endpoints (loopback, LAN, Tailscale)
     ignore ``HTTP(S)_PROXY``: httpx honours the env/system proxy but not its bypass list, so a
@@ -1351,7 +1378,7 @@ def _endpoint_probe_client(url: str, timeout: float):
     import httpx
     from agent.model_metadata import is_local_endpoint
     return httpx.AsyncClient(timeout=httpx.Timeout(timeout), trust_env=not is_local_endpoint(url),
-                             follow_redirects=False)
+                             follow_redirects=False, event_hooks={"request": [_refuse_metadata_service]})
 
 
 @router.post("/api/providers/validate")

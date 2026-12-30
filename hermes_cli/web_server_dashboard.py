@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from hermes_cli.config import cfg_get, get_process_hermes_home
 from utils import env_var_enabled
+from utils.files import read_regular_text
 
 # Serve assets with explicit MIME types: the host's map (on Windows the
 # registry can map .js -> text/plain) must not decide the Content-Type of
@@ -793,7 +794,7 @@ def _discover_dashboard_plugins(search_dirs: Optional[list] = None) -> list:
             try:
                 if not child.is_dir() or not manifest_file.exists():
                     continue
-                data = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
+                data = json.loads(read_regular_text(manifest_file))
                 name = data.get("name", child.name)
                 if name in seen_names:
                     continue
@@ -1308,8 +1309,8 @@ def _mount_hosted_plugin_api(app, plugin: dict, api_file_name: str) -> None:
         if target is None:
             return JSONResponse({"detail": f"plugin {name!r} is not enabled in this profile"}, status_code=404)
         host, dashboard_dir, api_file = target
-        from hermes_cli.web_server_plugin_profiles import run_hosted_request
-        query, headers = request.url.query, [(k, v) for k, v in request.headers.items() if k.lower() != "host"]
+        from hermes_cli.web_server_plugin_profiles import run_hosted_request, without_gateway_credentials
+        query, headers = without_gateway_credentials(request)
         body = await request.body()
         from hermes_cli.plugin_host_http_auth import admitted_for_sensitive_route
         authenticated = admitted_for_sensitive_route(request)
