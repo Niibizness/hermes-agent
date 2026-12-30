@@ -60,8 +60,9 @@ def run_env_poller_loop(registry, session, env, log_path: str, pid_path: str, ex
             exit_code = reply.exit_code if reply else fallback_exit_code(env, q(pid_path), q(exit_path))
             if exit_code is not None:
                 # A full window may be one of several: keep polling to drain the rest of the
-                # log (and scan its watch patterns) before publishing the final result.
-                if reply is not None and reply.size - reply.offset == LOG_DELTA_WINDOW_BYTES:
+                # log (and scan its watch patterns) before publishing the final result. A
+                # window trimmed back to a UTF-8 boundary is up to 3 bytes shorter than the cap.
+                if reply is not None and reply.size - reply.offset >= LOG_DELTA_WINDOW_BYTES - 3:
                     continue
                 registry._finish_exited(session, exit_code)
                 return

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from terminal_backends.terminal_scope import TerminalPolicyUnavailable, terminal_env
 from terminal_backends.workspace_paths import _resolve_path_for_task
 
 # Raw-bytes INGEST budget for sandbox and data: sources (50 MiB). The sandbox exec-read returns
@@ -71,7 +72,9 @@ def anchor_local_media_path(src: str, task_id: Optional[str] = None):
         return p
     try:
         return _resolve_path_for_task(raw, task_id or "default")
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, TerminalPolicyUnavailable):
+        # A refusal scope's TerminalPolicyUnavailable means the media path resolution
+        # never touches the terminal: fall back to the unanchored Path.
         return p
 
 
@@ -251,8 +254,12 @@ def _is_local_terminal_backend() -> bool:
     from terminal_backends.hosted_scope import hosted_scope
     if hosted_scope() is not None:
         return False
-    from terminal_backends.terminal_scope import terminal_env
-    return terminal_env("TERMINAL_ENV", "local").strip().lower() in ("local", "")
+    try:
+        return terminal_env("TERMINAL_ENV", "local").strip().lower() in ("local", "")
+    except TerminalPolicyUnavailable:
+        # A refusal scope leaves the profile's backend unreadable: fail closed to the
+        # sandbox path rather than assuming host access or crashing media resolution.
+        return False
 
 
 # Host-side media caches: the only host paths vision may read under a non-local backend

@@ -45,12 +45,14 @@ def log_delta_command(quoted_log_path: str, offset: int, quoted_pid_path: str, q
     growing file never sends a byte twice; a file that shrank was rotated or
     truncated, so the offset drops to 0 and the reader starts over.
 
-    While the process runs, the window end is pulled back to a UTF-8 character
-    boundary (the backend decodes each ``execute()`` result on its own, so a
-    straddling multibyte char would become U+FFFD and break watch patterns at the
-    seam): up to 3 trailing continuation bytes are held for the next poll and the
-    header reports the trimmed size. After an exit no poll follows, so nothing is
-    held back and a truncated trailing sequence is delivered (decoded as U+FFFD)."""
+    While the process runs, and while a bounded window still has unread bytes
+    after it (an exit can now need several polls), the window end is pulled back
+    to a UTF-8 character boundary (the backend decodes each ``execute()`` result
+    on its own, so a straddling multibyte char would become U+FFFD and break
+    watch patterns at the seam): up to 3 trailing continuation bytes are held
+    for the next poll and the header reports the trimmed size. Only the final
+    window (``E == S``, including after an exit) is left untrimmed, so a
+    truncated trailing sequence is delivered (decoded as U+FFFD)."""
     window_cap = max_bytes if isinstance(max_bytes, int) and not isinstance(max_bytes, bool) and max_bytes > 0 else None
     bounded = f'if [ "$E" -gt $((O+{window_cap})) ]; then E=$((O+{window_cap})); fi; ' if window_cap else ""
     return (
@@ -62,7 +64,7 @@ def log_delta_command(quoted_log_path: str, offset: int, quoted_pid_path: str, q
         f'if [ "$S" -lt "$O" ]; then O=0; fi; '
         f"E=$S; "
         f"{bounded}"
-        f'case "$T" in exit:*) ;; *) '
+        f'if [ "$T" = run ] || [ "$E" -lt "$S" ]; then '
         # Scan back up to 3 continuation bytes (octal 200-277) to the lead byte; if
         # the lead's declared length (3xx=2, 34x-35x=3, 36x-37x=4) exceeds the bytes
         # present, trim to before it. Complete sequences and ASCII tails untouched.
@@ -73,7 +75,7 @@ def log_delta_command(quoted_log_path: str, offset: int, quoted_pid_path: str, q
         f"B=$(tail -c +$P {quoted_log_path} 2>/dev/null | head -c 1 | od -An -to1 | tr -dc '0-9'); "
         f'case "$B" in 3[0-3][0-7]) L=2;; 3[4-5][0-7]) L=3;; 3[6-7][0-7]) L=4;; *) L=1;; esac; '
         f'if [ "$L" -gt $((N+1)) ]; then E=$((P-1)); fi; fi; '
-        f"esac; "
+        f"fi; "
         f'echo "$E $O $T"; '
         f'if [ "$E" -gt "$O" ]; then '
         f"tail -c +$((O+1)) {quoted_log_path} 2>/dev/null | head -c $((E-O)); fi"

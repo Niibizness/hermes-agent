@@ -49,6 +49,85 @@ def test_bounded_log_command_delivers_one_window_at_a_time(tmp_path):
     assert (reply3.offset, reply3.size, reply3.delta) == (20, 25, "KLMNO")
 
 
+@pytest.mark.skipif(not shutil.which("sh"), reason="needs a POSIX sh")
+def test_bounded_exited_window_trims_utf8_boundary_and_keeps_rest(tmp_path):
+    """An exited process with a bounded window must not split a multibyte character.
+
+    The exit status used to skip the UTF-8 boundary trim because only one poll was
+    expected; a bounded drain can need several polls, so the next window would start
+    inside the character and decode it as U+FFFD.
+    """
+    log = tmp_path / "bg.log"
+    prefix = b"a" * (LOG_DELTA_WINDOW_BYTES - 1)
+    emoji = "😀".encode("utf-8")
+    suffix = b"after-window\n"
+    full = prefix + emoji + suffix
+    log.write_bytes(full)
+    pid = tmp_path / "bg.pid"
+    pid.write_text("99999999\n", encoding="ascii")  # dead pid: reads as exited
+    exit_ = tmp_path / "bg.exit"
+    exit_.write_text("0\n", encoding="ascii")
+    q = shlex.quote
+
+    first = subprocess.run(
+        ["sh", "-c", log_delta_command(q(str(log)), 0, q(str(pid)), q(str(exit_)),
+                                       max_bytes=LOG_DELTA_WINDOW_BYTES)],
+        capture_output=True, timeout=30, check=False).stdout.decode("utf-8")
+    reply = parse_log_delta_reply(first)
+    assert reply is not None
+    assert reply.exit_code == 0
+    assert (reply.offset, reply.size) == (0, LOG_DELTA_WINDOW_BYTES - 1)
+    assert reply.delta.encode("utf-8") == prefix
+    assert "\ufffd" not in reply.delta
+
+    second = subprocess.run(
+        ["sh", "-c", log_delta_command(q(str(log)), reply.size, q(str(pid)), q(str(exit_)),
+                                       max_bytes=LOG_DELTA_WINDOW_BYTES)],
+        capture_output=True, timeout=30, check=False).stdout.decode("utf-8")
+    reply2 = parse_log_delta_reply(second)
+    assert reply2 is not None
+    assert (reply2.offset, reply2.size) == (LOG_DELTA_WINDOW_BYTES - 1, len(full))
+    assert reply2.delta.encode("utf-8") == emoji + suffix
+    assert reply.delta + reply2.delta == full.decode("utf-8")
+
+
+def test_exited_poller_drains_multibyte_boundary_without_corruption(quiet_registry, tmp_path):
+    registry = quiet_registry
+    log = tmp_path / "bg.log"
+    prefix = b"a" * (LOG_DELTA_WINDOW_BYTES - 1)
+    full = prefix + "😀".encode("utf-8") + b"after-window\n"
+    log.write_bytes(full)
+    pid = tmp_path / "bg.pid"
+    pid.write_text("99999999\n", encoding="ascii")
+    exit_ = tmp_path / "bg.exit"
+    exit_.write_text("0\n", encoding="ascii")
+
+    class ShellEnv:
+        def __init__(self):
+            self.calls = 0
+
+        def execute(self, command, **_kwargs):
+            if "wc -c" not in command:
+                return {"output": "1\n" if "kill -0" in command else "0\n"}
+            self.calls += 1
+            out = subprocess.run(["sh", "-c", command], capture_output=True, timeout=30, check=False).stdout
+            return {"output": out.decode("utf-8")}  # strict: a split character would fail here
+
+    env = ShellEnv()
+    session = ProcessSession(
+        id="proc_big_utf8", command="multibyte-output", task_id="t1", started_at=time.time(),
+        max_output_chars=len(full.decode("utf-8")) + 100,
+    )
+    registry._running[session.id] = session
+
+    registry._env_poller_loop(session, env, str(log), str(pid), str(exit_))
+
+    assert env.calls == 2
+    assert session.exited is True and session.exit_code == 0
+    assert "\ufffd" not in session.output_buffer
+    assert session.output_buffer == full.decode("utf-8")
+
+
 class _CappedLogEnv:
     """A device-like env capped at ~1 MiB: oversized replies keep only the tail plus a notice."""
 

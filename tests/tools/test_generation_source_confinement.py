@@ -130,3 +130,23 @@ class TestConfineSourceImages:
         payload = json.loads(out)
         assert payload["success"] is False
         assert "Could not read source image" in payload["error"]
+
+    def test_local_backend_relative_sources_use_task_workspace(self, monkeypatch, tmp_path):
+        """Local image_generate sources resolve relative names against the call's
+        task workspace instead of the 'default' workspace / process cwd."""
+        from tools.terminal_tool import clear_session_cwd, record_session_cwd
+
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        (workspace / "edit.png").write_bytes(PNG)
+        (workspace / "ref.png").write_bytes(PNG)
+        record_session_cwd("gen-sess", str(workspace))
+        try:
+            url, refs, err = igt._confine_source_images(
+                "edit.png", ["ref.png"], "gen-sess")
+            assert err is None
+            assert url == str(workspace / "edit.png")
+            assert refs == [str(workspace / "ref.png")]
+        finally:
+            clear_session_cwd("gen-sess")

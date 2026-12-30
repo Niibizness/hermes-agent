@@ -19,7 +19,7 @@ from typing import Any, Generator, Optional
 
 from agent.compaction.context_compressor import _image_payload
 from agent.image_replay import native_image_handles, shorten_attachment_notes
-from tools.image_source import anchor_local_media_path
+from tools.image_source import TerminalPolicyUnavailable, anchor_local_media_path
 from tools.registry import tool_error
 
 # 256 KB keeps a 1568px screenshot cheap enough to ride the session (#92699); the clamp keeps one
@@ -86,7 +86,7 @@ def _image_key(image_url: str, task_id: Optional[str] = None) -> str:
         return "url:" + stripped
     try:
         p = anchor_local_media_path(stripped, task_id)
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, TerminalPolicyUnavailable):
         p = Path(os.path.expanduser(stripped))
     try:
         resolved = p.resolve() if isinstance(p, Path) else p
