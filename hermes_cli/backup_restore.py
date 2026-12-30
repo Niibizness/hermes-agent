@@ -17,7 +17,7 @@ import sys
 import tempfile
 import zipfile
 from collections.abc import Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -315,87 +315,123 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
                 dst_conn.close()
             except sqlite3.Error as close_exc:
                 logger.debug("Closing %s before the fallback restore failed: %s", dst, close_exc)
-        # Fallback: unlink+move (the old approach).  This still works for
-        # the common case where no other process holds the DB open.
-        from hermes_cli.sqlite_safe_read import (
-            LiveConnectionError,
-            offline_file_access,
+        # Fallback: move aside + replace (the old unlink+move approach, made recoverable).
+        # This still works for the common case where no other process holds the DB open.
+        return _replace_db_file(src, dst, widest_mode)
+
+
+def _replace_db_file(src: Path, dst: Path, widest_mode: int) -> bool:
+    """Publish *src* over *dst* without destroying the live database if publication fails."""
+    from hermes_cli.sqlite_safe_read import LiveConnectionError, offline_file_access
+
+    tmp = dst.parent / f".{dst.name}.snap_restore"
+    backup_dir: Optional[Path] = None
+    try:
+        # The store admin's scan covers Linux, macOS and Windows and reports
+        # a scan it could not finish as a (-1, reason) holder. A backend
+        # with no admin cannot scan at all, which is unknown, not clear.
+        admin = open_store_admin(dst)
+        holders = (
+            [(-1, f"{admin.capability} is unsupported by the {admin.backend_kind} storage backend")]
+            if isinstance(admin, AdminUnsupported)
+            else admin.foreign_holders()
         )
-
-        try:
-            # The store admin's scan covers Linux, macOS and Windows and reports
-            # a scan it could not finish as a (-1, reason) holder. A backend
-            # with no admin cannot scan at all, which is unknown, not clear.
-            admin = open_store_admin(dst)
-            holders = (
-                [(-1, f"{admin.capability} is unsupported by the {admin.backend_kind} storage backend")]
-                if isinstance(admin, AdminUnsupported)
-                else admin.foreign_holders()
-            )
-            if holders:
-                # Replacing the inode under a live holder is the #90950
-                # corruption class: the holder keeps writing through a
-                # deleted-inode fd (split brain), and removing its sidecars
-                # detaches the WAL index it is checkpointing through. The
-                # backup-API path above is the live-safe route; if it failed,
-                # fail closed rather than corrupt.
-                logger.error(
-                    "Refusing unlink+move restore of %s: other processes hold "
-                    "the database or its WAL open, or the holder scan could not "
-                    "rule them out (%s). Stop them and retry.",
-                    dst, holders,
-                )
-                return False
-            # The foreign-pid scan above deliberately excludes THIS process,
-            # but an in-process SessionDB (the agent's own handle during
-            # /backup snapshot restore, a second SessionDB instance, a read pool)
-            # is exactly as much of a live holder: unlinking the DB and its
-            # sidecars under it leaves this process on deleted-inode fds —
-            # the same #90950 split brain, produced first-party (proven live
-            # on main: `/proc/self/fd` shows `state.db-wal (deleted)` right
-            # after this fallback ran under a tracked connection).
-            # ``offline_file_access`` fails CLOSED when any tracked
-            # connection to *dst* is live and holds the connection-lifecycle
-            # lock across the whole swap so no new connection can appear
-            # mid-replace.
-            with offline_file_access(dst, what="unlink+move restore of"):
-                from hermes_cli.backup import verify_sqlite_integrity
-                from hermes_cli.backup_sqlite import _safe_copy_db
-
-                tmp = dst.parent / f".{dst.name}.snap_restore"
-                tmp.unlink(missing_ok=True)
-                # Copied through SQLite, never byte for byte: a snapshot whose pages sit in its
-                # -wal has a main file that alone opens as an empty or unreadable database.
-                if not _safe_copy_db(src, tmp) or verify_sqlite_integrity(tmp)["valid"] is not True:
-                    tmp.unlink(missing_ok=True)
-                    logger.error("Refusing unlink+move restore of %s: no verified copy of %s", dst, src)
-                    return False
-                tmp.chmod(src.stat().st_mode & widest_mode)
-                dst.unlink(missing_ok=True)
-                # Drop the destination's sidecars before installing the
-                # snapshot. The snapshot is a checkpointed ``sqlite3.backup()``
-                # image (see ``_safe_copy_db``) that owns no WAL, so any
-                # ``-wal``/``-shm`` still sitting here describes the database we
-                # just unlinked — an ungracefully killed gateway leaves them
-                # behind, which is exactly when a restore gets run. SQLite
-                # replays that foreign WAL over the restored file on the next
-                # open and the database comes up "malformed" (or silently
-                # resurrects post-snapshot rows). Same reasoning as
-                # ``_EXCLUDED_SUFFIXES``, applied to the restore destination.
-                for _sidecar_suffix in ("-wal", "-shm", "-journal"):
-                    dst.with_name(dst.name + _sidecar_suffix).unlink(missing_ok=True)
-                shutil.move(str(tmp), str(dst))
-            return True
-        except LiveConnectionError as exc2:
+        if holders:
+            # Replacing the inode under a live holder is the #90950
+            # corruption class: the holder keeps writing through a
+            # deleted-inode fd (split brain), and removing its sidecars
+            # detaches the WAL index it is checkpointing through. The
+            # backup-API path above is the live-safe route; if it failed,
+            # fail closed rather than corrupt.
             logger.error(
-                "Refusing unlink+move restore of %s: %s Close the in-process "
-                "database handles (or restart Hermes) and retry.",
-                dst, exc2,
+                "Refusing unlink+move restore of %s: other processes hold "
+                "the database or its WAL open, or the holder scan could not "
+                "rule them out (%s). Stop them and retry.",
+                dst, holders,
             )
             return False
-        except (OSError, ValueError) as exc2:  # ValueError: a path the OS cannot represent
-            logger.error("Fallback restore also failed for %s -> %s: %s", src, dst, exc2)
-            return False
+        # The foreign-pid scan above deliberately excludes THIS process,
+        # but an in-process SessionDB (the agent's own handle during
+        # /backup snapshot restore, a second SessionDB instance, a read pool)
+        # is exactly as much of a live holder: unlinking the DB and its
+        # sidecars under it leaves this process on deleted-inode fds — the
+        # same #90950 split brain, produced first-party (proven live on main:
+        # `/proc/self/fd` shows `state.db-wal (deleted)` right after this
+        # fallback ran under a tracked connection).
+        # ``offline_file_access`` fails CLOSED when any tracked connection to
+        # *dst* is live and holds the connection-lifecycle lock across the
+        # whole swap so no new connection can appear mid-replace.
+        with offline_file_access(dst, what="unlink+move restore of"):
+            from hermes_cli.backup import verify_sqlite_integrity
+            from hermes_cli.backup_sqlite import _safe_copy_db
+
+            tmp.unlink(missing_ok=True)
+            # Copied through SQLite, never byte for byte: a snapshot whose pages sit in its
+            # -wal has a main file that alone opens as an empty or unreadable database.
+            if not _safe_copy_db(src, tmp) or verify_sqlite_integrity(tmp)["valid"] is not True:
+                tmp.unlink(missing_ok=True)
+                logger.error("Refusing unlink+move restore of %s: no verified copy of %s", dst, src)
+                return False
+            tmp.chmod(src.stat().st_mode & widest_mode)
+            # Keep the live database and its sidecars recoverable until the staged copy is
+            # published. They are moved aside, never unlinked first: a failure installing the
+            # snapshot puts them back unchanged, and a crash leaves them in the hidden backup
+            # directory beside the database instead of destroying the only copy.
+            backup_dir = Path(tempfile.mkdtemp(prefix=f".{dst.name}.restore-backup-", dir=dst.parent))
+            moved: list[tuple[Path, Path]] = []
+            try:
+                for live in (dst, *(dst.with_name(dst.name + suffix)
+                                   for suffix in ("-wal", "-shm", "-journal"))):
+                    if live.exists():
+                        saved = backup_dir / live.name
+                        os.replace(live, saved)
+                        moved.append((live, saved))
+                # The snapshot is a checkpointed ``sqlite3.backup()`` image (see
+                # ``_safe_copy_db``) that owns no WAL, so moving any ``-wal``/``-shm`` left by
+                # an ungracefully killed gateway out of the way first prevents SQLite replaying
+                # that foreign WAL over the restored file (which comes up "malformed" or
+                # silently resurrects post-snapshot rows). They are deleted with backup_dir
+                # only after publication succeeds.
+                os.replace(tmp, dst)
+            except BaseException:
+                restored_all = True
+                for live, saved in reversed(moved):
+                    try:
+                        if saved.exists() and not live.exists():
+                            os.replace(saved, live)
+                        elif saved.exists():
+                            restored_all = False
+                    except OSError:
+                        restored_all = False
+                if not restored_all:
+                    logger.error(
+                        "Restore of %s failed after moving the original aside; the original "
+                        "database and sidecars remain recoverable in %s",
+                        dst, backup_dir,
+                    )
+                    backup_dir = None  # keep the recovery copy; do not clean it up
+                raise
+            else:
+                shutil.rmtree(backup_dir, ignore_errors=True)
+                backup_dir = None
+        return True
+    except LiveConnectionError as exc2:
+        logger.error(
+            "Refusing unlink+move restore of %s: %s Close the in-process "
+            "database handles (or restart Hermes) and retry.",
+            dst, exc2,
+        )
+        return False
+    except (OSError, ValueError) as exc2:  # ValueError: a path the OS cannot represent
+        logger.error("Fallback restore also failed for %s -> %s: %s", src, dst, exc2)
+        return False
+    finally:
+        with suppress(OSError, ValueError):
+            tmp.unlink(missing_ok=True)
+        if backup_dir is not None:
+            # Originals were put back (or none existed): drop the now-empty directory only.
+            with suppress(OSError):
+                backup_dir.rmdir()
 
 
 def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:

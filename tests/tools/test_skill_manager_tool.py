@@ -1225,6 +1225,18 @@ class TestPinnedGuard:
         # Skill still exists
         assert (tmp_path / "my-skill" / "SKILL.md").exists()
 
+    def test_pinned_categorized_skill_survives_all_name_forms(self, tmp_path):
+        """Bare, category-qualified and frontmatter display names all preserve the pinned dir."""
+        with _skill_dir(tmp_path):
+            _create_skill("my-skill", VALID_SKILL_CONTENT, category="devops")
+            skill = tmp_path / "devops" / "my-skill"
+            with self._pin("my-skill"):
+                for alias in ("my-skill", "devops/my-skill", "test-skill"):
+                    result = _delete_skill(alias)
+                    assert result["success"] is False, (alias, result)
+                    assert "pinned" in result["error"].lower(), (alias, result)
+                    assert (skill / "SKILL.md").exists(), alias
+
     def test_broken_sidecar_fails_open(self, tmp_path):
         """If skill_usage.get_record raises, we allow delete through.
 

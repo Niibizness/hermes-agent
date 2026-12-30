@@ -480,7 +480,8 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         print(f"  {_t('rollback.restored_file', file=file_path, **restored)}" if file_path
               else f"  {_t('rollback.restored_all', **restored)}")
         _rollback_kept(result)
-        print(f"  {_t('rollback.snapshot_saved')}")
+        if result.get("snapshot_taken", True):
+            print(f"  {_t('rollback.snapshot_saved')}")
         # Also undo the last chat turn so the agent's context matches the files (not one /undo kept).
         self._rollback_chat_turn(taken)
 

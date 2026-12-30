@@ -83,3 +83,27 @@ def test_undo_lists_the_changed_files_then_rollback_restores_and_keeps_the_kept_
     kept = ["kept: run the tests", "did kept: run the tests"]
     assert [m["content"] for m in cli.conversation_history] == kept
     assert [m["content"] for m in conversation(owner.persistence, cli.session_id)] == kept
+
+
+def test_rollback_restore_failure_does_not_claim_a_snapshot_was_saved(capsys):
+    from hermes_cli.cli_commands_mixin import CLICommandsMixin, _t
+
+    class _Mgr:
+        def restore(self, cwd, target_hash, file_path=None, safe=False):
+            return {"success": False, "error": "pre-rollback snapshot failed; nothing was restored"}
+
+    class _CLI(CLICommandsMixin):
+        def _checkpoint_taken_at(self, cwd, target_hash):
+            return None
+
+        def _rollback_kept(self, result):
+            pass
+
+        def _rollback_chat_turn(self, taken):
+            raise AssertionError("a failed restore must not rewind the chat turn")
+
+    _CLI()._rollback_restore(_Mgr(), "/tmp/project", "abc12345", None, False)
+
+    out = capsys.readouterr().out
+    assert "nothing was restored" in out
+    assert _t("rollback.snapshot_saved") not in out

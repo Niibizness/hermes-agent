@@ -73,7 +73,8 @@ def _restored(cli, connection, result, file_path):
           else f"  {_t('rollback.restored_all', **restored)}")
     from hermes_cli.cli_commands_session_tools import _rollback_kept
     _rollback_kept(result)  # the in-process CLI's own lines
-    print(f"  {_t('rollback.snapshot_saved')}")
+    if result.get("snapshot_taken", True):
+        print(f"  {_t('rollback.snapshot_saved')}")
     if result.get("history_removed"):
         snapshot = connection.call("session.resume", session_id=cli.session_id)
         connection.state(cli.session_id).adopt_snapshot(snapshot)

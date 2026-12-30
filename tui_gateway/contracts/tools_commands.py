@@ -438,6 +438,7 @@ class RollbackRestoreResult(_Open):
     skipped_user_edits: list[str] | None = None
     skipped_oversize: list[str] | None = None
     failed_deletes: list[str] | None = None
+    snapshot_taken: bool | None = None
     history_removed: int | None = None
     error: str | None = None
     debug: JsonValue | None = None

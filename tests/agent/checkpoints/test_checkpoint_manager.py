@@ -12,6 +12,7 @@ from pathlib import Path
 from agent.checkpoints.manager import (
     CheckpointManager,
     _init_store,
+    _ledger_path,
     _run_git,
     _git_env,
     _project_hash,
@@ -430,6 +431,57 @@ class TestSafeRestore:
         assert (work_dir / "main.py").read_text() == "print('hello')\n"
         # Fallback path: no per-file classification in the result.
         assert "skipped_user_edits" not in result
+
+    def test_safe_restore_refuses_a_malformed_ledger(self, mgr, work_dir):
+        base = self._checkpoint(mgr, work_dir)
+        (work_dir / "main.py").write_text("agent version\n")
+        mgr.record_agent_write(str(work_dir / "main.py"))
+        (work_dir / "README.md").write_text("user hand edit\n")
+        ledger_file = _ledger_path(_store_path(), mgr._ledger_key(str(work_dir)))
+        ledger_file.write_text("{not valid json", encoding="utf-8")
+
+        result = mgr.restore(str(work_dir), base, safe=True)
+
+        assert result["success"] is False
+        assert "ledger" in result["error"].lower()
+        assert (work_dir / "main.py").read_text() == "agent version\n"
+        assert (work_dir / "README.md").read_text() == "user hand edit\n"
+
+    def test_safe_restore_refuses_when_the_ledger_cannot_be_read(self, mgr, work_dir, monkeypatch):
+        base = self._checkpoint(mgr, work_dir)
+        (work_dir / "main.py").write_text("agent version\n")
+        mgr.record_agent_write(str(work_dir / "main.py"))
+        (work_dir / "README.md").write_text("user hand edit\n")
+        ledger_file = _ledger_path(_store_path(), mgr._ledger_key(str(work_dir)))
+        real_read_text = Path.read_text
+
+        def fail_ledger_read(self, *args, **kwargs):
+            if self == ledger_file:
+                raise PermissionError("simulated unreadable ledger")
+            return real_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", fail_ledger_read)
+
+        result = mgr.restore(str(work_dir), base, safe=True)
+
+        assert result["success"] is False
+        assert "ledger" in result["error"].lower()
+        assert (work_dir / "main.py").read_text() == "agent version\n"
+        assert (work_dir / "README.md").read_text() == "user hand edit\n"
+
+    def test_restore_aborts_when_pre_rollback_snapshot_fails(self, mgr, work_dir, monkeypatch):
+        monkeypatch.setattr("agent.checkpoints.manager._MAX_FILES", 2)
+        base = self._checkpoint(mgr, work_dir)
+        for name in ("extra1.txt", "extra2.txt", "extra3.txt"):
+            (work_dir / name).write_text("x\n")
+        (work_dir / "main.py").write_text("user edit\n")
+
+        result = mgr.restore(str(work_dir), base)
+
+        assert result["success"] is False
+        assert "snapshot" in result["error"].lower()
+        assert (work_dir / "main.py").read_text() == "user edit\n"
+        assert (work_dir / "extra1.txt").exists()
 
     def test_safe_restore_removes_agent_created_file_keeps_user_edit(self, mgr, work_dir):
         base = self._checkpoint(mgr, work_dir)

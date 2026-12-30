@@ -1449,6 +1449,27 @@ def _snapshot_epochs_restorable(files, entry_paths) -> bool:
     return True
 
 
+def _snapshot_db_sources_present(files, entry_paths) -> bool:
+    """False (logged) when any database the manifest declares is missing or blocked."""
+    for rel in files:
+        if rel.endswith(_SQLITE_SIDECAR_SUFFIXES):
+            continue
+        entry = entry_paths(rel)
+        is_db = str(rel).endswith(".db") or (
+            entry is not None and "state.db" in (entry[1].name, entry[1].resolve().name)
+        )
+        if not is_db:
+            continue
+        if entry is None:
+            logger.error("Manifest database path blocked: %s", rel)
+            return False
+        src, _dst = entry
+        if not src.is_file():
+            logger.error("Snapshot database listed in manifest is missing: %s", src)
+            return False
+    return True
+
+
 def quick_snapshot_dir(snapshot_id: str, hermes_home: Optional[Path] = None) -> Optional[Path]:
     """The directory of a restorable quick snapshot, or None for an invalid or missing id."""
     root = _quick_snapshot_root(hermes_home)
@@ -1499,37 +1520,41 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
         if entry and entry[1].suffix == ".db":
             homes.update([entry[1].absolute().parent, entry[1].resolve().parent])
     with exclusive_maintenance(homes):
-        # Epoch safety is a whole-profile preflight: copying config first would
-        # both partially roll back the profile and report a refused DB as success.
+        # Preflight every declared database source before changing the profile: a missing DB
+        # with a readable config must not roll the config back, keep the newer DB, and report
+        # success. Epoch safety and file completeness are likewise whole-profile preflights.
+        if not _snapshot_db_sources_present(meta.get("files", {}), _entry_paths):
+            return False
         if not _snapshot_epochs_restorable(meta.get("files", {}), _entry_paths):
             return False
 
         restored = 0
-        auth_restore_failed = False
+        failed: list[str] = []
         for rel in meta.get("files", {}):
             if rel.endswith(_SQLITE_SIDECAR_SUFFIXES):
                 continue  # a board's live WAL files; the snapshot's .db is complete without them
             entry = _entry_paths(rel)
             if entry is None:
                 logger.error("Manifest path traversal blocked: %s", rel)
-                if rel == "auth.json":
-                    auth_restore_failed = True
+                failed.append(rel)
                 continue
             src, dst = entry
             if not src.exists():
-                if rel == "auth.json":
-                    logger.error("Snapshot auth.json listed in manifest is missing: %s", src)
-                    auth_restore_failed = True
+                logger.error("Snapshot file listed in manifest is missing: %s", src)
+                failed.append(rel)
                 continue
 
             dst.parent.mkdir(parents=True, exist_ok=True)
             if _restore_snapshot_entry(rel, src, dst):
                 restored += 1
-            elif rel == "auth.json":
-                auth_restore_failed = True
+            else:
+                failed.append(rel)
 
+    if failed:
+        logger.error("Snapshot restore incomplete: %d listed file(s) missing or failed: %s",
+                     len(failed), ", ".join(failed))
     logger.info("Restored %d files from snapshot %s", restored, snapshot_id)
-    return restored > 0 and not auth_restore_failed
+    return restored > 0 and not failed
 
 
 def restore_cron_jobs_if_emptied(

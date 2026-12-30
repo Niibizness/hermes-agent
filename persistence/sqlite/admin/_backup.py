@@ -568,6 +568,7 @@ def _replace_db_file(src: Path, dst: Path, before_publish: Optional[Callable[[],
     # that file and its sidecars, and leave the link in place.
     target = Path(os.path.realpath(dst))
     tmp = target.parent / f".{target.name}.snap_restore"
+    backup_dir: Optional[Path] = None
     try:
         # A scan that cannot finish reports a (-1, reason) holder, so an
         # unknown answer refuses here the same as a live holder does.
@@ -617,20 +618,46 @@ def _replace_db_file(src: Path, dst: Path, before_publish: Optional[Callable[[],
                 except Exception as exc:  # health: allow BLE001 -- any failure stops the publication
                     logger.error("Restore of %s stopped before publication: %s", dst, exc)
                     return False
-            target.unlink(missing_ok=True)
-            # Drop the destination's sidecars before installing the
-            # snapshot. The staged copy is a checkpointed ``sqlite3.backup()``
-            # image that owns no WAL, so any
-            # ``-wal``/``-shm`` still sitting here describes the database we
-            # just unlinked: an ungracefully killed gateway leaves them
-            # behind, which is exactly when a restore gets run. SQLite
-            # replays that foreign WAL over the restored file on the next
-            # open and the database comes up "malformed" (or silently
-            # resurrects post-snapshot rows). The backup excludes the same
-            # sidecars for the same reason.
-            for _sidecar_suffix in ("-wal", "-shm", "-journal"):
-                target.with_name(target.name + _sidecar_suffix).unlink(missing_ok=True)
-            shutil.move(str(tmp), str(target))
+            # Keep the live database and its sidecars recoverable until publication succeeds.
+            # They are moved aside, never unlinked first: a failure installing the staged copy
+            # puts them back unchanged, and a crash leaves them in the hidden backup directory
+            # beside the database instead of destroying the only copy.
+            backup_dir = Path(tempfile.mkdtemp(prefix=f".{target.name}.restore-backup-", dir=target.parent))
+            moved: list[tuple[Path, Path]] = []
+            try:
+                for live in (target, *(target.with_name(target.name + suffix)
+                                      for suffix in ("-wal", "-shm", "-journal"))):
+                    if live.exists():
+                        saved = backup_dir / live.name
+                        os.replace(live, saved)
+                        moved.append((live, saved))
+                # The staged copy is a checkpointed ``sqlite3.backup()`` image that owns no WAL.
+                # Moving the destination's sidecars out of the way first means SQLite never
+                # replays a foreign WAL over the restored file (which comes up "malformed" or
+                # silently resurrects post-snapshot rows); they are removed with backup_dir
+                # only after the staged copy is in place.
+                os.replace(tmp, target)
+            except BaseException:
+                restored_all = True
+                for live, saved in reversed(moved):
+                    try:
+                        if saved.exists() and not live.exists():
+                            os.replace(saved, live)
+                        elif saved.exists():
+                            restored_all = False
+                    except OSError:
+                        restored_all = False
+                if not restored_all:
+                    logger.error(
+                        "Restore of %s failed after moving the original aside; the original "
+                        "database and sidecars remain recoverable in %s",
+                        dst, backup_dir,
+                    )
+                    backup_dir = None  # keep the recovery copy; do not clean it up
+                raise
+            else:
+                shutil.rmtree(backup_dir, ignore_errors=True)
+                backup_dir = None
         return True
     except LiveConnectionError as exc2:
         logger.error(
@@ -645,6 +672,10 @@ def _replace_db_file(src: Path, dst: Path, before_publish: Optional[Callable[[],
     finally:
         with suppress(OSError, ValueError):
             tmp.unlink(missing_ok=True)
+        if backup_dir is not None:
+            # Originals were put back (or none existed): drop the now-empty directory only.
+            with suppress(OSError):
+                backup_dir.rmdir()
 
 
 class BackupAdmin(AdminFile):
