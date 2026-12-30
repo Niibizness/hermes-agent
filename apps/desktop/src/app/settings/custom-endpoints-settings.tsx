@@ -41,6 +41,7 @@ interface CustomEndpointsSettingsProps {
 
 interface EndpointForm {
   apiKey: string
+  clearApiKey: boolean
   apiMode: CustomEndpointApiMode
   baseUrl: string
   contextLength: string
@@ -63,6 +64,7 @@ const API_MODE_OPTIONS: readonly { id: CustomEndpointApiMode; label: string }[] 
 
 const EMPTY_FORM: EndpointForm = {
   apiKey: '',
+  clearApiKey: false,
   apiMode: '',
   baseUrl: '',
   contextLength: '',
@@ -79,6 +81,7 @@ function formFromEndpoint(endpoint: CustomEndpoint): EndpointForm {
 
   return {
     apiKey: '',
+    clearApiKey: false,
     apiMode: endpoint.api_mode ?? '',
     baseUrl: endpoint.base_url,
     contextLength,
@@ -98,13 +101,16 @@ export function toPayload(
 ): CustomEndpointUpdate {
   const contextLength = Number.parseInt(form.contextLength, 10)
   const contextEdited = form.contextLength.trim() !== form.loadedContextLength
+  const trimmedKey = form.apiKey.trim()
 
   return {
     id: form.id.trim() || undefined,
     name: form.name.trim(),
     base_url: form.baseUrl.trim(),
     model: form.model.trim(),
-    api_key: form.apiKey.trim() || undefined,
+    // Blank input = unchanged (omit); the explicit Clear key action sends "" so the
+    // backend knows to drop a credential when the endpoint moves origins.
+    api_key: trimmedKey ? trimmedKey : form.clearApiKey ? '' : undefined,
     api_mode: form.apiMode,
     // Omitted = unchanged on the wire, so an untouched field never rewrites the stored
     // scope (a per-model pin must not become an endpoint-wide one on a rename). A field
@@ -311,15 +317,31 @@ function RedesignCustomEndpoints({
                   />
                 </label>
               </div>
-              <label className="grid gap-1.5 text-xs text-muted-foreground">
-                {ce.fields.apiKey}
-                <Input
-                  onChange={event => onFormChange(current => ({ ...current, apiKey: event.target.value }))}
-                  placeholder={editingId !== null ? ce.fields.apiKeyNewPlaceholder : ce.fields.apiKeyPlaceholder}
-                  type="password"
-                  value={form.apiKey}
-                />
-              </label>
+              <div className="grid gap-1.5 text-xs text-muted-foreground">
+                <label className="grid gap-1.5">
+                  {ce.fields.apiKey}
+                  <Input
+                    onChange={event =>
+                      onFormChange(current => ({ ...current, apiKey: event.target.value, clearApiKey: false }))
+                    }
+                    placeholder={editingId !== null ? ce.fields.apiKeyNewPlaceholder : ce.fields.apiKeyPlaceholder}
+                    type="password"
+                    value={form.apiKey}
+                  />
+                </label>
+                {editingId !== null && (
+                  <Button
+                    className="justify-self-start"
+                    disabled={form.clearApiKey}
+                    onClick={() => onFormChange(current => ({ ...current, apiKey: '', clearApiKey: true }))}
+                    size="sm"
+                    type="button"
+                    variant="outline"
+                  >
+                    {ce.fields.clearKey}
+                  </Button>
+                )}
+              </div>
               <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
                 <label className="flex items-center gap-2">
                   <Checkbox
@@ -806,15 +828,29 @@ export function CustomEndpointsSettings({
                 />
               </label>
             </div>
-            <label className="grid gap-1.5 text-xs text-muted-foreground">
-              {ce.fields.apiKey}
-              <Input
-                onChange={event => setForm(current => ({ ...current, apiKey: event.target.value }))}
-                placeholder={editingId !== null ? ce.fields.apiKeyNewPlaceholder : ce.fields.apiKeyPlaceholder}
-                type="password"
-                value={form.apiKey}
-              />
-            </label>
+            <div className="grid gap-1.5 text-xs text-muted-foreground">
+              <label className="grid gap-1.5">
+                {ce.fields.apiKey}
+                <Input
+                  onChange={event => setForm(current => ({ ...current, apiKey: event.target.value, clearApiKey: false }))}
+                  placeholder={editingId !== null ? ce.fields.apiKeyNewPlaceholder : ce.fields.apiKeyPlaceholder}
+                  type="password"
+                  value={form.apiKey}
+                />
+              </label>
+              {editingId !== null && (
+                <Button
+                  className="justify-self-start"
+                  disabled={form.clearApiKey}
+                  onClick={() => setForm(current => ({ ...current, apiKey: '', clearApiKey: true }))}
+                  size="sm"
+                  type="button"
+                  variant="outline"
+                >
+                  {ce.fields.clearKey}
+                </Button>
+              )}
+            </div>
             <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
               <label className="flex items-center gap-2">
                 <Checkbox

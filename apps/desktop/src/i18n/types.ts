@@ -1051,6 +1051,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
         apiKey: string
         apiKeyNewPlaceholder: string
         apiKeyPlaceholder: string
+        clearKey: string
         useNewChats: string
         discoverModels: string
       }

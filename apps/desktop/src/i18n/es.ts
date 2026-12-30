@@ -1672,6 +1672,7 @@ export const esOverrides = {
         apiKey: 'Clave API',
         apiKeyNewPlaceholder: 'Déjalo en blanco para conservar la clave actual',
         apiKeyPlaceholder: 'Opcional',
+        clearKey: 'Borrar clave',
         useNewChats: 'Usar en los chats nuevos',
         discoverModels: 'Descubrir modelos'
       },

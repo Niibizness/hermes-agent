@@ -1010,6 +1010,23 @@ def _infer_provider_on_model_change(model_val: str, prev_provider: str) -> tuple
     return "", name
 
 
+def _web_context_length_override(config: dict[str, Any]) -> Optional[int]:
+    """The ``model_context_length`` form field, or ``None`` when the payload omits it.
+
+    A present value coerces to int (unparseable -> 0, the form's Auto reset), keeping
+    ``PUT /api/config`` and the denormalizer on one interpretation of the field.
+    """
+    if "model_context_length" not in config:
+        return None
+    value = config.get("model_context_length")
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _denormalize_config_from_web(config: dict[str, Any]) -> dict[str, Any]:
     """Reverse ``_normalize_config_for_web`` before saving.
 
@@ -1027,13 +1044,11 @@ def _denormalize_config_from_web(config: dict[str, Any]) -> dict[str, Any]:
     config = dict(config)
     config.pop("_model_meta", None)
 
-    ctx_sent = "model_context_length" in config
-    ctx_override = config.pop("model_context_length", 0)
-    if not isinstance(ctx_override, int):
-        try:
-            ctx_override = int(ctx_override)
-        except (TypeError, ValueError):
-            ctx_override = 0
+    ctx_override = _web_context_length_override(config)
+    ctx_sent = ctx_override is not None
+    config.pop("model_context_length", None)
+    if ctx_override is None:
+        ctx_override = 0
 
     model_val = config.get("model")
     has_model = isinstance(model_val, str) and bool(model_val)

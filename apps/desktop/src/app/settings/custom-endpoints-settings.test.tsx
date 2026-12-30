@@ -248,6 +248,51 @@ describe('CustomEndpointsSettings', () => {
     expect(payload).not.toHaveProperty('context_length', expect.anything())
   })
 
+  it('Clear key sends an explicit empty key while an untouched field stays omitted', async () => {
+    getCustomEndpoints.mockResolvedValue({
+      ...savedResponse,
+      endpoints: [{ ...savedResponse.endpoints[0], has_api_key: true }]
+    })
+    saveCustomEndpoint.mockResolvedValue(savedResponse)
+
+    render(<CustomEndpointsSettings />)
+
+    await screen.findByText('Profile A')
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(saveCustomEndpoint).toHaveBeenCalledTimes(1))
+    expect(saveCustomEndpoint.mock.calls[0][0].api_key).toBeUndefined()
+
+    fireEvent.change(screen.getByPlaceholderText('http://127.0.0.1:8081/v1'), {
+      target: { value: 'http://keyless.example.test/v1' }
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Clear key' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(saveCustomEndpoint).toHaveBeenCalledTimes(2))
+    expect(saveCustomEndpoint.mock.calls[1][0]).toMatchObject({
+      api_key: '',
+      base_url: 'http://keyless.example.test/v1'
+    })
+  })
+
+  it('typing a new key keeps the replacement flow after Clear key was selected', async () => {
+    getCustomEndpoints.mockResolvedValue({
+      ...savedResponse,
+      endpoints: [{ ...savedResponse.endpoints[0], has_api_key: true }]
+    })
+    saveCustomEndpoint.mockResolvedValue(savedResponse)
+
+    render(<CustomEndpointsSettings />)
+
+    await screen.findByText('Profile A')
+    fireEvent.click(screen.getByRole('button', { name: 'Clear key' }))
+    fireEvent.change(screen.getByLabelText('API Key'), { target: { value: 'sk-replacement' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(saveCustomEndpoint).toHaveBeenCalled())
+    expect(saveCustomEndpoint.mock.calls[0][0].api_key).toBe('sk-replacement')
+  })
+
   it('hydrates the API mode from a saved endpoint', async () => {
     getCustomEndpoints.mockResolvedValue({
       ...savedResponse,

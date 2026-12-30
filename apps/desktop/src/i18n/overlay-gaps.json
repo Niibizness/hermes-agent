@@ -1454,6 +1454,7 @@
   "settings.customEndpoints.fields.apiKey": ["ar","ja","ru"],
   "settings.customEndpoints.fields.apiKeyNewPlaceholder": ["ar","ja","ru"],
   "settings.customEndpoints.fields.apiKeyPlaceholder": ["ar","ja","ru"],
+  "settings.customEndpoints.fields.clearKey": ["ar","ja","ru","zh","zh-hant"],
   "settings.customEndpoints.fields.context": ["ar","ja","ru"],
   "settings.customEndpoints.fields.defaultModel": ["ar","ja","ru"],
   "settings.customEndpoints.fields.discoverModels": ["ar","ja","ru"],

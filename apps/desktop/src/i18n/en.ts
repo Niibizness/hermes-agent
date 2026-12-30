@@ -1240,6 +1240,7 @@ export const en: Translations = {
         apiKey: 'API Key',
         apiKeyNewPlaceholder: 'Leave blank to keep current key',
         apiKeyPlaceholder: 'Optional',
+        clearKey: 'Clear key',
         useNewChats: 'Use for new chats',
         discoverModels: 'Discover models'
       },

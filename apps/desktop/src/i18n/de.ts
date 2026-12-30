@@ -1668,6 +1668,7 @@ export const deOverrides = {
         apiKey: 'API-Schlüssel',
         apiKeyNewPlaceholder: 'Leer lassen, um den aktuellen Schlüssel zu behalten',
         apiKeyPlaceholder: 'Optional',
+        clearKey: 'Schlüssel löschen',
         useNewChats: 'Für neue Chats verwenden',
         discoverModels: 'Modelle ermitteln'
       },

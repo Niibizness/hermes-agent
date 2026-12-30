@@ -23,7 +23,7 @@ from hermes_cli.config_backend import CONFIG_MUTATION_LOCK, ConfigBackendUnavail
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_config import (
     _denormalize_config_from_web, _normalize_config_for_web, _schema_with_dynamic_provider_options,
-    _validated_main_model_selection,
+    _validated_main_model_selection, _web_context_length_override,
 )
 from hermes_cli.web_server_profiles import (
     _approval_mode_of, _broadcast_gateway_session_info, _is_other_profile, _parse_model_entries,
@@ -33,6 +33,7 @@ from hermes_cli.config import DEFAULT_CONFIG, OPTIONAL_ENV_VARS, read_raw_config
 from hermes_cli.config_store import locked_config_keys
 from hermes_cli.config_providers import (
     _CAMEL_ALIASES, ENDPOINT_ADDRESS_FIELDS, _canonical_api_mode, _custom_provider_entry_to_provider_config,
+    _normalize_provider_models, _pick_provider_base_url,
 )
 from hermes_cli.web_models import ConfigUpdate, EnvVarUpdate, EnvVarDelete, EnvVarReveal, CustomEndpointUpdate
 from typing import Any, Dict, List, Optional, Tuple
@@ -224,6 +225,14 @@ async def update_config(
                 incoming = _denormalize_config_from_web(body.config)
                 # One layout on both sides: the form's model block has ``api_base``/root ``base_url`` moved already.
                 merged = _normalize_root_model_keys(_deep_merge(_without_paths(existing, body.unset), incoming))
+                # A present zero/blank ``model_context_length`` is the form's explicit Auto reset.
+                # ``_denormalize_config_from_web`` drops the leaf before the merge, so the deep
+                # merge would otherwise keep the old override from disk.
+                ctx_override = _web_context_length_override(body.config)
+                if ctx_override is not None and ctx_override <= 0:
+                    merged_model = merged.get("model")
+                    if isinstance(merged_model, dict):
+                        merged_model.pop("context_length", None)
                 _drop_carried_route_state(_normalize_root_model_keys(existing), merged)
                 # Compare normalized approvals.mode across the in-memory
                 # documents, not config blocks and not cache re-reads: the page
@@ -483,10 +492,8 @@ def _resolve_custom_endpoint_entry(providers: Any, endpoint_id: str) -> tuple[An
 
 
 def _models_from_custom_endpoint_entry(entry: dict[str, Any]) -> list[str]:
-    models: list[str] = []
-    raw_models = entry.get("models")
-    if isinstance(raw_models, (dict, list)):
-        models.extend(str(model).strip() for model in raw_models)
+    normalized, _discovered = _normalize_provider_models(entry.get("models"))
+    models: list[str] = [str(model).strip() for model in normalized]
 
     default_model = str(entry.get("model") or entry.get("default_model") or "").strip()
     if default_model:
@@ -601,10 +608,10 @@ def _custom_endpoint_response(cfg: dict[str, Any]) -> dict[str, Any]:
         for provider_id, raw_entry in providers.items():
             if not isinstance(raw_entry, dict):
                 continue
-            base_url = str(raw_entry.get("base_url") or raw_entry.get("url") or raw_entry.get("api") or "").strip()
+            endpoint_id = str(provider_id)
+            base_url = _pick_provider_base_url(raw_entry, endpoint_id)
             if not base_url:
                 continue
-            endpoint_id = str(provider_id)
             models = _models_from_custom_endpoint_entry(raw_entry)
             model = str(raw_entry.get("model") or raw_entry.get("default_model") or (models[0] if models else ""))
             endpoints.append(_endpoint_row(
@@ -898,7 +905,9 @@ def _write_custom_endpoint(cfg: dict[str, Any], body: CustomEndpointUpdate) -> t
     # See #69988.
     details = {d.id.strip(): d for d in (body.model_details or ()) if d.id.strip()}
     existing_models = entry.get("models")
-    models_map: dict[str, Any] = dict(existing_models) if isinstance(existing_models, dict) else {}
+    # ``_normalize_provider_models`` also reads list-form rows (``[{id, context_length}]``)
+    # while keeping each row's structured metadata.
+    models_map: dict[str, Any] = _normalize_provider_models(existing_models)[0]
     for candidate in (*(body.models or ()), *details, model):
         model_id = str(candidate).strip()
         if not model_id:
@@ -1047,7 +1056,7 @@ def activate_custom_endpoint(endpoint_id: str, profile: Optional[str] = None):
 
             models = _models_from_custom_endpoint_entry(entry)
             model = str(entry.get("model") or entry.get("default_model") or (models[0] if models else "")).strip()
-            base_url = str(entry.get("base_url") or entry.get("api") or "").strip()
+            base_url = _pick_provider_base_url(entry, provider_key)
             if not model or not base_url:
                 raise HTTPException(status_code=400, detail="custom endpoint is incomplete")
 

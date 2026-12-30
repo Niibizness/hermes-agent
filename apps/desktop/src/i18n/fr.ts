@@ -1676,6 +1676,7 @@ export const frOverrides = {
         apiKey: 'Clé API',
         apiKeyNewPlaceholder: 'Laissez vide pour conserver la clé actuelle',
         apiKeyPlaceholder: 'Facultatif',
+        clearKey: 'Effacer la clé',
         useNewChats: 'Utiliser pour les nouvelles conversations',
         discoverModels: 'Découvrir les modèles'
       },
