@@ -1,15 +1,15 @@
 {
   "cli-code.claude": {
     "prefix_bytes": {
-      "combined": 47986,
-      "skills_index": 2593,
-      "system": 14130,
+      "combined": 47914,
+      "skills_index": 2590,
+      "system": 14058,
       "tool_schemas": 33856
     },
     "prompt_tokens": {
       "context": 134,
-      "stable": 2463,
-      "volatile": 918
+      "stable": 2447,
+      "volatile": 917
     },
     "tool_tokens": 8368,
     "tools": [
@@ -39,15 +39,15 @@
   },
   "cli.claude": {
     "prefix_bytes": {
-      "combined": 44984,
-      "skills_index": 2593,
-      "system": 11128,
+      "combined": 44912,
+      "skills_index": 2590,
+      "system": 11056,
       "tool_schemas": 33856
     },
     "prompt_tokens": {
       "context": 0,
-      "stable": 1852,
-      "volatile": 918
+      "stable": 1836,
+      "volatile": 917
     },
     "tool_tokens": 8368,
     "tools": [
@@ -77,14 +77,14 @@
   },
   "cli.gemini": {
     "prefix_bytes": {
-      "combined": 45843,
-      "skills_index": 2593,
-      "system": 11987,
+      "combined": 45771,
+      "skills_index": 2590,
+      "system": 11915,
       "tool_schemas": 33856
     },
     "prompt_tokens": {
       "context": 0,
-      "stable": 2067,
+      "stable": 2051,
       "volatile": 916
     },
     "tool_tokens": 8368,
@@ -115,15 +115,15 @@
   },
   "cli.gpt": {
     "prefix_bytes": {
-      "combined": 46520,
-      "skills_index": 2593,
-      "system": 12343,
+      "combined": 46448,
+      "skills_index": 2590,
+      "system": 12271,
       "tool_schemas": 34177
     },
     "prompt_tokens": {
       "context": 0,
-      "stable": 2159,
-      "volatile": 914
+      "stable": 2144,
+      "volatile": 913
     },
     "tool_tokens": 8448,
     "tools": [
@@ -153,15 +153,15 @@
   },
   "cli.hermes": {
     "prefix_bytes": {
-      "combined": 43373,
-      "skills_index": 2593,
-      "system": 9517,
+      "combined": 43301,
+      "skills_index": 2590,
+      "system": 9445,
       "tool_schemas": 33856
     },
     "prompt_tokens": {
       "context": 0,
-      "stable": 1449,
-      "volatile": 918
+      "stable": 1434,
+      "volatile": 917
     },
     "tool_tokens": 8368,
     "tools": [
@@ -191,15 +191,15 @@
   },
   "cron.claude": {
     "prefix_bytes": {
-      "combined": 41646,
-      "skills_index": 2593,
-      "system": 7790,
+      "combined": 41574,
+      "skills_index": 2590,
+      "system": 7718,
       "tool_schemas": 33856
     },
     "prompt_tokens": {
       "context": 0,
-      "stable": 1018,
-      "volatile": 918
+      "stable": 1002,
+      "volatile": 917
     },
     "tool_tokens": 8368,
     "tools": [
@@ -229,15 +229,15 @@
   },
   "desktop.claude": {
     "prefix_bytes": {
-      "combined": 48799,
-      "skills_index": 2593,
-      "system": 12362,
+      "combined": 48727,
+      "skills_index": 2590,
+      "system": 12290,
       "tool_schemas": 36437
     },
     "prompt_tokens": {
       "context": 0,
-      "stable": 2159,
-      "volatile": 919
+      "stable": 2143,
+      "volatile": 918
     },
     "tool_tokens": 9024,
     "tools": [
@@ -268,15 +268,15 @@
   },
   "discord.claude": {
     "prefix_bytes": {
-      "combined": 45063,
-      "skills_index": 2593,
-      "system": 11207,
+      "combined": 44991,
+      "skills_index": 2590,
+      "system": 11135,
       "tool_schemas": 33856
     },
     "prompt_tokens": {
       "context": 0,
-      "stable": 1871,
-      "volatile": 919
+      "stable": 1855,
+      "volatile": 918
     },
     "tool_tokens": 8368,
     "tools": [
@@ -306,15 +306,15 @@
   },
   "telegram.claude": {
     "prefix_bytes": {
-      "combined": 45408,
-      "skills_index": 2593,
-      "system": 11552,
+      "combined": 45336,
+      "skills_index": 2590,
+      "system": 11480,
       "tool_schemas": 33856
     },
     "prompt_tokens": {
       "context": 0,
-      "stable": 1958,
-      "volatile": 919
+      "stable": 1942,
+      "volatile": 918
     },
     "tool_tokens": 8368,
     "tools": [

@@ -18,9 +18,9 @@
     "tool_schemas": 33862
   },
   "cli.gpt": {
-    "combined": 46132,
+    "combined": 46448,
     "skills_index": 2593,
-    "system": 11955,
+    "system": 12271,
     "tool_schemas": 34183
   },
   "cli.hermes": {
