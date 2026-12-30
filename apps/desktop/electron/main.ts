@@ -361,6 +361,7 @@ import { snapHudBounds } from './hud-snap'
 import { createHudSnapShortcut } from './hud-snap-shortcut'
 import { buildHudWindowUrl } from './hud-url'
 import { linuxOzoneBackend, resolveHudWindowing } from './hud-windowing'
+import { fetchImageUrl } from './image-fetch'
 import { assertLocalBackendAllowed, INSTALL_STAMP, installShape, isLightVariant } from './install-stamp'
 import type { InstallStamp } from './install-stamp'
 import { createKeepAwakeController } from './keep-awake-controller'
@@ -5118,6 +5119,79 @@ function mimeTypeForPath(filePath) {
   const ext = path.extname(filePath || '').toLowerCase()
 
   return MEDIA_MIME_TYPES[ext] || 'application/octet-stream'
+}
+
+function extensionForMimeType(mimeType) {
+  const type = String(mimeType || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase()
+
+  return {
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/gif': '.gif',
+    'image/webp': '.webp',
+    'image/bmp': '.bmp',
+    'image/svg+xml': '.svg',
+  }[type] || ''
+}
+
+async function resourceBufferFromUrl(rawUrl) {
+  if (!rawUrl) {
+    throw new Error('Missing URL')
+  }
+
+  if (rawUrl.startsWith('data:')) {
+    return parseDataUrl(rawUrl)
+  }
+
+  if (/^file:/i.test(rawUrl)) {
+    const { resolvedPath } = await resolveReadableFileForIpc(rawUrl, { purpose: 'Image file' })
+    const buffer = await fs.promises.readFile(resolvedPath)
+
+    return { buffer, mimeType: mimeTypeForPath(resolvedPath) }
+  }
+
+  if (/^https?:/i.test(rawUrl)) {
+    return fetchImageUrl(rawUrl)
+  }
+
+  throw new Error('Unsupported image URL: ' + rawUrl)
+}
+
+async function saveImageFromUrl(rawUrl) {
+  const { buffer, mimeType } = (await resourceBufferFromUrl(rawUrl)) as any
+  const extension = extensionForMimeType(mimeType) || '.png'
+  // Generated-image URLs (fal.media etc.) usually end in an extensionless
+  // content hash. Keep the name but always guarantee an extension — without
+  // one Windows saves an unopenable "All Files" blob (#image18 report).
+  const baseName = filenameFromUrl(rawUrl, `image${extension}`)
+  const fallbackName = path.extname(baseName) ? baseName : `${baseName}${extension}`
+
+  let downloadsDir = ''
+
+  try {
+    downloadsDir = app.getPath('downloads')
+  } catch {
+    // Leave the dialog at its last-used location when the OS has no
+    // Downloads directory to offer.
+  }
+
+  const saveOpts = {
+    title: 'Save Image',
+    defaultPath: downloadsDir ? path.join(downloadsDir, fallbackName) : fallbackName,
+    filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'] }, { name: 'All Files', extensions: ['*'] }]
+  }
+  const result = await (mainWindow ? dialog.showSaveDialog(mainWindow, saveOpts) : dialog.showSaveDialog(saveOpts))
+
+  if (result.canceled || !result.filePath) {
+    return false
+  }
+
+  await fs.promises.writeFile(result.filePath, buffer)
+
+  return true
 }
 
 async function writeComposerImage(buffer, ext = '.png', name = '') {
