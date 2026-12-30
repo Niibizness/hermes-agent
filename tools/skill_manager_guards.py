@@ -145,15 +145,12 @@ def _is_pinned(name: str, what: str) -> Optional[bool]:
 
 
 def _skill_identities(name: str, skill_dir: Optional[Path] = None) -> list[str]:
-    """Every name a skill's usage record may be keyed under: supplied spelling, basename,
-    resolved directory name and frontmatter display name."""
+    """Every usage-record identity a deletion may resolve to: supplied spelling, basename
+    and resolved directory name. Deliberately excludes the frontmatter display name: two
+    different skills may share a display name while only one directory is pinned."""
     candidates = [name, Path(name).name]
     if skill_dir is not None:
         candidates.append(skill_dir.name)
-        try:
-            candidates.append(skill_usage.read_skill_name(skill_dir / "SKILL.md", fallback=skill_dir.name))
-        except Exception:
-            logger.debug("frontmatter name lookup failed for %s", skill_dir, exc_info=True)
     return list(dict.fromkeys(c for c in candidates if c))
 
 
