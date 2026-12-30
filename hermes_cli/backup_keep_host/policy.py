@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import secrets
 import shutil
 import zipfile
@@ -134,6 +135,8 @@ from utils import (
     atomic_write_text,
     restore_file_mode,
 )
+
+logger = logging.getLogger(__name__)
 
 # Top-level config.yaml sections the hosting platform provisions. Hermes Cloud seeds the model and
 # provider (Nous), the Nous tool gateway routing (web/image_gen/video_gen/tts/stt), the dashboard's
@@ -705,10 +708,20 @@ class KeepHostImport:
 
     def _prune(self) -> int:
         """Remove what the archive does not carry. The walk is the backup's own: it never enters a
-        linked folder and yields regular files only, so nothing behind a link is touched."""
+        linked folder and yields regular files only, so nothing behind a link is touched.
+
+        An unreadable directory is skipped rather than failing the restore: pruning only removes
+        files the archive lacks, so an incomplete scan is conservative, and a failed prune must not
+        block the messaging-off/routines safety steps that ``finish`` runs afterwards.
+        """
         homes = {self.root, self.root / "profiles", *(self.root / "profiles" / n for n in self.profiles)}
-        stale = {path: rel for path, rel in _iter_backup_files(self.root, self.root / "backups" / "none.zip")
+        walk_errors: list[str] = []
+        stale = {path: rel for path, rel in _iter_backup_files(
+                     self.root, self.root / "backups" / "none.zip", walk_errors=walk_errors)
                  if rel.as_posix() not in self.rels and self._replaceable(rel.parts)}
+        if walk_errors:
+            logger.warning("keep-host prune skipped unreadable director%s: %s",
+                           "y" if len(walk_errors) == 1 else "ies", "; ".join(walk_errors))
         for path, rel in stale.items():
             if sandbox := sandbox_location(path, rel.parts):
                 remove_sandbox_file(sandbox)

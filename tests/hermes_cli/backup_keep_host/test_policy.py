@@ -226,6 +226,50 @@ def test_keep_host_transfer_skips_unreadable_portal_recovery_and_preserves_host_
     assert not (dst / "lost+found/from-archive.bin").exists()
 
 
+def _deny_scandir(monkeypatch, denied: Path) -> None:
+    """Make only *denied* raise PermissionError from os.scandir, exercising os.walk onerror."""
+    real_scandir = os.scandir
+    denied_key = os.path.normcase(os.path.abspath(str(denied)))
+
+    def scandir(path="."):
+        raw = os.fspath(path)
+        if os.path.normcase(os.path.abspath(raw)) == denied_key:
+            raise PermissionError(13, "Permission denied", raw)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+def test_keep_host_prune_skips_unreadable_directory_and_still_applies_messaging_off(homes, monkeypatch):
+    """An unreadable directory in the destination must not abort pruning/finish: readable stale
+    files are still removed and the messaging-off safety step still runs."""
+    from hermes_cli.backup_keep_host import policy as keep_host
+
+    src, dst, tmp = homes
+    _write(src, "profiles/archived/.env", "TELEGRAM_BOT_TOKEN=ARCH-TG\n")
+    _write(dst, "stale.txt", "host-only stale\n")
+    locked = dst / "skills" / "private"
+    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    real_prune = keep_host.KeepHostImport._prune
+
+    def prune(self):
+        # The directory becomes unreadable after the undo point was taken (a permission change,
+        # lock or mount race); the pre-transfer backup saw it, the prune scan cannot.
+        locked.mkdir(parents=True)
+        (locked / "secret.txt").write_text("host-only\n")
+        _deny_scandir(monkeypatch, locked)
+        return real_prune(self)
+
+    monkeypatch.setattr(keep_host.KeepHostImport, "_prune", prune)
+
+    _import(monkeypatch, dst, archive, keep_host=True, messaging_off=True)
+
+    assert not (dst / "stale.txt").exists(), "readable stale files are still pruned"
+    assert (locked / "secret.txt").exists(), "nothing behind an unreadable dir is guessed at"
+    cfg = _yaml(dst / "profiles/archived/config.yaml")
+    assert cfg["platforms"]["telegram"]["enabled"] is False
+
+
 @pytest.mark.platforms("posix")
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root bypasses chmod 0o000")
 def test_keep_host_transfer_succeeds_with_chmod_0000_portal_recovery_on_posix(homes, monkeypatch):

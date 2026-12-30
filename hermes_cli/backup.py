@@ -451,8 +451,8 @@ def _print_capped(header: str, lines: list[str], indent: str) -> None:
 # --- Backup ---
 
 _RUN_BACKUP_PREFIX = "hermes-backup-"
-# The generated automatic-backup filename form: ``hermes-backup-YYYY-MM-DD-HHMMSS.zip``.
-_RUN_BACKUP_TIMESTAMP_RE = re.compile(rf"{re.escape(_RUN_BACKUP_PREFIX)}\d{{4}}-\d{{2}}-\d{{2}}-\d{{6}}\.zip")
+# Generated forms: hermes-backup-YYYY-MM-DD-HHMMSS.zip and the dashboard's ...-<8hex>.zip (custom names kept).
+_RUN_BACKUP_TIMESTAMP_RE = re.compile(rf"{re.escape(_RUN_BACKUP_PREFIX)}\d{{4}}-\d{{2}}-\d{{2}}-\d{{6}}(?:-[0-9a-f]{{8}})?\.zip")
 
 
 def _resolve_backup_output_path(output: Optional[str]) -> Path:
