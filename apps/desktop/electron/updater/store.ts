@@ -20,6 +20,8 @@ export interface StoreStrategyDeps {
   appVersion: string
   channel?: string
   registerPendingRelaunch: (fromVersion: string) => Promise<RelaunchRegistration>
+  /** Re-check unsaved drafts immediately before teardown; a refusal aborts the handoff. */
+  confirmTeardown?: () => Promise<UpdaterApplyResultWire | null>
   teardown: () => Promise<void>
   restore: () => Promise<void>
   quit: () => void
@@ -57,6 +59,7 @@ export class StoreStrategy implements UpdaterStrategy {
         teardown: this.deps.teardown,
         restore: this.deps.restore,
         onStep: opts?.onStep,
+        confirmTeardown: this.deps.confirmTeardown,
         emitProgress: this.deps.emitProgress,
         relaunch: {
           register: (): Promise<RelaunchRegistration> => this.deps.registerPendingRelaunch(this.deps.appVersion),
@@ -65,7 +68,7 @@ export class StoreStrategy implements UpdaterStrategy {
           }
         }
       },
-      async (stop: () => Promise<void>): Promise<UpdaterApplyResultWire> => {
+      async (stop: () => Promise<UpdaterApplyResultWire | null>): Promise<UpdaterApplyResultWire> => {
         this.deps.emitProgress({
           stage: 'fetch',
           message: 'Downloading the update from Microsoft Store.',
@@ -86,7 +89,12 @@ export class StoreStrategy implements UpdaterStrategy {
           message: 'Waiting for Hermes background work to finish before installing.',
           percent: null
         })
-        await stop()
+        const refusal = await stop()
+
+        if (refusal) {
+          return refusal
+        }
+
         this.deps.emitProgress({
           stage: 'restart',
           message: 'Microsoft Store is installing the update. Hermes will reopen.',

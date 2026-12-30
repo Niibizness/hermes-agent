@@ -10,6 +10,7 @@ import {
   alreadyHasNoSandbox,
   buildIcaclsGrantArgs,
   buildNoSandboxRelaunchArgs,
+  clearWindowsSandboxBootMarker,
   decideWindowsSandboxLaunch,
   fallbackMarker,
   GPU_CHILD_SANDBOX_SIGTERM_EXIT,
@@ -361,6 +362,32 @@ test('buildNoSandboxRelaunchArgs appends a single --no-sandbox flag', () => {
     'hermes://x',
     '--no-sandbox'
   ])
+})
+
+test('clearWindowsSandboxBootMarker settles only a non-sticky boot witness on win32/linux', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-sandbox-clear-'))
+
+  try {
+    writeSandboxMarker(dir, { state: 'booting', bootAborts: 1 })
+    clearWindowsSandboxBootMarker(dir, false, 'linux')
+    assert.deepEqual(readSandboxMarker(dir), { state: 'ok' })
+
+    // A deliberate exit preserves an engaged sticky fallback.
+    writeSandboxMarker(dir, fallbackMarker('gpu-breakpoint', '1.2.3'))
+    clearWindowsSandboxBootMarker(dir, true, 'win32')
+    assert.deepEqual(readSandboxMarker(dir), {
+      state: 'fallback',
+      reason: 'gpu-breakpoint',
+      version: '1.2.3'
+    })
+
+    // Other platforms do not touch the marker.
+    writeSandboxMarker(dir, { state: 'booting' })
+    clearWindowsSandboxBootMarker(dir, false, 'darwin')
+    assert.deepEqual(readSandboxMarker(dir), { state: 'booting' })
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 // #121954: Linux hosts where the sandboxed GPU child cannot start crash-loop

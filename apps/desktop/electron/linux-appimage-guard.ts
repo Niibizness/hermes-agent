@@ -93,6 +93,15 @@ export type LinuxAppImageGuardResult =
 
 type LinuxAppImageContinue = Extract<LinuxAppImageGuardResult, { action: 'continue' }>
 
+type LinuxAppImageExit = Extract<LinuxAppImageGuardResult, { action: 'exit' }>
+
+/** A deliberate exit is not a crash: settle the primary's mid-boot witnesses before returning it. */
+function intentionalExit(deps: Pick<LinuxAppImageGuardDeps, 'onIntentionalExit'>, result: LinuxAppImageExit): LinuxAppImageExit {
+  deps.onIntentionalExit?.()
+
+  return result
+}
+
 export interface LinuxAppImageGuardDeps {
   dialog: Pick<Dialog, 'showMessageBox'>
   appName: string
@@ -107,6 +116,8 @@ export interface LinuxAppImageGuardDeps {
   runningBuildKey?: string | null
   /** True when invoked before exiting a secondary instance while an older AppImage holds SingletonLock. */
   isSecondaryHandoff?: boolean
+  /** Primary-instance cleanup before a deliberate startup exit (settle boot markers). */
+  onIntentionalExit?: () => void
   /** Optional explicit running AppImage version override (defaults to bundleStampVersion(installStamp)). */
   runningVersion?: string | null
   /** Detect an already-installed active Stable bundle (defaults to CLI symlink + bundle store scan). */
@@ -424,7 +435,7 @@ async function handleLinuxDowngrade(
   })
 
   if (response === 0 || deps.isSecondaryHandoff) {
-    return { action: 'exit', reason: 'downgrade-refused' }
+    return intentionalExit(deps, { action: 'exit', reason: 'downgrade-refused' })
   }
 
   return { action: 'continue', reason: 'downgrade-warned', suppressCliProvision: true }
@@ -440,7 +451,7 @@ async function handleLinuxSameVersion(
   )
 
   if (deps.isSecondaryHandoff) {
-    return { action: 'exit', reason: 'same-version-installed' }
+    return intentionalExit(deps, { action: 'exit', reason: 'same-version-installed' })
   }
 
   await deps.dialog.showMessageBox({
@@ -511,7 +522,7 @@ async function stopLinuxInstalledForUpgrade(
   })
 
   return deps.isSecondaryHandoff
-    ? { action: 'exit', reason: 'user-declined-secondary' }
+    ? intentionalExit(deps, { action: 'exit', reason: 'user-declined-secondary' })
     : {
         action: 'continue',
         reason: 'upgrade-stop-failed',
@@ -703,7 +714,7 @@ async function confirmLinuxUpgrade(
 
 type StateCompatGateDeps = Pick<
   LinuxAppImageGuardDeps,
-  'appName' | 'dialog' | 'checkStateCompat' | 'execPath' | 'env' | 'platform' | 'log'
+  'appName' | 'dialog' | 'checkStateCompat' | 'execPath' | 'env' | 'platform' | 'log' | 'onIntentionalExit'
 >
 
 /** Where the previous AppImage is now. Updaters before 1.1.1 delete it before this launch can refuse (#176269). */
@@ -824,12 +835,12 @@ async function verifyLinuxStateCompat(
     )
 
     if (!(await askAfterBlockedStateCompat(deps, existing, result))) {
-      return {
+      return intentionalExit(deps, {
         action: 'exit',
         reason: 'state-compat-blocked',
         stopClass: result.stopClass,
         error: result.reason
-      }
+      })
     }
 
     resumeRollbackTimeout()
@@ -849,7 +860,7 @@ async function performLinuxUpgrade(
     deps.log(`[install] user declined Linux AppImage upgrade (${existing.version} -> ${runningVersion})`)
 
     return deps.isSecondaryHandoff
-      ? { action: 'exit', reason: 'user-declined-secondary' }
+      ? intentionalExit(deps, { action: 'exit', reason: 'user-declined-secondary' })
       : { action: 'continue', reason: 'user-declined', suppressCliProvision: true }
   }
 

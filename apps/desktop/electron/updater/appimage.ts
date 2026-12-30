@@ -28,6 +28,8 @@ export interface AppImageStrategyDeps {
   light?: boolean
   /** Fail-closed D7b saved-state compatibility check on the downloaded AppImage before teardown/swap. */
   verifyStateCompat?: (files: readonly string[]) => Promise<StateCompatCheckResult>
+  /** Re-check unsaved drafts immediately before teardown; a refusal aborts the handoff. */
+  confirmTeardown?: () => Promise<UpdaterApplyResultWire | null>
   beforeInstall: () => Promise<void>
   onInstallFailure: () => Promise<void>
   emitProgress: (payload: { stage: string; message: string; percent: number | null }) => void
@@ -211,9 +213,10 @@ export class AppImageStrategy implements UpdaterStrategy {
           teardown: this.deps.beforeInstall,
           restore: this.deps.onInstallFailure,
           onStep: opts?.onStep,
+          confirmTeardown: this.deps.confirmTeardown,
           emitProgress: this.deps.emitProgress
         },
-        async (stop: () => Promise<void>): Promise<UpdaterApplyResultWire> => {
+        async (stop: () => Promise<UpdaterApplyResultWire | null>): Promise<UpdaterApplyResultWire> => {
           const outcome = await this.prepareRelease()
 
           if (outcome.kind === 'up-to-date') {
@@ -245,7 +248,12 @@ export class AppImageStrategy implements UpdaterStrategy {
             }
           }
 
-          await stop()
+          const refusal = await stop()
+
+          if (refusal) {
+            return refusal
+          }
+
           this.deps.emitProgress({
             stage: 'restart',
             message: 'Restarting Hermes to install the update.',

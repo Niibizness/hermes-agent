@@ -138,3 +138,22 @@ export async function confirmUpdateDiscardsUnsaved(
         ok: false
       }
 }
+
+export interface TeardownUnsavedCheckOptions {
+  action?: UnsavedEditsAction
+  host: PromptHost
+  parent: () => BrowserWindow | null | undefined
+  reports: () => Iterable<ActiveWork>
+}
+
+/**
+ * Re-check dirty drafts at the moment of an irreversible handoff/teardown.
+ * The report and parent window are read lazily, so a draft edited in another
+ * window while the update downloaded/prepared is caught here instead of the
+ * one-time check at the start of apply.
+ */
+export function confirmTeardownDiscardsUnsaved(
+  options: TeardownUnsavedCheckOptions
+): Promise<null | { error: string; message: string; ok: false }> {
+  return confirmUpdateDiscardsUnsaved(options.reports(), options.parent(), options.host, options.action ?? 'update')
+}

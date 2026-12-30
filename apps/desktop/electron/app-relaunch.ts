@@ -24,6 +24,20 @@ export function relaunchApp(host: RelaunchHost, options: RelaunchOptions, env: N
   host.relaunch(options)
 }
 
+/**
+ * Arguments for an ordinary restart of the same app (auto bundle-swap and the
+ * About page's Restart Hermes): preserve the original launch arguments exactly,
+ * including any explicit sandbox override the user launched with. Never add
+ * `--no-sandbox` here — crash recovery owns that decision and its marker/argv
+ * probe; a normal restart must re-enter that decision instead of bypassing it.
+ */
+export function restartRelaunchArgs(argv: readonly string[], extraArgs: readonly string[] = []): string[] {
+  const args = Array.isArray(argv) ? argv.filter((arg): arg is string => typeof arg === 'string') : []
+  const extra = Array.isArray(extraArgs) ? extraArgs.filter((arg): arg is string => typeof arg === 'string') : []
+
+  return [...args, ...extra]
+}
+
 export interface AppRelauncher {
   commandLine: { hasSwitch(name: string): boolean }
   relaunch(options: RelaunchOptions): void

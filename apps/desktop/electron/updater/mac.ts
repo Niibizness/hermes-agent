@@ -25,6 +25,8 @@ export interface MacStrategyDeps {
   verifyDownload?: (files: string[]) => Promise<void>
   /** Fail-closed D7b saved-state compatibility check on downloaded bundled ZIP before teardown/install. */
   verifyStateCompat?: (files: readonly string[]) => Promise<StateCompatCheckResult>
+  /** Re-check unsaved drafts immediately before teardown; a refusal aborts the handoff. */
+  confirmTeardown?: () => Promise<UpdaterApplyResultWire | null>
   appVersion: string
   relaunchApp?: Pick<App, 'getPath'>
   /** Squirrel verifies the signed app before any backend is stopped. */
@@ -230,9 +232,10 @@ export class MacStrategy implements UpdaterStrategy {
         {
           teardown: this.deps.beforeInstall,
           restore: this.deps.onInstallFailure,
+          confirmTeardown: this.deps.confirmTeardown,
           emitProgress: this.deps.emitProgress
         },
-        async (stop: () => Promise<void>): Promise<UpdaterApplyResultWire> => {
+        async (stop: () => Promise<UpdaterApplyResultWire | null>): Promise<UpdaterApplyResultWire> => {
           const outcome = await this.prepareRelease(true)
 
           if (outcome.kind === 'read-only') {
@@ -298,7 +301,12 @@ export class MacStrategy implements UpdaterStrategy {
 
           // Squirrel holds the verified update and can install it on any exit, even during teardown.
           this.onStep?.('install')
-          await stop()
+          const refusal = await stop()
+
+          if (refusal) {
+            return refusal
+          }
+
           this.deps.emitProgress({
             stage: 'restart',
             message: 'Restarting Hermes to install the update.',

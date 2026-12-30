@@ -7,7 +7,9 @@ import {
   buildSessionWindowUrl,
   chatWindowWebPreferences,
   createSessionWindowRegistry,
-  instanceWindowBounds
+  instanceWindowBounds,
+  normalizeSessionWindowOwner,
+  sessionWindowKey
 } from './session-windows'
 
 // A minimal fake BrowserWindow: tracks listeners + destroyed state and lets a
@@ -221,6 +223,65 @@ test('registry trims the session id before keying', () => {
   registry.openOrFocus('  s1  ', () => win)
 
   assert.equal(registry.has('s1'), true)
+})
+
+test('registry keys session windows by normalized owner so two owners sharing an id keep separate windows', () => {
+  const registry = createSessionWindowRegistry()
+  const windows: Record<string, ReturnType<typeof makeFakeWindow>> = {}
+  const built: string[] = []
+
+  const factoryFor = (name: string) => () => {
+    built.push(name)
+
+    return (windows[name] ??= makeFakeWindow())
+  }
+
+  const ownerA = { connectionId: null, profile: 'default' }
+  const ownerB = { connectionId: 'remote-1', profile: 'work' }
+
+  const first = registry.openOrFocus('shared-id', factoryFor('a'), ownerA)
+  const second = registry.openOrFocus('shared-id', factoryFor('b'), ownerB)
+
+  assert.equal(built.length, 2, 'same stored id under another owner opens its own window')
+  assert.notEqual(first, second)
+  assert.equal(registry.size, 2)
+
+  // Reopening either owner focuses that owner's window, not the first one.
+  assert.equal(registry.openOrFocus(' shared-id ', factoryFor('ignored'), ownerA), first)
+  assert.equal(windows.a.calls.focus, 1)
+  assert.equal(windows.b.calls.focus, 0)
+
+  assert.equal(registry.openOrFocus('shared-id', factoryFor('ignored'), ownerB), second)
+  assert.equal(windows.b.calls.focus, 1)
+
+  // Local aliases normalize to the same owner entry.
+  assert.equal(
+    registry.openOrFocus('shared-id', factoryFor('ignored'), { connectionId: 'local', profile: '' }),
+    first
+  )
+  assert.equal(registry.size, 2)
+})
+
+test('owner route validation normalizes and rejects malformed profiles or connection ids', () => {
+  assert.deepEqual(normalizeSessionWindowOwner({ connectionId: ' remote-1 ', profile: ' work ' }), {
+    connectionId: 'remote-1',
+    profile: 'work'
+  })
+  assert.deepEqual(normalizeSessionWindowOwner({ connectionId: '', profile: '' }, 'research'), {
+    connectionId: null,
+    profile: 'research'
+  })
+  assert.equal(normalizeSessionWindowOwner({ profile: '../escape' }), null)
+  assert.equal(normalizeSessionWindowOwner({ profile: 'Bad Case' }), null)
+  assert.equal(normalizeSessionWindowOwner({ connectionId: 42, profile: 'work' }), null)
+  assert.equal(normalizeSessionWindowOwner({ connectionId: 'bad\0id', profile: 'work' }), null)
+  assert.equal(sessionWindowKey('s1', { connectionId: 'remote-1', profile: 'work' }), '["remote-1","work","s1"]')
+  assert.equal(sessionWindowKey(' ', { profile: 'work' }), '')
+  assert.equal(sessionWindowKey('s1', { profile: 'Bad Case' }), '')
+
+  const registry = createSessionWindowRegistry()
+  assert.equal(registry.openOrFocus('s1', () => makeFakeWindow(), { profile: '../escape' }), null)
+  assert.equal(registry.size, 0)
 })
 
 test('chatWindowWebPreferences leaves background throttling to the runtime stream dial', () => {

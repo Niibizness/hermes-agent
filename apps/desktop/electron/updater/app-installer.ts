@@ -58,6 +58,8 @@ export interface AppInstallerStrategyDeps {
   ) => Promise<StagedMsixResult | null>
   /** What the gateways running from this package are doing; Windows waits for them to exit. */
   activeWork?: () => Promise<readonly unknown[]>
+  /** Re-check unsaved drafts immediately before teardown; a refusal aborts the handoff. */
+  confirmTeardown?: () => Promise<UpdaterApplyResultWire | null>
   /** Graceful backend teardown before the package swap. */
   teardownBundledBackend: () => void | Promise<void>
   restoreBundledBackend: () => Promise<void>
@@ -358,6 +360,7 @@ export class AppInstallerStrategy {
         teardown: this.deps.teardownBundledBackend,
         restore: this.deps.restoreBundledBackend,
         onStep: opts?.onStep,
+        confirmTeardown: this.deps.confirmTeardown,
         emitProgress: this.deps.emitUpdateProgress,
         relaunch: {
           register: async (): Promise<RelaunchRegistration> => {
@@ -380,7 +383,7 @@ export class AppInstallerStrategy {
           }
         }
       },
-      async (stop: () => Promise<void>): Promise<UpdaterApplyResultWire> => {
+      async (stop: () => Promise<UpdaterApplyResultWire | null>): Promise<UpdaterApplyResultWire> => {
         let file: string
         let prefetchedFile: string | undefined
         let downloaded: PreparedMsix | null = null
@@ -447,7 +450,11 @@ export class AppInstallerStrategy {
             : 'Applying the Hermes update — the window will close and the App Installer will finish.',
           percent: 100
         })
-        await stop()
+        const refusal = await stop()
+
+        if (refusal) {
+          return refusal
+        }
 
         // The relaunch waiter registers a staged package. Otherwise App Installer opens the local
         // descriptor (the ms-appinstaller protocol is disabled by default).

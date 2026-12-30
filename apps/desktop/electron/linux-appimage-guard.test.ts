@@ -13,7 +13,21 @@ import {
   isVersionedAppImageFilename,
   type LinuxAppImageGuardDeps
 } from './linux-appimage-guard'
+import {
+  clearLinuxGpuBootMarker,
+  decideLinuxGpuLaunch,
+  linuxGpuFallbackMarker,
+  readLinuxGpuMarker,
+  writeLinuxGpuMarker
+} from './linux-gpu-fallback'
 import { stateCompatBlocked, unverifiedStateCompat } from './state-compat-guard'
+import {
+  clearWindowsSandboxBootMarker,
+  decideWindowsSandboxLaunch,
+  fallbackMarker,
+  readSandboxMarker,
+  writeSandboxMarker
+} from './windows-sandbox-fallback'
 
 const tempDirs: string[] = []
 
@@ -1143,5 +1157,95 @@ describe('guardLinuxAppImageLaunch', () => {
     })
     expect(checkMatching).not.toHaveBeenCalled()
     expect(repairMatching).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('intentional startup exits do not count as sandbox/GPU crashes', () => {
+  it('two downgrade refusals clean both boot markers, while genuine crashes and sticky fallbacks still behave', async () => {
+    const userData = makeTempDir()
+    const appVersion = '0.25.0'
+    const existing = {
+      version: '0.25.0',
+      buildKey: '0.25.0-newer',
+      payloadDir: '/home/u/.local/share/hermes/bundles/0.25.0-newer/agent-payload',
+      appImagePath: '/home/u/Apps/Hermes.AppImage',
+      source: 'cli-link' as const
+    }
+
+    const startLaunch = () => {
+      const gpu = decideLinuxGpuLaunch({
+        platform: 'linux',
+        argv: [],
+        env: {},
+        marker: readLinuxGpuMarker(userData),
+        appVersion
+      })
+      writeLinuxGpuMarker(userData, gpu.nextMarker)
+      const sandbox = decideWindowsSandboxLaunch({
+        platform: 'linux',
+        argv: [],
+        env: {},
+        marker: readSandboxMarker(userData),
+        appVersion
+      })
+      writeSandboxMarker(userData, sandbox.nextMarker)
+
+      return { gpu, sandbox }
+    }
+
+    const refuseDowngrade = async () => {
+      const { deps, dialog } = makeDeps({
+        installStamp: makeStableStamp('v0.22.0'),
+        runningBuildKey: '0.22.0-old',
+        onIntentionalExit: () => {
+          clearLinuxGpuBootMarker(userData, false, 'linux')
+          clearWindowsSandboxBootMarker(userData, false, 'linux')
+        }
+      })
+      deps.detectInstalledBundle = async () => existing
+      dialog.showMessageBox.mockResolvedValueOnce({ response: 0, checkboxChecked: false })
+
+      return guardLinuxAppImageLaunch(deps)
+    }
+
+    // Two older AppImages launched and answered Quit: neither leaves a boot strike.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const launched = startLaunch()
+
+      expect(launched.gpu.enable).toBe(false)
+      expect(launched.sandbox.enable).toBe(false)
+      await expect(refuseDowngrade()).resolves.toEqual({ action: 'exit', reason: 'downgrade-refused' })
+      expect(readLinuxGpuMarker(userData)).toEqual({ state: 'ok' })
+      expect(readSandboxMarker(userData)).toEqual({ state: 'ok' })
+    }
+
+    // The normal installed launch still keeps the sandbox and the GPU.
+    const normal = startLaunch()
+    expect(normal.gpu.enable).toBe(false)
+    expect(normal.sandbox.enable).toBe(false)
+
+    // Genuine crash control: two consecutive aborted boots with no cleanup engage both fallbacks.
+    writeLinuxGpuMarker(userData, { state: 'ok' })
+    writeSandboxMarker(userData, { state: 'ok' })
+    const crashFirst = startLaunch()
+    expect(crashFirst.gpu.enable).toBe(false)
+    expect(crashFirst.sandbox.enable).toBe(false)
+    const crashSecond = startLaunch()
+    expect(crashSecond.gpu.enable).toBe(false)
+    expect(crashSecond.sandbox.enable).toBe(false)
+    const crashThird = startLaunch()
+    expect(crashThird.gpu.enable).toBe(true)
+    expect(crashThird.sandbox.enable).toBe(true)
+
+    // Sticky-fallback control: a cleanup never clears an already engaged fallback.
+    writeLinuxGpuMarker(userData, linuxGpuFallbackMarker('gpu-crash', appVersion))
+    writeSandboxMarker(userData, fallbackMarker('gpu-breakpoint', appVersion))
+    clearLinuxGpuBootMarker(userData, true, 'linux')
+    clearWindowsSandboxBootMarker(userData, true, 'linux')
+    expect(readLinuxGpuMarker(userData)).toMatchObject({ state: 'fallback' })
+    expect(readSandboxMarker(userData)).toMatchObject({ state: 'fallback' })
+    const sticky = startLaunch()
+    expect(sticky.gpu.enable).toBe(true)
+    expect(sticky.sandbox.enable).toBe(true)
   })
 })

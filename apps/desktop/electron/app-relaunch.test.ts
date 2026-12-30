@@ -6,7 +6,7 @@ import path from 'node:path'
 import { buildSync } from 'esbuild'
 import { expect, test, vi } from 'vitest'
 
-import { createAppRelauncher, relaunchApp } from './app-relaunch'
+import { createAppRelauncher, relaunchApp, restartRelaunchArgs } from './app-relaunch'
 import { LAUNCHER_READY_FD_ENV } from './linux-launcher-ready'
 
 test('a self-relaunch never hands the launcher ready-pipe fd number to the new process', () => {
@@ -17,6 +17,28 @@ test('a self-relaunch never hands the launcher ready-pipe fd number to the new p
 
   expect(seen).toEqual([{ args: ['--disable-gpu'], carried: undefined }])
   expect(env.KEEP).toBe('1')
+})
+
+test('ordinary restarts preserve the original launch args instead of forcing --no-sandbox', () => {
+  // Bundle-swap relaunch adds only its one-shot guard; an explicit sandbox
+  // override already on argv stays as supplied.
+  expect(restartRelaunchArgs(['--foo', 'hermes://session/a'], ['--hermes-bundle-swap-relaunched'])).toEqual([
+    '--foo',
+    'hermes://session/a',
+    '--hermes-bundle-swap-relaunched'
+  ])
+  // About-page Restart Hermes adds nothing and never injects --no-sandbox.
+  expect(restartRelaunchArgs(['--disable-gpu', 'hermes://session/a'])).toEqual([
+    '--disable-gpu',
+    'hermes://session/a'
+  ])
+  // A user-launched --no-sandbox override is preserved on both restart paths.
+  for (const extra of [[], ['--hermes-bundle-swap-relaunched']]) {
+    const args = restartRelaunchArgs(['--no-sandbox', '--foo'], extra)
+
+    expect(args).toEqual(['--no-sandbox', '--foo', ...extra])
+    expect(args.filter(arg => arg === '--no-sandbox')).toHaveLength(1)
+  }
 })
 
 function recordingApp(events: string[]) {

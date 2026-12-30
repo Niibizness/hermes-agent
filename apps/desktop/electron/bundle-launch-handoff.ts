@@ -387,6 +387,8 @@ export interface SecondaryBundleHandoffDeps {
   hermesHome: string
   resourcesPath: string
   checkStateCompat?: (payloadRoot?: string | null) => Promise<StateCompatCheckResult>
+  /** Primary-instance cleanup before a deliberate exit from a startup guard. */
+  onIntentionalExit?: () => void
   log: (message: string) => void
 }
 
@@ -619,6 +621,7 @@ function createLinuxGuardOptions(
     ...(isSecondaryHandoff
       ? { isSecondaryHandoff: true }
       : {
+          onIntentionalExit: deps.onIntentionalExit,
           detectInstalledBundle: async () => {
             const installed = await detectInstalledLinuxStableBundle({
               homeDir,
@@ -929,6 +932,8 @@ export interface BundleLaunchGuardsDeps {
   resourcesPath: string
   checkStateCompat?: (payloadRoot?: string | null) => Promise<StateCompatCheckResult>
   resolveRunnablePayload?: (log: (message: string) => void) => Promise<PayloadInfo | null>
+  /** Primary-instance cleanup before a deliberate exit from a startup guard. */
+  onIntentionalExit?: () => void
   /** Windows: per-user shortcut access for handing off installer-created source shortcuts. */
   shortcuts?: Pick<Shell, 'readShortcutLink' | 'writeShortcutLink'>
   onMacGuardResult?: (result: MacApplicationsGuardResult) => void
@@ -1084,6 +1089,7 @@ export async function runBundleLaunchGuards(deps: BundleLaunchGuardsDeps): Promi
 
   if (macGuardResult.action === 'relaunching' || macGuardResult.action === 'exit') {
     if (macGuardResult.action === 'exit') {
+      deps.onIntentionalExit?.()
       deps.app.exit(0)
     }
 
@@ -1250,6 +1256,7 @@ export async function runBundleLaunchGuards(deps: BundleLaunchGuardsDeps): Promi
     })
 
     if (sourceMigrationResult.action === 'exit') {
+      deps.onIntentionalExit?.()
       deps.app.exit(activationExitCode(sourceMigrationResult))
 
       return {
@@ -1274,6 +1281,7 @@ export async function runBundleLaunchGuards(deps: BundleLaunchGuardsDeps): Promi
     )
 
     if (!cliCompatOk) {
+      deps.onIntentionalExit?.()
       deps.app.exit(STATE_COMPAT_BLOCKED_EXIT)
 
       return {

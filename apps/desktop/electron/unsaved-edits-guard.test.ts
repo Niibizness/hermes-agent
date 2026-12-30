@@ -7,6 +7,7 @@ import { test } from 'vitest'
 import { type ActiveWork, unsavedEditsPrompt } from './quit-guard'
 import {
   confirmQuit,
+  confirmTeardownDiscardsUnsaved,
   confirmUpdateDiscardsUnsaved,
   installUnsavedEditsUnloadGuard,
   revealUnsavedWindow,
@@ -99,4 +100,40 @@ test('no window on screen, or a dialog that fails, never counts as consent to lo
   assert.equal((await confirmUpdateDiscardsUnsaved([dirty], editing, broken))?.error, UNSAVED_EDITS_ERROR)
   assert.equal((await confirmUpdateDiscardsUnsaved([dirty], undefined, broken))?.error, UNSAVED_EDITS_ERROR)
   assert.equal(await confirmUpdateDiscardsUnsaved([], undefined, broken), null)
+})
+
+test('teardown revalidation reads drafts lazily and catches an edit made after the initial check', async () => {
+  const win = fakeWindow()
+  const reports = new Map<number, ActiveWork>([[1, { count: 0, titles: [] }]])
+  let asked = 0
+  const host = {
+    showMessageBox: async () => {
+      asked += 1
+
+      return { response: 0 }
+    },
+    showMessageBoxSync: () => 0
+  }
+
+  // The apply started while clean, so its first check passed without a prompt.
+  assert.equal(await confirmUpdateDiscardsUnsaved(reports.values(), win, host), null)
+  assert.equal(asked, 0)
+
+  // A second window publishes a new draft while the download/preparation runs.
+  reports.set(2, { count: 0, titles: [], unsavedFiles: ['draft.md'] })
+  const declined = await confirmTeardownDiscardsUnsaved({
+    host,
+    parent: () => win,
+    reports: () => reports.values()
+  })
+
+  assert.equal(declined?.error, UNSAVED_EDITS_ERROR)
+  assert.equal(asked, 1, 'the late draft was asked about at teardown time')
+
+  reports.delete(2)
+  assert.equal(
+    await confirmTeardownDiscardsUnsaved({ host, parent: () => win, reports: () => reports.values() }),
+    null
+  )
+  assert.equal(asked, 1)
 })

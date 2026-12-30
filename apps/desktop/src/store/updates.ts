@@ -1812,6 +1812,14 @@ function ingestProgress(payload: DesktopUpdateProgress): void {
     return
   }
 
+  // A restart progress broadcast by another window means final teardown has
+  // begun: show the non-closeable applying dialog in every window so no draft
+  // can be edited while the update is irreversibly handing off.
+  if (payload.stage === 'restart' && !$updateOverlayOpen.get()) {
+    $updateOverlayTarget.set('client')
+    $updateOverlayOpen.set(true)
+  }
+
   const current = $updateApply.get()
   const entry = { stage: payload.stage, message: payload.message, at: payload.at }
   const log = [...current.log, entry].slice(-UPDATE_LOG_LINES)
@@ -1820,7 +1828,8 @@ function ingestProgress(payload: DesktopUpdateProgress): void {
     payload.stage === 'error' ||
     payload.stage === 'restart' ||
     payload.stage === 'manual' ||
-    payload.stage === 'guiSkew'
+    payload.stage === 'guiSkew' ||
+    payload.stage === 'idle'
 
   $updateApply.set({
     applying: !terminal,

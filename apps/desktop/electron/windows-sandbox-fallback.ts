@@ -427,3 +427,25 @@ export function buildNoSandboxRelaunchArgs(argv: readonly string[]): string[] {
 
   return args
 }
+
+/**
+ * A deliberate exit before the first window settles this launch's `booting`
+ * witness as `ok`. Left behind, the next launch reads it as a boot abort and
+ * two deliberate exits engage --no-sandbox fallback. A sticky fallback keeps
+ * its marker.
+ */
+export function clearWindowsSandboxBootMarker(
+  userDataDir: string,
+  fallbackSticky: boolean,
+  platform: NodeJS.Platform | string = process.platform
+): void {
+  if (fallbackSticky || (platform !== 'win32' && platform !== 'linux')) {
+    return
+  }
+
+  try {
+    writeSandboxMarker(userDataDir, markerAfterSuccessfulBoot({ fallbackActive: false }))
+  } catch {
+    void 0
+  }
+}

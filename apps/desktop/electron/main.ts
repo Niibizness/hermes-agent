@@ -63,7 +63,7 @@ import {
 } from './api-transport'
 import { installAppEntryNavigationGuard } from './app-entry-navigation'
 import { appIconCandidates, resolveAppIcon, shouldOverrideDockIcon } from './app-icon'
-import { createAppRelauncher, relaunchApp } from './app-relaunch'
+import { createAppRelauncher, relaunchApp, restartRelaunchArgs } from './app-relaunch'
 import {
   appVersionInfo,
   type AppVersionInfo,
@@ -638,6 +638,7 @@ import {
   chatWindowWebPreferences,
   createSessionWindowRegistry,
   instanceWindowBounds,
+  normalizeSessionWindowOwner,
   SESSION_WINDOW_MIN_HEIGHT,
   SESSION_WINDOW_MIN_WIDTH
 } from './session-windows'
@@ -682,7 +683,7 @@ import {
 } from './translucency'
 import { tryReadUiPreferences, uiPreferencesPath, uiPreferencesRoot } from './ui-preferences'
 import { registerMachineUiPreferences } from './ui-preferences-ipc'
-import { confirmQuit, confirmUpdateDiscardsUnsaved, installUnsavedEditsUnloadGuard, revealUnsavedWindow } from './unsaved-edits-guard'
+import { confirmQuit, confirmTeardownDiscardsUnsaved, confirmUpdateDiscardsUnsaved, installUnsavedEditsUnloadGuard, revealUnsavedWindow } from './unsaved-edits-guard'
 import {
   UPDATE_HANDOFF_DWELL_MS,
   UPDATE_WAIT_POLL_MS,
@@ -781,6 +782,7 @@ import {
 import {
   alreadyHasNoSandbox,
   buildNoSandboxRelaunchArgs,
+  clearWindowsSandboxBootMarker,
   decideWindowsSandboxLaunch,
   fallbackMarker,
   grantAllApplicationPackagesAcl,
@@ -1353,6 +1355,8 @@ function settleExit() {
   nvidiaEglRecovery.cleanExit()
   // #124843: a clean quit mid-boot must not trip next-launch --disable-gpu.
   clearLinuxGpuBootMarker(app.getPath('userData'), linuxGpuFallbackSticky)
+  // #38216/#121954: nor next-launch --no-sandbox. Sticky fallbacks keep their marker.
+  clearWindowsSandboxBootMarker(app.getPath('userData'), windowsSandboxFallbackSticky)
 }
 
 // Linux: a runtime `--no-sandbox` kills renderers on /dev/shm (linux-sandbox-relaunch.ts).
@@ -2804,7 +2808,7 @@ async function waitForUpdateToFinish() {
       running: INSTALL_STAMP,
       resourcesPath: process.resourcesPath,
       relaunch: extraArgs =>
-        relaunchApp(relauncher, { args: [...buildNoSandboxRelaunchArgs(process.argv.slice(1)), ...extraArgs] }),
+        relaunchApp(relauncher, { args: restartRelaunchArgs(process.argv.slice(1), extraArgs) }),
       exit: () => void exitAfterBackendShutdown(0),
       log: rememberLog
     })
@@ -3312,6 +3316,7 @@ async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
           channel: resolveUpdaterChannelFromStamp(), light: isLightVariant(), hermesHome: HERMES_HOME, relaunchApp: app,
           feedBaseUrl: resolveDesktopFeedBaseUrl(), appVersion: app.getVersion(),
           log: rememberLog, emitProgress: emitUpdateProgress,
+          confirmTeardown: confirmTeardownGatedUnsavedEdits,
           beforeInstall: teardownBundledBackend, onInstallFailure: restoreBundledBackend
         } satisfies ElectronUpdaterClientDeps,
         target
@@ -3331,6 +3336,7 @@ async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
           feedBaseUrl: resolveDesktopFeedBaseUrl(), identityName: PRODUCT_IDENTITY.msixAppIdWithOrg,
           appVersion: INSTALL_STAMP?.channelBuild?.windowsVersion ?? app.getVersion(),
           log: rememberLog, teardownBundledBackend: handoff.teardown, restoreBundledBackend: handoff.restore,
+          confirmTeardown: confirmTeardownGatedUnsavedEdits,
           emitUpdateProgress, activeWork: handoff.activeWork
         },
         target
@@ -3346,6 +3352,7 @@ async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
         pythonPath: payloadPythonPath(payload), env: process.env, channel: resolveUpdaterChannelFromStamp(),
         windowHandle: () => (BrowserWindow.getFocusedWindow() ?? mainWindow)?.getNativeWindowHandle() ?? null,
         appVersion: app.getVersion(), teardown: handoff.teardown, restore: handoff.restore,
+        confirmTeardown: confirmTeardownGatedUnsavedEdits,
         emitProgress: emitUpdateProgress, quit: () => app.quit(),
         registerPendingRelaunch: (fromVersion: string): Promise<RelaunchRegistration> =>
           registerUpdateRelaunch(app, fromVersion, {
@@ -4124,6 +4131,32 @@ const unsavedEditsWindow = () => revealUnsavedWindow(BrowserWindow.getAllWindows
 
 const declinedRestartForUnsavedEdits = (action: UnsavedEditsAction = 'update') =>
   confirmUpdateDiscardsUnsaved(activeWorkByWebContents.values(), BrowserWindow.getFocusedWindow() ?? unsavedEditsWindow(), dialog, action)
+
+/**
+ * Re-check dirty drafts at the last reversible instant, before a packaged
+ * handoff stops backends. When it passes, broadcast a blocking restart progress
+ * so every window seals against new edits while teardown runs.
+ */
+async function confirmTeardownGatedUnsavedEdits(): Promise<UpdaterApplyResultWire | null> {
+  const declined = await confirmTeardownDiscardsUnsaved({
+    action: 'update',
+    host: dialog,
+    parent: () => BrowserWindow.getFocusedWindow() ?? unsavedEditsWindow(),
+    reports: () => activeWorkByWebContents.values()
+  })
+
+  if (declined) {
+    return declined
+  }
+
+  emitUpdateProgress({
+    stage: 'restart',
+    message: 'Restarting Hermes to install the update.',
+    percent: 100
+  })
+
+  return null
+}
 
 // applyUpdates — hand off to the installer's --update flow, then exit.
 //
@@ -10407,8 +10440,7 @@ async function teardownSshForQuit(): Promise<void> {
 }
 
 async function exitAfterBackendShutdown(code) {
-  nvidiaEglRecovery.cleanExit()
-  crashRecovery.markCleanExit()
+  settleExit()
 
   try {
     await waitForManagedUpdateOperations(() => pendingSubmissionWrites().values())
@@ -11088,8 +11120,31 @@ function spawnSecondaryWindow({
 }
 
 // Open (or focus) a standalone window for a single chat session.
-function createSessionWindow(sessionId, { connectionId = null, profile = null, watch = false } = {}) {
-  return sessionWindows.openOrFocus(sessionId, () => spawnSecondaryWindow({ connectionId, sessionId, profile, watch }))
+function createSessionWindow(
+  sessionId: unknown,
+  {
+    connectionId = null,
+    profile = null,
+    watch = false
+  }: { connectionId?: null | string; profile?: null | string; watch?: boolean } = {}
+) {
+  const id = typeof sessionId === 'string' ? sessionId.trim() : ''
+
+  if (!id) {
+    return null
+  }
+
+  const owner = normalizeSessionWindowOwner({ connectionId, profile }, primaryProfileKey())
+
+  if (!owner) {
+    return null
+  }
+
+  return sessionWindows.openOrFocus(
+    id,
+    () => spawnSecondaryWindow({ connectionId: owner.connectionId, sessionId: id, profile: owner.profile, watch }),
+    owner
+  )
 }
 
 // Popped-out in-app Browser: same webview + address bar as a docked Browser
@@ -12927,9 +12982,18 @@ ipcMain.handle('hermes:window:openSession', async (_event, sessionId, opts) => {
     return { ok: false, error: 'invalid-session-id' }
   }
 
+  const owner = normalizeSessionWindowOwner(
+    { connectionId: opts?.connectionId, profile: opts?.profile },
+    primaryProfileKey()
+  )
+
+  if (!owner) {
+    return { ok: false, error: 'invalid-owner-route' }
+  }
+
   createSessionWindow(sessionId.trim(), {
-    connectionId: typeof opts?.connectionId === 'string' ? opts.connectionId : null,
-    profile: typeof opts?.profile === 'string' ? opts.profile : null,
+    connectionId: owner.connectionId,
+    profile: owner.profile,
     watch: opts?.watch === true
   })
 
@@ -15871,7 +15935,7 @@ ipcMain.handle('hermes:app:relaunch', async () => {
   }
 
   rememberLog('[updates] renderer requested an app relaunch (swapped bundle pending)')
-  relaunchApp(relauncher, { args: buildNoSandboxRelaunchArgs(process.argv.slice(1)) })
+  relaunchApp(relauncher, { args: restartRelaunchArgs(process.argv.slice(1)) })
   void exitAfterBackendShutdown(0)
 })
 
@@ -16413,6 +16477,7 @@ app.whenReady().then(async () => {
     installStamp: INSTALL_STAMP,
     hermesHome: HERMES_HOME,
     resourcesPath: process.resourcesPath,
+    onIntentionalExit: settleExit,
     log: rememberLog
   })
 
@@ -16830,18 +16895,6 @@ app.on('before-quit', event => {
 
   if (quitTeardown.begin(teardownTasks)) {
     event.preventDefault()
-  }
-
-  // Clean quit mid-boot should not trip next-launch --no-sandbox (#38216).
-  // FATAL GPU aborts skip before-quit, leaving the `booting` marker in place.
-  // Keyed on sticky (not active): a manual --no-sandbox run still records a
-  // clean quit, while an engaged fallback keeps its sticky marker.
-  if ((IS_WINDOWS || process.platform === 'linux') && !windowsSandboxFallbackSticky) {
-    try {
-      writeSandboxMarker(app.getPath('userData'), markerAfterSuccessfulBoot({ fallbackActive: false }))
-    } catch {
-      void 0
-    }
   }
 
   // The always-on-top overlay isn't a "real" app window; close it so a stray

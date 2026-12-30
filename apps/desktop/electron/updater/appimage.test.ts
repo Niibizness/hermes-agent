@@ -328,6 +328,71 @@ describe('AppImage strategy', () => {
     expect(throwing.strategy.preparedVersion()).toBeUndefined()
     expect(throwing.events).toEqual(['check', 'download', 'check'])
   })
+
+  it('revalidates unsaved drafts immediately before teardown and aborts when an edit arrived during download', async () => {
+    const download = Promise.withResolvers<string[]>()
+    const prepared = fixture()
+    const confirmTeardown = vi.fn(async () => {
+      prepared.events.push('confirm-teardown')
+
+      return { ok: false as const, error: 'unsaved-edits', message: 'Cancelled so your unsaved changes are kept.' }
+    })
+    prepared.deps.confirmTeardown = confirmTeardown
+    const { strategy, events, deps } = prepared
+    vi.mocked(deps.updater.downloadUpdate).mockImplementationOnce(async () => {
+      events.push('download')
+
+      return download.promise
+    })
+
+    const applied = strategy.apply()
+    await vi.waitFor(() => expect(deps.updater.downloadUpdate).toHaveBeenCalled())
+
+    // While the download was suspended, a second window published a new dirty draft.
+    download.resolve([])
+    const result = await applied
+
+    expect(result).toMatchObject({ ok: false, error: 'unsaved-edits' })
+    expect(confirmTeardown).toHaveBeenCalledTimes(1)
+    expect(events).toEqual(['check', 'download', 'confirm-teardown'])
+    expect(deps.beforeInstall).not.toHaveBeenCalled()
+    expect(deps.updater.quitAndInstall).not.toHaveBeenCalled()
+  })
+
+  it('broadcasts a terminal error to every subscribed renderer when compatibility fails after preparation', async () => {
+    const renderers = [
+      { applying: false, stages: [] as string[] },
+      { applying: false, stages: [] as string[] }
+    ]
+    const emitProgress = (payload: { stage: string; message: string; percent: number | null }) => {
+      for (const renderer of renderers) {
+        renderer.stages.push(payload.stage)
+        renderer.applying = !['error', 'restart', 'manual', 'guiSkew', 'idle'].includes(payload.stage)
+      }
+    }
+    const blocked = {
+      ok: false as const,
+      stopClass: 'incompatible_saved_state' as const,
+      status: 'incompatible_upgrade',
+      reason: 'default (incompatible_upgrade: retired_feat)',
+      explanation: { message: 'Hermes kept your install', detail: 'detail' },
+      blockedProfiles: []
+    }
+    const { strategy, deps } = fixture({
+      verifyStateCompat: vi.fn(async () => blocked),
+      emitProgress
+    })
+    vi.mocked(deps.updater.downloadUpdate).mockResolvedValueOnce(['/cache/Hermes-0.99.1.AppImage'])
+
+    const result = await strategy.apply()
+
+    expect(result).toMatchObject({ ok: false, error: 'incompatible_saved_state' })
+    for (const renderer of renderers) {
+      expect(renderer.stages).toContain('prepare')
+      expect(renderer.stages.at(-1)).toBe('error')
+      expect(renderer.applying).toBe(false)
+    }
+  })
 })
 
 describe('appImageReplaceable', () => {

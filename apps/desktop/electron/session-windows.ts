@@ -5,6 +5,9 @@
 
 import { pathToFileURL } from 'node:url'
 
+import { PROFILE_ID_ARG_RE } from '../../shared/src/profile-id'
+
+import { LOCAL_CONNECTION_ID } from './connection-registry'
 import type { DesktopWindowLaunch } from './desktop-profile'
 import { computeWindowOptions } from './window-state'
 
@@ -152,6 +155,67 @@ function instanceWindowBounds(
   return { ...bounds, ...computeWindowOptions(bounds, displays) }
 }
 
+// A session pop-out belongs to one owner route (connection + profile), not
+// just a stored session id: two gateways (or two profiles on one gateway) can
+// hold the same id. Mirror src/lib/browser-window.ts sessionWindowKey so both
+// processes agree on the canonical identity.
+export interface SessionWindowOwner {
+  connectionId: null | string
+  profile: string
+}
+
+/**
+ * Validate and normalize a session window's owner route. Empty/missing
+ * profile adopts the caller's fallback (the launched primary); an invalid
+ * profile or non-string route is rejected instead of opening a window against
+ * a malformed backend.
+ */
+export function normalizeSessionWindowOwner(
+  value: unknown,
+  fallbackProfile: null | string | undefined = 'default'
+): SessionWindowOwner | null {
+  const input = value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+  const rawConnection = input.connectionId
+
+  if (rawConnection !== undefined && rawConnection !== null && typeof rawConnection !== 'string') {
+    return null
+  }
+
+  const connectionId = typeof rawConnection === 'string' ? rawConnection.trim() : ''
+
+  if (/[\u0000-\u001f\u007f]/.test(connectionId)) {
+    return null
+  }
+
+  const rawProfile = input.profile
+
+  if (rawProfile !== undefined && rawProfile !== null && typeof rawProfile !== 'string') {
+    return null
+  }
+
+  const requestedProfile = typeof rawProfile === 'string' ? rawProfile.trim() : ''
+  const fallback = String(fallbackProfile ?? '').trim() || 'default'
+  const profile = requestedProfile || fallback
+
+  if (!PROFILE_ID_ARG_RE.test(profile)) {
+    return null
+  }
+
+  return { connectionId: connectionId || null, profile }
+}
+
+/** Canonical composite registry key; empty when the session id or route is invalid. */
+export function sessionWindowKey(sessionId: unknown, owner?: unknown, fallbackProfile?: null | string): string {
+  const id = typeof sessionId === 'string' ? sessionId.trim() : ''
+  const normalized = normalizeSessionWindowOwner(owner, fallbackProfile)
+
+  if (!id || !normalized) {
+    return ''
+  }
+
+  return JSON.stringify([normalized.connectionId ?? LOCAL_CONNECTION_ID, normalized.profile, id])
+}
+
 // A small registry keyed by sessionId that guarantees one window per chat:
 // opening a session that already has a live window focuses it instead of
 // spawning a duplicate, and a window removes itself from the registry when it
@@ -160,8 +224,13 @@ function instanceWindowBounds(
 function createSessionWindowRegistry() {
   const windows = new Map()
 
-  function openOrFocus(sessionId, factory) {
-    const key = typeof sessionId === 'string' ? sessionId.trim() : ''
+  function openOrFocus(sessionId, factory, owner?) {
+    const key =
+      owner === undefined
+        ? typeof sessionId === 'string'
+          ? sessionId.trim()
+          : ''
+        : sessionWindowKey(sessionId, owner)
 
     if (!key) {
       return null
@@ -218,6 +287,7 @@ export {
   chatWindowWebPreferences,
   createSessionWindowRegistry,
   instanceWindowBounds,
+  LOCAL_CONNECTION_ID,
   SESSION_WINDOW_MIN_HEIGHT,
   SESSION_WINDOW_MIN_WIDTH
 }
