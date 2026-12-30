@@ -5,6 +5,7 @@ real adapter method up to its last check (redirect hops included) and records th
 """
 import asyncio
 import contextlib
+import io
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -62,7 +63,9 @@ async def _cache_from_url():
 
 async def _discord_read():
     from plugins.platforms.discord.adapter import _read_url_image_with_redirect_guard
-    await _read_url_image_with_redirect_guard(_RedirectingAiohttp(), URL, timeout=None, request_kwargs={})
+    await _read_url_image_with_redirect_guard(
+        _RedirectingAiohttp(), URL, timeout=None, request_kwargs={}, target=io.BytesIO(), max_bytes=1024,
+    )
 
 
 async def _discord_document():

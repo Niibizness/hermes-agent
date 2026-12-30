@@ -321,7 +321,8 @@ class DiscordMediaMixin:
                             _proxy = resolve_proxy_url(platform_env_var="DISCORD_PROXY")
                             _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
                             if aiohttp_session is None:
-                                aiohttp_session = _aiohttp.ClientSession(**_sess_kw)
+                                from utils.url_safety import create_ssrf_safe_aiohttp_session
+                                aiohttp_session = create_ssrf_safe_aiohttp_session(**_sess_kw)
                             data = downloads.enter_context(tempfile.SpooledTemporaryFile(max_size=_REMOTE_SPOOL_BYTES))
                             status, headers = await _read_url_image_with_redirect_guard(
                                 aiohttp_session, image_url,
@@ -551,8 +552,9 @@ class DiscordMediaMixin:
                 return SendResult(success=False, error=f"Channel {chat_id} not found")
             from gateway.platforms.base import resolve_proxy_url, proxy_kwargs_for_aiohttp
             _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(resolve_proxy_url(platform_env_var="DISCORD_PROXY"))
+            from utils.url_safety import create_ssrf_safe_aiohttp_session
             with tempfile.SpooledTemporaryFile(max_size=_REMOTE_SPOOL_BYTES) as data:
-                async with aiohttp.ClientSession(**_sess_kw) as session:
+                async with create_ssrf_safe_aiohttp_session(**_sess_kw) as session:
                     status, headers = await _read_url_image_with_redirect_guard(
                         session, url, timeout=aiohttp.ClientTimeout(total=30), request_kwargs=_req_kw,
                         target=data, max_bytes=self._discord_upload_limit_bytes(channel),
