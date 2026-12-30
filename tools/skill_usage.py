@@ -272,13 +272,12 @@ def read_skill_name(skill_md: Path, fallback: str) -> str:
 def _descendant_skill_dirs(skill_dir: Path) -> list[Path]:
     """Nested skill directories inside *skill_dir* (excluding the root itself), using the same
     discovery walk as the skill index so support/excluded directories are not treated as skills."""
-    from agent.skill_utils import iter_skill_index_files
     try:
         root = skill_dir.resolve()
     except OSError:
         root = skill_dir
     dirs: list[Path] = []
-    for skill_md in iter_skill_index_files(skill_dir, "SKILL.md"):
+    for skill_md in skill_utils.iter_skill_index_files(skill_dir, "SKILL.md"):
         try:
             child = skill_md.parent.resolve()
         except OSError:
@@ -302,7 +301,6 @@ def descendant_protection_guard(skill_dir: Path) -> Optional[str]:
     if not children:
         return None
     usage = load_usage()
-    from agent.skill_utils import ESSENTIAL_SKILLS
     for child in children:
         name = read_skill_name(child / "SKILL.md", fallback=child.name)
         candidates = list(dict.fromkeys(c for c in (child.name, name) if c))
@@ -311,7 +309,7 @@ def descendant_protection_guard(skill_dir: Path) -> Optional[str]:
             return (f"Refusing to delete or archive '{skill_dir.name}': it contains nested skill "
                     f"'{locked}', which is locked by the user. Unlock it with `hermes curator unlock "
                     f"{locked}` first.")
-        essential = next((c for c in candidates if c in ESSENTIAL_SKILLS), None)
+        essential = next((c for c in candidates if c in skill_utils.ESSENTIAL_SKILLS), None)
         if essential:
             return (f"Refusing to delete or archive '{skill_dir.name}': it contains essential nested "
                     f"skill '{essential}'.")

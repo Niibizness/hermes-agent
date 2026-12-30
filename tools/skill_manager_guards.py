@@ -10,6 +10,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from tools import skill_usage
+
 logger = logging.getLogger("tools.skill_manager_tool")
 
 
@@ -149,8 +151,7 @@ def _skill_identities(name: str, skill_dir: Optional[Path] = None) -> list[str]:
     if skill_dir is not None:
         candidates.append(skill_dir.name)
         try:
-            from tools.skill_usage import read_skill_name
-            candidates.append(read_skill_name(skill_dir / "SKILL.md", fallback=skill_dir.name))
+            candidates.append(skill_usage.read_skill_name(skill_dir / "SKILL.md", fallback=skill_dir.name))
         except Exception:
             logger.debug("frontmatter name lookup failed for %s", skill_dir, exc_info=True)
     return list(dict.fromkeys(c for c in candidates if c))
@@ -185,7 +186,6 @@ def _descendant_protection_guard(skill_dir: Path) -> Optional[dict[str, Any]]:
     """Refuse deleting/archiving a skill tree that contains a separately locked or protected nested
     skill: parent deletion/archival would remove that child without its own delete guards running."""
     try:
-        from tools import skill_usage
         message = skill_usage.descendant_protection_guard(skill_dir)
     except Exception:
         logger.warning("nested skill protection lookup failed for %s", skill_dir, exc_info=True)
