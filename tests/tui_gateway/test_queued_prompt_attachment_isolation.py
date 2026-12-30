@@ -41,7 +41,7 @@ def test_queued_text_drain_keeps_later_staged_media_for_next_inline_submit(monke
 
     def run(rid, sid, sess, text, **kwargs):
         admitted = server._admit_prompt_turn(
-            sid, sess, text, kwargs.get("image_paths"), kwargs.get("queued_prompt_generation"),
+            sid, sess, text, kwargs.get("image_paths"),
             kwargs.get("display_kind"), kwargs.get("display_metadata"))
         assert admitted is not None
         sent.append((text, admitted[0]))
@@ -55,7 +55,7 @@ def test_queued_text_drain_keeps_later_staged_media_for_next_inline_submit(monke
     assert session["attached_media"] == ["/tmp/later.mp4"]
 
     # The next explicit submit still receives the media staged for it.
-    next_images, _agent = server._admit_prompt_turn("sid", session, "next", None, None, None, None)
+    next_images, _agent = server._admit_prompt_turn("sid", session, "next", None, None, None)
     assert next_images == ["/tmp/later.png", "/tmp/later.mp4"]
     assert session["attached_images"] == [] and session["attached_media"] == []
 

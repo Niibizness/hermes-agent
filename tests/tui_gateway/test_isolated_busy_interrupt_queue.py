@@ -100,7 +100,7 @@ def test_busy_interrupt_preserves_generation_for_replacement_and_follower(turn_e
     try:
         host.handle_frame({"type": "turn.start", "sid": sid, "request_id": "turn-1", "prompt": "A"})
         _wait(out, lambda f: f["type"] == "rpc" and f["message"]["params"]["type"] == "message.delta")
-        host.handle_frame({"type": "interrupt", "sid": sid, "request_id": "busy-int", "preserve_queued": True})
+        host.handle_frame({"type": "interrupt", "sid": sid, "request_id": "busy-int", "stop": False})
         ack = _wait(out, lambda f: f["type"] == "interrupt.ack" and f["request_id"] == "busy-int")
         end1 = _wait(out, lambda f: f["type"] == "turn.end" and f["request_id"] == "turn-1")
         assert ack["applied"] is True
@@ -152,8 +152,8 @@ def test_parent_busy_interrupt_marks_isolated_interrupt_as_replacement(monkeypat
     fired = threading.Event()
 
     class _Supervisor:
-        def interrupt(self, sid, *, request_id=None, preserve_queued=False):
-            calls.append((sid, request_id, preserve_queued))
+        def interrupt(self, sid, *, request_id=None, stop=True):
+            calls.append((sid, request_id, stop))
             fired.set()
 
     monkeypatch.setattr(server, "_load_busy_input_mode", lambda: "interrupt")
@@ -172,6 +172,6 @@ def test_parent_busy_interrupt_marks_isolated_interrupt_as_replacement(monkeypat
 
     assert resp["result"]["status"] == "queued"
     assert fired.wait(2.0), "replacement interrupt was not issued"
-    assert calls == [("sid", None, True)]
+    assert calls == [("sid", None, False)]
     assert session["queued_prompt"]["text"] == "B"
     assert session.get("_queued_prompt_generation", 0) == 0
