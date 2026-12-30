@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from terminal_backends.workspace_paths import _resolve_path_for_task
+
 # Raw-bytes INGEST budget for sandbox and data: sources (50 MiB). The sandbox exec-read returns
 # the file as base64 on stdout, so captured text + decoded bytes + copies peak near 4x the file
 # in this process; it stays at the 50MB download cap. HTTP downloads keep their own stream cap
@@ -68,9 +70,8 @@ def anchor_local_media_path(src: str, task_id: Optional[str] = None):
     if p.is_absolute():
         return p
     try:
-        from terminal_backends.workspace_paths import _resolve_path_for_task
         return _resolve_path_for_task(raw, task_id or "default")
-    except Exception:
+    except (OSError, ValueError, TypeError, KeyError):
         return p
 
 
