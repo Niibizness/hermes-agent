@@ -106,13 +106,14 @@ def _edit_config_yaml_mirrors(old_value: str | None, new_value: str | None) -> I
         except RuntimeError:  # strict read refused an unreadable document
             yield []
             return
-        touched = _update_mirrors(user_config, old_value, new_value)
+        touched = _replace_api_key_mirrors(user_config, old_value, new_value)
         yield touched
         if touched:
             atomic_config_replace(config_path, user_config)
 
 
-def _update_mirrors(user_config: dict, old_value: str, new_value: str | None) -> list[str]:
+def _replace_api_key_mirrors(user_config: dict, old_value: str, new_value: str | None) -> list[str]:
+    """Edit ``user_config`` in place; return the dotted paths that held ``old_value``."""
     touched: list[str] = []
 
     def _fix(section: Any, key_path: str, fields: tuple[str, ...] = ("api_key", "api")) -> None:
