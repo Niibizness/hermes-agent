@@ -19,7 +19,9 @@ def snapshot_epochs_restorable(files, entry_paths, restore_destination_epoch) ->
 
 
 def snapshot_db_sources_present(files, entry_paths, sqlite_sidecar_suffixes) -> bool:
-    """False (logged) when any database the manifest declares is missing or blocked."""
+    """False (logged) when any database the manifest declares is missing, blocked or corrupt."""
+    from hermes_cli.backup_integrity import verify_sqlite_integrity
+
     for rel in files:
         if rel.endswith(sqlite_sidecar_suffixes):
             continue
@@ -35,5 +37,10 @@ def snapshot_db_sources_present(files, entry_paths, sqlite_sidecar_suffixes) -> 
         src, _dst = entry
         if not src.is_file():
             logger.error("Snapshot database listed in manifest is missing: %s", src)
+            return False
+        check = verify_sqlite_integrity(src)
+        if check.get("valid") is not True:
+            logger.error("Snapshot database listed in manifest is not restorable: %s (%s)",
+                         src, check.get("message"))
             return False
     return True

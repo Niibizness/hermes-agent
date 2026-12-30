@@ -444,6 +444,28 @@ class TestSafeRestore:
 
         assert result["success"] is False
         assert "ledger" in result["error"].lower()
+        assert "repair/remove" not in result["error"].lower()
+        assert "--all" in result["error"]
+        assert (work_dir / "main.py").read_text() == "agent version\n"
+        assert (work_dir / "README.md").read_text() == "user hand edit\n"
+
+    def test_safe_restore_stays_closed_after_unreadable_ledger_is_deleted(self, mgr, work_dir):
+        """Following the old advice to delete an unreadable ledger must not turn it into
+        'no history' and silently re-enable a full restore that clobbers user edits."""
+        base = self._checkpoint(mgr, work_dir)
+        (work_dir / "main.py").write_text("agent version\n")
+        mgr.record_agent_write(str(work_dir / "main.py"))
+        (work_dir / "README.md").write_text("user hand edit\n")
+        ledger_file = _ledger_path(_store_path(), mgr._ledger_key(str(work_dir)))
+        ledger_file.write_text("{not valid json", encoding="utf-8")
+
+        assert mgr.restore(str(work_dir), base, safe=True)["success"] is False
+        ledger_file.unlink()
+
+        result = mgr.restore(str(work_dir), base, safe=True)
+
+        assert result["success"] is False
+        assert "ledger" in result["error"].lower()
         assert (work_dir / "main.py").read_text() == "agent version\n"
         assert (work_dir / "README.md").read_text() == "user hand edit\n"
 

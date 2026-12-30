@@ -1057,8 +1057,9 @@ class CheckpointManager:
             return {"success": False,
                     "error": ("The agent-write ledger is unreadable, so safe restore cannot "
                               "tell Hermes' edits from yours; nothing was restored. Re-run "
-                              "with --all to restore the whole tree, or repair/remove "
-                              f"{_ledger_path(store, ledger_key)}.")}
+                              "with --all to restore the whole tree, or repair the ledger at "
+                              f"{_ledger_path(store, ledger_key)} (a missing ledger is not "
+                              "treated as empty once it was unreadable).")}
         if not ledger:
             # No agent-write ledger yet (pre-existing store, or Hermes has
             # not written any files here since the ledger was introduced).
