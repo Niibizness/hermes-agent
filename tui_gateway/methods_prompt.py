@@ -890,6 +890,55 @@ def _claim_submit_turn(
 from gateway.session_surface import SURFACES as _CLIENT_SURFACES
 
 
+def _display_kind(params: dict) -> str | None:
+    return "hidden" if params.get("display_kind") == "hidden" else None
+
+
+def _claim_or_queue_prompt(
+    rid, sid: str, session: dict, text, params: dict, has_truncation: bool,
+    requested_rebind_ids: set[int] | None, hosted_task, display_kind, internal_hosted_submit: bool,
+    t, turn_author, display_metadata, hud_turn,
+):
+    """Observe busy/claim the idle session; returns (response, fields, text)."""
+    while True:
+        with session["history_lock"]:
+            busy = bool(session.get("running"))
+            if busy and internal_hosted_submit:
+                return _err(rid, 4091, "hosted room member session is busy"), {}, None
+            busy_transport = t or session.get("transport")
+        if busy:
+            if has_truncation:
+                # A rewind/edit/restore/regenerate must land as a truncation, never as a
+                # steered correction or a plain follow-up queued to run after the live
+                # turn — either would silently drop the history cut the user asked for.
+                # Signal busy so the caller's own interrupt-then-retry loop (already
+                # built for exactly this race — see desktop's `runRewindSubmit`) waits
+                # for `running` to clear and resubmits with the truncation intact.
+                return _err(rid, 4009, "session busy"), {}, None
+            busy_response = _handle_busy_submit(
+                rid, sid, session, text, busy_transport, queued=bool(params.get("queued")),
+                turn_author=turn_author, display_kind=display_kind, display_metadata=display_metadata,
+                goal_resume=params.get("goal_resume"), hud_turn=hud_turn)
+            if busy_response is not None:
+                return busy_response, {}, None
+            continue
+        claim_err, claim_fields, claim_text = _claim_submit_turn(
+            rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
+            internal_hosted_submit)
+        if claim_err is _SUBMIT_TURN_RETRY:
+            continue  # another submit won the idle race: re-check running and take the busy path
+        if claim_err is not None:
+            return claim_err, {}, None
+        return None, claim_fields, claim_text
+
+
+def _requested_rebind_ids(params: dict) -> set[int] | None:
+    raw_rebind_ids = params.get("rebind_survivor_row_ids")
+    if not isinstance(raw_rebind_ids, list):
+        return None
+    return {r for r in raw_rebind_ids if isinstance(r, int) and not isinstance(r, bool)}
+
+
 @method("prompt.submit")
 def _(rid, params: dict) -> dict:
     from hermes_cli.input_sanitize import sanitize_user_prompt_text
@@ -898,7 +947,7 @@ def _(rid, params: dict) -> dict:
     text = sanitize_user_prompt_text(raw_text) if isinstance(raw_text, str) else raw_text
     # Off-screen sends (widget intents) type the row so no client renders a bubble;
     # whitelisted to "hidden" — this RPC must not mint kinds.
-    display_kind = "hidden" if params.get("display_kind") == "hidden" else None
+    display_kind = _display_kind(params)
     title_preview = params.get("title_preview")
     from agent.reply_quote import REPLY_METADATA_KEY, normalize_reply_to
     reply_to = normalize_reply_to(params.get("reply_to"))
@@ -970,41 +1019,12 @@ def _(rid, params: dict) -> dict:
     # history_lock is released (a non-interruptible tool may hold it); if the old turn
     # finished between the two acquisitions, retry the claim rather than strand this
     # prompt in a queue whose drain already ran.
-    raw_rebind_ids = params.get("rebind_survivor_row_ids")
-    requested_rebind_ids = (
-        {r for r in raw_rebind_ids if isinstance(r, int) and not isinstance(r, bool)}
-        if isinstance(raw_rebind_ids, list) else None)
-    while True:
-        with session["history_lock"]:
-            busy = bool(session.get("running"))
-            if busy and internal_hosted_submit:
-                return _err(rid, 4091, "hosted room member session is busy")
-            busy_transport = t or session.get("transport")
-        if busy:
-            if has_truncation:
-                # A rewind/edit/restore/regenerate must land as a truncation, never as a
-                # steered correction or a plain follow-up queued to run after the live
-                # turn — either would silently drop the history cut the user asked for.
-                # Signal busy so the caller's own interrupt-then-retry loop (already
-                # built for exactly this race — see desktop's `runRewindSubmit`) waits
-                # for `running` to clear and resubmits with the truncation intact.
-                return _err(rid, 4009, "session busy")
-            busy_response = _handle_busy_submit(
-                rid, sid, session, text, busy_transport, queued=bool(params.get("queued")),
-                turn_author=turn_author, display_kind=display_kind, display_metadata=display_metadata,
-                goal_resume=params.get("goal_resume"), hud_turn=hud_turn)
-            if busy_response is not None:
-                return busy_response
-            continue
-        claim_err, claim_fields, claim_text = _claim_submit_turn(
-            rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
-            internal_hosted_submit)
-        if claim_err is _SUBMIT_TURN_RETRY:
-            continue  # another submit won the idle race: re-check running and take the busy path
-        if claim_err is not None:
-            return claim_err
-        survivor_fields, text = claim_fields, claim_text
-        break
+    requested_rebind_ids = _requested_rebind_ids(params)
+    claim_err, survivor_fields, text = _claim_or_queue_prompt(
+        rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
+        internal_hosted_submit, t, turn_author, display_metadata, hud_turn)
+    if claim_err is not None:
+        return claim_err
     session["hud_turn"] = hud_turn  # only now: a queued or refused prompt never marks another's turn
     if turn_isolation:
         if turn_author:
