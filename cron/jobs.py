@@ -2858,7 +2858,17 @@ def claim_job_for_fire(
                     save_jobs(jobs)
             return False
         if force:
+            schedule_changed_while_paused = bool(job.pop(PAUSED_SCHEDULE_CHANGED, None))
             _activate_job_record(job)
+            if schedule_changed_while_paused:
+                # The manual run resumes a paused job whose schedule was edited while paused:
+                # recompute the next run from the new schedule now, before ``claim_slot`` can
+                # preserve the obsolete pre-edit ``next_run_at`` as an extra slot.
+                nxt = compute_next_run(job["schedule"], timezone=job.get("timezone"))
+                if nxt is None:
+                    job.pop("next_run_at", None)
+                else:
+                    job["next_run_at"] = nxt
         # Per-acquisition token: a process may legitimately reclaim its own stale lease, and the
         # previous runner must not heartbeat the new claim merely because hostname + PID match.
         job["fire_claim"] = {"at": now.isoformat(), "by": f"{_machine_id()}:{uuid.uuid4().hex}"}

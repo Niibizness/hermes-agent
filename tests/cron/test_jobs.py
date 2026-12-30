@@ -666,6 +666,49 @@ class TestPauseResumeJob:
         assert "paused_schedule_changed" not in resumed
         assert job["id"] not in {j["id"] for j in get_due_jobs()}
 
+    def test_forced_run_after_paused_interval_edit_uses_new_schedule(self, hermes_home, fake_clock):
+        """Run-now on a paused job whose schedule was edited while paused must recompute the next
+        run from the new schedule instead of restoring the obsolete pre-edit slot."""
+        hermes_home.set_timezone("UTC")
+        now = fake_clock.freeze(datetime(2026, 9, 16, 17, 0, 0, tzinfo=UTC))
+        job = create_job(prompt="poll", schedule="every 1h", deliver="local")
+        old_slot = job["next_run_at"]
+        pause_job(job["id"], reason="hold")
+        fake_clock.freeze(now + timedelta(minutes=5))
+        paused = update_job(job["id"], {"schedule": "every 10m"})
+        assert paused["next_run_at"] == old_slot
+        assert paused["paused_schedule_changed"] is True
+
+        assert claim_job_for_fire(job["id"], force=True) is True
+        claimed = get_job(job["id"])
+        assert claimed["next_run_at"] != old_slot
+        assert datetime.fromisoformat(claimed["next_run_at"]) > now + timedelta(minutes=5)
+
+        mark_job_run(job["id"], success=True)
+        after = get_job(job["id"])
+        assert after["next_run_at"] == claimed["next_run_at"]
+        assert "paused_schedule_changed" not in after
+
+    def test_forced_run_after_paused_oneshot_edit_uses_new_time(self, hermes_home, fake_clock):
+        """The one-shot case: edited 17:30 -> 19:00 while paused, Run-now must not re-arm 17:30."""
+        hermes_home.set_timezone("UTC")
+        now = fake_clock.freeze(datetime(2026, 9, 16, 17, 0, 0, tzinfo=UTC))
+        job = create_job(prompt="remind", schedule="in 30m", deliver="local")
+        old_slot = job["next_run_at"]
+        pause_job(job["id"], reason="hold")
+        fake_clock.freeze(now + timedelta(minutes=5))
+        edited = update_job(job["id"], {"schedule": "in 115m"})
+        assert edited["next_run_at"] == old_slot
+
+        assert claim_job_for_fire(job["id"], force=True) is True
+        claimed = get_job(job["id"])
+        assert claimed["next_run_at"] != old_slot
+        assert datetime.fromisoformat(claimed["next_run_at"]) == now + timedelta(minutes=120)
+
+        mark_job_run(job["id"], success=True)
+        after = get_job(job["id"])
+        assert after["next_run_at"] == claimed["next_run_at"]
+
     def test_paused_overdue_interval_edit_clears_the_obsolete_slot(self, hermes_home, fake_clock):
         hermes_home.set_timezone("UTC")
         fake_clock.freeze(datetime(2026, 9, 16, 17, 0, 0, tzinfo=UTC))
