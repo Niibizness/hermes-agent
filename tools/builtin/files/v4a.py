@@ -304,8 +304,17 @@ def _validate_operations(operations: list[PatchOperation], file_ops: Any) -> lis
                     if occurrences == 0:
                         errors.append(f"{op.file_path}: addition-only hunk context hint "
                                       f"'{hunk.context_hint}' not found")
-                    elif ambiguous:
+                        continue
+                    if ambiguous:
                         errors.append(f"{op.file_path}: addition-only hunk {ambiguous}")
+                        continue
+                # Share apply's insertion so later hunks validate against post-insert content
+                # (a later hint that the inserted lines made ambiguous must reject the whole patch).
+                inserted, insert_err = _insert_addition_only(simulated, hunk, replace_lines)
+                if insert_err or inserted is None:
+                    errors.append(f"{op.file_path}: addition-only hunk {insert_err or 'could not be inserted'}")
+                    continue
+                simulated = inserted
                 continue
             search_pattern, replacement = '\n'.join(search_lines), '\n'.join(replace_lines)
             new_simulated, count, _strategy, match_error = fuzzy_find_and_replace(

@@ -562,6 +562,13 @@ def text_to_speech_tool(
             instructions=instructions)
         voice_compatible = bool(chunk_results) and all(bool(r.get("voice_compatible")) for r in chunk_results)
         delivery_base = base_path.with_suffix(Path(encoded_paths[0]).suffix)
+        if (os.path.abspath(str(delivery_base)) != os.path.abspath(str(base_path))
+                and os.path.abspath(str(delivery_base)) != os.path.abspath(str(encoded_paths[0]))
+                and os.path.lexists(delivery_base)):
+            # A conversion-derived sibling that already exists belongs to someone else (e.g. a
+            # user's notes.ogg beside a requested notes.mp3): deliver under a unique name.
+            delivery_base = delivery_base.with_name(
+                f"{delivery_base.stem}.{uuid.uuid4().hex}{delivery_base.suffix}")
         final_paths, combined_chunks = _build_audio_delivery_files(
             encoded_paths, str(delivery_base), delivery_profile, voice_compatible=voice_compatible)
         for path in final_paths:

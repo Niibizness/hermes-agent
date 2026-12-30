@@ -6,6 +6,11 @@ from typing import Any, NamedTuple
 
 _HEADER = re.compile(r"([0-9]{1,20}) ([0-9]{1,20}) (?:(run)|exit:([0-9]{0,9}))")
 
+# Bytes of log output one poll may return. Kept well below the Desktop device transport's
+# ~1 MiB output cap (which retains only the tail and prepends a truncation notice): asking
+# for the whole unread delta makes the header unparseable and loses the burst.
+LOG_DELTA_WINDOW_BYTES = 256 * 1024
+
 
 class LogDelta(NamedTuple):
     """One parsed ``log_delta_command`` reply. ``exit_code`` is ``None`` while the
@@ -17,17 +22,21 @@ class LogDelta(NamedTuple):
     delta: str
 
 
-def log_delta_command(quoted_log_path: str, offset: int, quoted_pid_path: str, quoted_exit_path: str) -> str:
+def log_delta_command(quoted_log_path: str, offset: int, quoted_pid_path: str, quoted_exit_path: str,
+                      *, max_bytes: int | None = None) -> str:
     """Shell command that reads only the log bytes written since ``offset``
     (``cat``-ing the whole file every poll re-sends all output over docker/SSH)
     and reports the process status in the same exec (sandboxes rate-limit exec
     starts, so one poll must cost one).
 
     Prints one header line ``"<size> <offset> <status>"`` then the bytes in
-    [offset, size). The status is ``run`` while ``kill -0`` on the pid file
-    succeeds, else ``exit:<code>`` (``exit:`` with no digits when the exit file
-    is missing or unreadable). It sits in the header line, ahead of the delta, so
-    log content cannot forge it.
+    [offset, size). ``max_bytes`` bounds the window's end to at most that many
+    bytes past the start (the header's ``size`` is the delivered window end, so
+    the caller advances by exactly what it received); without it the window ends
+    at the current file size. The status is ``run`` while ``kill -0`` on the pid
+    file succeeds, else ``exit:<code>`` (``exit:`` with no digits when the exit
+    file is missing or unreadable). It sits in the header line, ahead of the
+    delta, so log content cannot forge it.
 
     The status is taken BEFORE the size: the wrapper shell writes the exit file
     only after the command it wraps has returned, so once the wrapper is gone its
@@ -42,6 +51,8 @@ def log_delta_command(quoted_log_path: str, offset: int, quoted_pid_path: str, q
     seam): up to 3 trailing continuation bytes are held for the next poll and the
     header reports the trimmed size. After an exit no poll follows, so nothing is
     held back and a truncated trailing sequence is delivered (decoded as U+FFFD)."""
+    window_cap = max_bytes if isinstance(max_bytes, int) and not isinstance(max_bytes, bool) and max_bytes > 0 else None
+    bounded = f'if [ "$E" -gt $((O+{window_cap})) ]; then E=$((O+{window_cap})); fi; ' if window_cap else ""
     return (
         f'if kill -0 "$(cat {quoted_pid_path} 2>/dev/null)" 2>/dev/null; then T=run; '
         f"else T=\"exit:$(cat {quoted_exit_path} 2>/dev/null | tr -dc '0-9')\"; fi; "
@@ -49,21 +60,23 @@ def log_delta_command(quoted_log_path: str, offset: int, quoted_pid_path: str, q
         f"S=$({{ wc -c < {quoted_log_path}; }} 2>/dev/null | tr -dc '0-9'); "
         f"S=${{S:-0}}; "
         f'if [ "$S" -lt "$O" ]; then O=0; fi; '
+        f"E=$S; "
+        f"{bounded}"
         f'case "$T" in exit:*) ;; *) '
         # Scan back up to 3 continuation bytes (octal 200-277) to the lead byte; if
         # the lead's declared length (3xx=2, 34x-35x=3, 36x-37x=4) exceeds the bytes
         # present, trim to before it. Complete sequences and ASCII tails untouched.
-        f'N=0; P=$S; while [ "$P" -gt "$O" ] && [ "$N" -lt 3 ]; do '
+        f'N=0; P=$E; while [ "$P" -gt "$O" ] && [ "$N" -lt 3 ]; do '
         f"B=$(tail -c +$P {quoted_log_path} 2>/dev/null | head -c 1 | od -An -to1 | tr -dc '0-9'); "
         f'case "$B" in 2[0-7][0-7]) P=$((P-1)); N=$((N+1));; *) break;; esac; done; '
-        f'if [ "$N" -gt 0 ] || [ "$P" -eq "$S" ]; then '
+        f'if [ "$N" -gt 0 ] || [ "$P" -eq "$E" ]; then '
         f"B=$(tail -c +$P {quoted_log_path} 2>/dev/null | head -c 1 | od -An -to1 | tr -dc '0-9'); "
         f'case "$B" in 3[0-3][0-7]) L=2;; 3[4-5][0-7]) L=3;; 3[6-7][0-7]) L=4;; *) L=1;; esac; '
-        f'if [ "$L" -gt $((N+1)) ]; then S=$((P-1)); fi; fi; '
+        f'if [ "$L" -gt $((N+1)) ]; then E=$((P-1)); fi; fi; '
         f"esac; "
-        f'echo "$S $O $T"; '
-        f'if [ "$S" -gt "$O" ]; then '
-        f"tail -c +$((O+1)) {quoted_log_path} 2>/dev/null | head -c $((S-O)); fi"
+        f'echo "$E $O $T"; '
+        f'if [ "$E" -gt "$O" ]; then '
+        f"tail -c +$((O+1)) {quoted_log_path} 2>/dev/null | head -c $((E-O)); fi"
     )
 
 

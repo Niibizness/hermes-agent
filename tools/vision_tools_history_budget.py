@@ -73,24 +73,34 @@ def resolve_repeat_cap() -> int:
     return _SUBAGENT_REPEAT_CAP if is_delegated_child_process_context() else 0
 
 
-def _image_key(image_url: str) -> str:
-    """Stable identity for an image source: local paths resolve (symlinks, ``~``, ``file://``),
-    URLs drop their fragment, data URLs hash. Region crops are NOT part of the key — the incident
-    loop alternated full loads and crops of the same files, and both re-embed the image."""
+def _image_key(image_url: str, task_id: Optional[str] = None) -> str:
+    """Stable identity for an image source: local paths anchor to the task workspace and resolve
+    (symlinks, ``~``, ``file://``), URLs drop their fragment, data URLs hash. Region crops are NOT
+    part of the key — the incident loop alternated full loads and crops of the same files, and both
+    re-embed the image."""
     if image_url.startswith("data:"):
         return "data:" + hashlib.sha256(image_url.encode("utf-8", "ignore")).hexdigest()[:32]
     stripped = image_url.split("#", 1)[0].removeprefix("file://")
     if "://" in stripped:
         return "url:" + stripped
-    return "file:" + str(Path(os.path.expanduser(stripped)).resolve())
+    try:
+        from tools.image_source import anchor_local_media_path
+        p = anchor_local_media_path(stripped, task_id)
+    except Exception:
+        p = Path(os.path.expanduser(stripped))
+    try:
+        resolved = p.resolve() if isinstance(p, Path) else p
+    except Exception:
+        resolved = p
+    return "file:" + str(resolved)
 
 
-def _count_key(image_url: str) -> tuple[str, str]:
+def _count_key(image_url: str, task_id: Optional[str] = None) -> tuple[str, str]:
     from gateway.session_context import get_session_env
-    return get_session_env("HERMES_SESSION_ID", ""), _image_key(image_url)
+    return get_session_env("HERMES_SESSION_ID", ""), _image_key(image_url, task_id)
 
 
-def repeat_refusal(image_url: str) -> Optional[str]:
+def repeat_refusal(image_url: str, task_id: Optional[str] = None) -> Optional[str]:
     """Reserve one native embed of ``image_url`` for the current session; tool-error JSON when the
     per-session cap is already spent, else ``None``. Check and count are ONE lock section: a
     parallel tool batch on the same image (the incident's 4 concurrent calls) must not all pass a
@@ -98,7 +108,7 @@ def repeat_refusal(image_url: str) -> Optional[str]:
     cap = resolve_repeat_cap()
     if cap <= 0:
         return None
-    key = _count_key(image_url)
+    key = _count_key(image_url, task_id)
     with _repeat_lock:
         count = _repeat_counts.get(key, 0)
         if count < cap:
@@ -120,16 +130,16 @@ def _record_embed_locked(key: tuple[str, str]) -> None:
         _repeat_counts.pop(next(iter(_repeat_counts)))
 
 
-def record_embed(image_url: str) -> None:
+def record_embed(image_url: str, task_id: Optional[str] = None) -> None:
     """Count one successful native embed of ``image_url`` for the current session (uncapped
     sessions only — capped ones are counted by the reservation in :func:`repeat_refusal`)."""
     with _repeat_lock:
-        _record_embed_locked(_count_key(image_url))
+        _record_embed_locked(_count_key(image_url, task_id))
 
 
-def release_embed(image_url: str) -> None:
+def release_embed(image_url: str, task_id: Optional[str] = None) -> None:
     """Give back a slot reserved by :func:`repeat_refusal` when the embed did not happen."""
-    key = _count_key(image_url)
+    key = _count_key(image_url, task_id)
     with _repeat_lock:
         count = _repeat_counts.get(key, 0)
         if count > 1:
@@ -204,11 +214,11 @@ def forget_compacted_attachments(messages: list) -> None:
         del attached[key]
 
 
-def native_turn_duplicate(image_url: str, region: Optional[list]) -> Optional[str]:
+def native_turn_duplicate(image_url: str, region: Optional[list], task_id: Optional[str] = None) -> Optional[str]:
     """Text tool result when ``image_url`` already rides the active user turn natively, else
     ``None``. A native re-embed would put the identical pixels into the same request twice
     (the Telegram case in #76411); a ``region`` crop still embeds because it returns new detail."""
-    if region is not None or _image_key(image_url) not in (_native_turn_images.get() or ()):
+    if region is not None or _image_key(image_url, task_id) not in (_native_turn_images.get() or ()):
         return None
     return json.dumps({
         "success": True,

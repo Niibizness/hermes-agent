@@ -58,6 +58,22 @@ class ResolvedImage:
 _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
 
 
+def anchor_local_media_path(src: str, task_id: Optional[str] = None):
+    """Anchor a relative local media path to the task's workspace directory (its recorded
+    terminal cwd / registered workspace) instead of the agent process cwd. Absolute paths
+    (and ``~``-expanded ones) keep their own target; a resolver failure falls back to the
+    unanchored Path so callers still report the file as missing."""
+    raw = os.path.expanduser(str(src))
+    p = Path(raw)
+    if p.is_absolute():
+        return p
+    try:
+        from terminal_backends.workspace_paths import _resolve_path_for_task
+        return _resolve_path_for_task(raw, task_id or "default")
+    except Exception:
+        return p
+
+
 async def resolve_image_source(
     src: str, ctx: ResolveContext, *, permitted: tuple = ("image",),
     max_host_bytes: Optional[int] = None) -> ResolvedImage:
@@ -84,11 +100,12 @@ async def resolve_image_source(
     # Everything else is a filesystem path — including bare relative names like "pic.png"
     # (a path-shape gate here regressed them once).
     candidate = s[len("file://"):] if s.lower().startswith("file://") else s
-    p = Path(os.path.expanduser(candidate))
+    p = anchor_local_media_path(candidate, ctx.task_id)
     host_target = _permitted_host_read_target(p, ctx)
     # Local backend only: under a sandbox a miss must still reach the in-container read, so the
     # confinement boundary in this module's docstring holds.
-    if host_target is not None and not host_target.is_file() and _is_local_terminal_backend():
+    if host_target is not None and not host_target.is_file() and _is_local_terminal_backend() \
+            and isinstance(p, Path):
         alt = _on_disk_spelling(p)
         if alt is not None:
             host_target = _permitted_host_read_target(alt, ctx)
@@ -204,18 +221,26 @@ def _on_disk_spelling(p: Path) -> Optional[Path]:
     return matches[0] if len(matches) == 1 else None
 
 
-def local_source_spelling(src):
+def local_source_spelling(src, task_id=None):
     """``src``, or the on-disk spelling of a local path that misses only by an invisible character
-    (:func:`_on_disk_spelling`). URLs, ``data:`` and non-strings pass through. For callers that
-    open model-supplied paths themselves on the local backend (video, image/video generation)."""
+    (:func:`_on_disk_spelling`). URLs, ``data:`` and non-strings pass through. Relative paths
+    anchor to the task workspace (``task_id``) before looking on disk, so callers open the
+    session's file rather than the process cwd's. For callers that open model-supplied paths
+    themselves on the local backend (video, image/video generation)."""
     if not isinstance(src, str) or not src.strip() or _SCHEME_RE.match(src.strip()) \
             or src.strip().startswith("data:"):
         return src
-    p = Path(os.path.expanduser(src.strip()))
+    stripped = src.strip()
+    original = Path(os.path.expanduser(stripped))
+    p = anchor_local_media_path(stripped, task_id)
+    if not isinstance(p, Path):
+        return src  # container-namespace path: not this host's filesystem
     if p.exists():
-        return src
+        return src if str(p) == str(original) else str(p)
     alt = _on_disk_spelling(p)
-    return str(alt) if alt is not None else src
+    if alt is not None:
+        return str(alt)
+    return str(p) if str(p) != str(original) else src
 
 
 def _is_local_terminal_backend() -> bool:
@@ -254,6 +279,8 @@ def _permitted_host_read_target(p: Path, ctx: ResolveContext) -> Optional[Path]:
     if hosted_scope() is not None:
         return None
     if _is_local_terminal_backend():
+        if not isinstance(p, Path):
+            return None
         try:
             return p.resolve()
         except Exception:

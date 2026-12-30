@@ -726,11 +726,11 @@ async def _vision_analyze_native(
     or a JSON error string (the normal tool-result contract) on failure."""
     if not isinstance(image_url, str) or not image_url.strip():
         return tool_error("image_url is required", success=False)
-    already_native = _native_turn_duplicate(image_url, region)
+    already_native = _native_turn_duplicate(image_url, region, task_id=task_id)
     if already_native is not None:
         return already_native
     # A cap > 0 RESERVES the slot here (atomic check-and-count); released below if no embed happens.
-    refusal = _repeat_refusal(image_url)
+    refusal = _repeat_refusal(image_url, task_id)
     if refusal is not None:
         return refusal
     reserved = _resolve_repeat_cap() > 0
@@ -766,7 +766,7 @@ async def _vision_analyze_native(
         image_data_url, replay_hint = await asyncio.to_thread(retain_tool_image, image_data_url)
         embedded = True
         if not reserved:
-            _record_embed(image_url)
+            _record_embed(image_url, task_id)
         return _build_native_vision_tool_result(
             image_url=image_url, question=question, image_data_url=image_data_url,
             image_size_bytes=prepared.size_bytes,
@@ -777,7 +777,7 @@ async def _vision_analyze_native(
         return tool_error(f"Native vision failed: {exc}", success=False)
     finally:
         if reserved and not embedded:
-            _release_embed(image_url)
+            _release_embed(image_url, task_id)
         # Only delete temp files we created — never user-provided paths.
         if prepared is not None:
             _unlink_quietly(prepared.path)
@@ -1155,7 +1155,7 @@ async def _materialize_video(video_url: str, task_id: Optional[str], temp_paths:
         temp_paths.append(path)
         return path
     if path_like:
-        local_path = Path(await asyncio.to_thread(local_source_spelling, str(local_path)))
+        local_path = Path(await asyncio.to_thread(local_source_spelling, source, task_id))
     if local_path.is_file():
         from agent.file_safety import raise_if_read_blocked
         raise_if_read_blocked(str(local_path))

@@ -6,6 +6,7 @@ The model picks ``output_path``; before this fix a provider failure swept that p
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -74,3 +75,54 @@ def test_successful_synthesis_still_overwrites_existing_file(audio_dir, monkeypa
     assert result["file_path"] == str(existing)
     assert existing.read_bytes() == b"new-audio"
     assert sorted(p.name for p in audio_dir.iterdir()) == ["notes.mp3"]
+
+
+def _fake_ffmpeg_success(argv, **_kw):
+    Path(argv[-1]).write_bytes(b"encoded-ogg")
+    return SimpleNamespace(returncode=0, stderr=b"")
+
+
+def _fake_ffmpeg_failure(argv, **_kw):
+    return SimpleNamespace(returncode=1, stderr=b"boom")
+
+
+def test_opus_conversion_success_keeps_occupied_sibling_ogg(audio_dir, monkeypatch):
+    """Requesting notes.mp3 beside a user's notes.ogg must not overwrite notes.ogg on success."""
+    sibling = audio_dir / "notes.ogg"
+    sibling.write_bytes(b"user audio")
+    requested = audio_dir / "notes.mp3"
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setattr(tts_tool, "_load_tts_config", lambda: {"provider": "edge"})
+    monkeypatch.setattr(tts_tool, "_import_edge_tts", lambda: object())
+    monkeypatch.setattr(tts_tool, "_generate_edge_tts", _write_audio)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("subprocess.run", _fake_ffmpeg_success)
+
+    result = json.loads(tts_tool.text_to_speech_tool("hello", output_path=str(requested)))
+
+    assert result["success"] is True
+    assert result["voice_compatible"] is True
+    assert result["file_path"] != str(sibling)
+    assert Path(result["file_path"]).read_bytes() == b"encoded-ogg"
+    assert sibling.read_bytes() == b"user audio"
+
+
+def test_opus_conversion_failure_keeps_occupied_sibling_ogg(audio_dir, monkeypatch):
+    """A failed conversion must not unlink the unrelated notes.ogg the derived path named."""
+    sibling = audio_dir / "notes.ogg"
+    sibling.write_bytes(b"user audio")
+    requested = audio_dir / "notes.mp3"
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setattr(tts_tool, "_load_tts_config", lambda: {"provider": "edge"})
+    monkeypatch.setattr(tts_tool, "_import_edge_tts", lambda: object())
+    monkeypatch.setattr(tts_tool, "_generate_edge_tts", _write_audio)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("subprocess.run", _fake_ffmpeg_failure)
+
+    result = json.loads(tts_tool.text_to_speech_tool("hello", output_path=str(requested)))
+
+    assert result["success"] is True
+    assert result["file_path"] == str(requested)
+    assert result["voice_compatible"] is False
+    assert requested.read_bytes() == b"new-audio"
+    assert sibling.read_bytes() == b"user audio"

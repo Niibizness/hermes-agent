@@ -44,7 +44,7 @@ from terminal_backends.process_registry_results import (
     COMPLETION_OUTPUT_CHARS, _completion_output, completion_handoff, continued_result, load_completed_results, output_tail, raw_output_tail,
     save_completed_result, secret_hider)
 from terminal_backends.process_registry_env_log import (
-    fallback_exit_code, log_delta_command, parse_log_delta_reply, unreachable_tick)
+    LOG_DELTA_WINDOW_BYTES, fallback_exit_code, log_delta_command, parse_log_delta_reply, unreachable_tick)
 from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
 from terminal_backends.process_registry_wait import ProcessLingerMixin, max_wait_timeout
 from terminal_backends.process_stdin.command_check import checked
@@ -1005,15 +1005,18 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def _env_poller_loop(self, session: ProcessSession, env: Any, log_path: str, pid_path: str, exit_path: str):
         """Background thread: poll a sandbox log file for non-local backends.
 
-        One ``execute()`` per tick: the read command also reports the process
-        status (see ``log_delta_command``). Sandboxes rate-limit exec starts."""
+        One ``execute()`` per tick, bounded to ``LOG_DELTA_WINDOW_BYTES`` of log output below the
+        backend transport's output cap; the read also reports the process status (see
+        ``log_delta_command``). Sandboxes rate-limit exec starts."""
         q = shlex.quote
         prev_output_bytes = 0  # byte offset already read from the log (bytes, not chars: the shell counts bytes)
         while not session.exited:
             time.sleep(2)
             try:
                 result = env.execute(  # new bytes + status; absolute paths: "/" survives the job deleting its cwd
-                    log_delta_command(q(log_path), prev_output_bytes, q(pid_path), q(exit_path)), cwd="/", timeout=10)
+                    log_delta_command(q(log_path), prev_output_bytes, q(pid_path), q(exit_path),
+                                      max_bytes=LOG_DELTA_WINDOW_BYTES),
+                    cwd="/", timeout=10)
                 if unreachable_tick(env, result, session):  # the poll never reached the process: not an exit
                     continue
                 reply = parse_log_delta_reply(result.get("output", ""))
@@ -1025,7 +1028,11 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                                 return
                             session.output_buffer = session.output_dropped = ""
                             session._scrubber.flush()  # with any value prefix held back from the old log
-                    prev_output_bytes = reply.size
+                    # Advance only through bytes actually delivered: a transport that shortened
+                    # the delta leaves the rest to be fetched from the next offset.
+                    expected = max(0, reply.size - reply.offset)
+                    delivered = len(delta.encode("utf-8", errors="replace"))
+                    prev_output_bytes = reply.offset + delivered if delivered < expected else reply.size
                 if delta:
                     # A kill that landed after this fetch already published its output
                     # snapshot: leave the output as the kill reported it (as the PTY reader does).
@@ -1039,6 +1046,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 # Unreadable reply: separate liveness and exit-code reads, as before the combined read.
                 exit_code = reply.exit_code if reply else fallback_exit_code(env, q(pid_path), q(exit_path))
                 if exit_code is not None:
+                    # A full window may be one of several: keep polling to drain the rest of the
+                    # log (and scan its watch patterns) before publishing the final result.
+                    if reply is not None and reply.size - reply.offset == LOG_DELTA_WINDOW_BYTES:
+                        continue
                     self._finish_exited(session, exit_code)
                     return
             except Exception:
@@ -1736,6 +1747,36 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session._scope_stop_pending = not stopped
         return stopped
 
+    @staticmethod
+    def _env_kill_failure(env: Any, result: Any) -> Optional[str]:
+        """Why a sandbox-executed kill was not confirmed, ``None`` when it ran cleanly.
+
+        A timeout/failed/refused exec never proves the target died: the session must stay
+        running (and killable) so the poller can reconcile its real exit separately."""
+        if not isinstance(result, dict):
+            return "the sandbox returned no usable result"
+        not_run = getattr(env, "not_run", None)
+        if callable(not_run):
+            with suppress(Exception):
+                if not_run(result):
+                    return "the sandbox refused the kill command"
+        if result.get("hermes_timed_out"):
+            return "the kill command timed out"
+        if result.get("error"):
+            return f"the kill command failed: {result.get('error')}"
+        returncode = result.get("returncode")
+        if returncode is None:
+            return None  # partial test doubles / legacy replies omit it; the command itself ran
+        try:
+            code = int(returncode)
+        except (TypeError, ValueError):
+            return f"the kill command returned an invalid exit code {returncode!r}"
+        if code == 124:
+            return "the kill command timed out"
+        if code != 0:
+            return f"the kill command failed (exit {code})"
+        return None
+
     def _signal_kill(self, session: ProcessSession, consume_output: bool) -> Optional[dict]:
         """Deliver the kill via PTY, local Popen tree, sandbox exec or recovered host
         PID. Returns a final result dict when the kill cannot proceed (recycled/dead
@@ -1751,7 +1792,18 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # leaves Git Bash descendants behind.
             self._terminate_host_pid(session.process.pid, session.host_start_time)
         elif session.env_ref and session.pid:
-            session.env_ref.execute(f"kill -- -{session.pid} 2>/dev/null || kill {session.pid} 2>/dev/null", cwd="/", timeout=5)
+            result = session.env_ref.execute(
+                f"kill -- -{session.pid} 2>/dev/null || kill {session.pid} 2>/dev/null",
+                cwd="/", timeout=5)
+            failure = self._env_kill_failure(session.env_ref, result)
+            if failure is not None:
+                logger.warning("Kill unconfirmed for %s: %s — session kept running", session.id, failure)
+                return {
+                    "status": "error",
+                    "error": f"Kill could not be confirmed: {failure}; session running",
+                    "session_id": session.id,
+                    "process_running": True,
+                }
         elif session.detached and session.pid_scope == "host" and session.pid:
             # Same fate as poll/list: a gone or reused PID means our process is
             # gone — never tree-kill the stranger — but a live PID with an
