@@ -182,11 +182,6 @@ class _TooLarge(ExecuteResult):
     """A byte-exact read refused for exceeding its cap (a read failure, never "not found")."""
 
 
-def _dash_safe(path: str) -> str:
-    """``path`` spelled so a command never parses it as an option: a leading ``-`` gets ``./``."""
-    return "./" + path if path.startswith("-") else path
-
-
 def _new_sentinel(prefix: str) -> str:
     """Per-call separator line for a compound shell probe. 128 random bits make a
     collision with file content negligible; the underscores keep the token outside
@@ -468,14 +463,13 @@ class Shell:
         return "'" + arg.replace("'", "'\"'\"'") + "'"
 
     def quote_operand(self, path: str) -> str:
-        """``quote`` for a PATH operand: a model-supplied ``-delete`` or ``-n`` becomes ``./-delete``, so
-        ``cat``/``find``/``sed``/``mv`` read it as a file name and never as an option (``find`` takes no
-        ``--``, so the ``./`` spelling is the one fix every command accepts)."""
-        return self.quote(_dash_safe(path))
+        """``quote`` for a PATH operand: a model-supplied ``-delete`` becomes ``./-delete``, so
+        ``cat``/``find``/``sed``/``mv`` read it as a file name, never an option."""
+        return self.quote("./" + path if path.startswith("-") else path)
 
     def quote_native_operand(self, path: str) -> str:
-        """``quote_native`` for a PATH operand, with the same leading-dash guard as ``quote_operand``."""
-        return self.quote_native(_dash_safe(path))
+        """``quote_native`` for a PATH operand, with the same leading-dash guard."""
+        return self.quote_native("./" + path if path.startswith("-") else path)
 
     def expand_path(self, path: str) -> str:
         """Expand ``~`` / ``~user`` via the backend's shell (its HOME, not the
