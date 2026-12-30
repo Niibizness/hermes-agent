@@ -56,6 +56,12 @@ _PLAIN_UNBRACKETED_PREFIXES = (
     # The unbracketed runtime notices too (``Cronjob Response: ``): a bracketed one needs no entry,
     # since a row opening with ``[`` already fails the plain fast path.
 ) + tuple(prefix.lower().strip() for prefix in EXTRA_RUNTIME_USER_PREFIXES if not prefix.startswith("["))
+_PLAIN_UNBRACKETED_PREFIX_RE = re.compile(
+    r"^(?:"
+    + "|".join(r"\s+".join(re.escape(w) for w in p.split()) for p in _PLAIN_UNBRACKETED_PREFIXES)
+    + r")(?:\s|$)",
+    re.IGNORECASE,
+)
 _ASCII_WS_CHARS = " \t\n\r\x0b\x0c"
 _SQL_WS = "char(9,10,11,12,13,32)"
 _SQL_LEAD = f"LTRIM(m.content, {_SQL_WS})"
@@ -100,8 +106,7 @@ def _is_plain_eligible_user_row(row) -> bool:
     first = ord(lead[0])
     if first < 33 or first > 126 or lead[0] == "[":
         return False
-    folded = " ".join(lead.split(None, 5)[:5]).lower()
-    if any(folded == p or folded.startswith(p + " ") for p in _PLAIN_UNBRACKETED_PREFIXES):
+    if _PLAIN_UNBRACKETED_PREFIX_RE.match(lead):
         return False
     return _MERGED_SUMMARY_DELIMITER not in content
 
@@ -257,6 +262,8 @@ def _lineage_read(db, session_id, read):
     if not db._read_one("SELECT 1 FROM sessions WHERE id = ? AND parent_session_id IS NOT NULL", (session_id,)):
         return None
     with db.transcript_read_snapshot():
+        # The re-walk happens inside the block so a pinned snapshot shares that generation; an
+        # unpinned read-only holder has no shared generation, so its walk is a plain read.
         lineage = _resume_lineage_ids(db, session_id, display=True)
         return (read(lineage),) if len(lineage) > 1 else None
 
