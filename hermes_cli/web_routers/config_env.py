@@ -610,8 +610,11 @@ def _legacy_custom_provider_to_entry(legacy: Any, provider_key: str) -> Optional
     ``${VAR}`` ``api_key`` template that the loaded (env-expanded) row has lost, so promotion/edit
     keeps the credential reference (and rotation) instead of persisting the resolved secret."""
     entry = _custom_provider_entry_to_provider_config(legacy, provider_key=provider_key)
-    if not isinstance(entry, dict) or entry.get("key_env"):
+    if not isinstance(entry, dict):
         return entry
+    # Restore the reference even when the row also names ``key_env``/``api_key_env``:
+    # ``load_config()`` expanded the template into ``entry["api_key"]``, so skipping this
+    # would persist the resolved secret alongside the env pointer on edit/activate.
     raw_key = _raw_legacy_custom_provider_api_key(provider_key)
     if isinstance(raw_key, str) and _ENV_REF_RE.search(raw_key):
         entry["api_key"] = raw_key.strip()
@@ -632,6 +635,12 @@ def _legacy_endpoint_is_current(model_cfg: dict[str, Any], entry: dict[str, Any]
     if provider != "custom" or not current_url or not entry_url:
         return False
     if current_url.rstrip("/") != entry_url.rstrip("/"):
+        return False
+    # Two rows on one host can serve different models: the row's model (when both sides name
+    # one) must match or deleting an inactive row would detach the active route's mirror.
+    current_model = str(model_cfg.get("default") or model_cfg.get("name") or "").strip()
+    entry_model = str(entry.get("model") or entry.get("default_model") or "").strip()
+    if current_model and entry_model and current_model != entry_model:
         return False
     from hermes_cli.config_secret_refs import credential_markers
     model_markers = credential_markers(model_cfg)
@@ -720,6 +729,22 @@ def _pop_legacy_custom_provider(cfg: dict[str, Any], provider_key: str) -> Optio
     return None
 
 
+def _endpoint_still_matches_model_route(cfg: dict[str, Any], model_cfg: dict[str, Any]) -> bool:
+    """True when another configured endpoint (not the one being deleted) still backs the bare
+    ``provider: custom`` route, so its mirror must survive the delete."""
+    providers = cfg.get("providers")
+    if isinstance(providers, dict):
+        for candidate in providers.values():
+            if isinstance(candidate, dict) and _legacy_endpoint_is_current(model_cfg, candidate):
+                return True
+    legacy = cfg.get("custom_providers")
+    if isinstance(legacy, list):
+        for candidate in legacy:
+            if isinstance(candidate, dict) and _legacy_endpoint_is_current(model_cfg, candidate):
+                return True
+    return False
+
+
 def _detach_main_model_from_provider(cfg: dict[str, Any], provider_key: str, entry: Optional[dict[str, Any]] = None) -> None:
     """Drop the main-slot mirror of a provider that no longer exists.
 
@@ -729,13 +754,20 @@ def _detach_main_model_from_provider(cfg: dict[str, Any], provider_key: str, ent
     authenticating to the deleted host with the deleted key (and the key in
     config.yaml). Only touches ``model`` when it names the deleted provider —
     ``switch_model`` spells that either as the stored key or as
-    ``custom:<lowercased name>``, so both spellings count.
+    ``custom:<lowercased name>``, so both spellings count. A bare
+    ``provider: custom`` slot is only detached when this row is the one that
+    positively backs it and no other matching endpoint remains.
 
     See #62269.
     """
     model_cfg = cfg.get("model")
-    if not isinstance(model_cfg, dict) or not _model_targets_provider(model_cfg, provider_key, entry):
+    if not isinstance(model_cfg, dict):
         return
+    if not _model_names_provider(model_cfg, provider_key, entry):
+        if not (isinstance(entry, dict) and _legacy_endpoint_is_current(model_cfg, entry)):
+            return
+        if _endpoint_still_matches_model_route(cfg, model_cfg):
+            return
     for field in ("provider", "base_url", "api_key", "key_env"):
         model_cfg.pop(field, None)
     cfg["model"] = model_cfg
