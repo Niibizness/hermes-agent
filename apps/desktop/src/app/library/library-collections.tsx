@@ -1,9 +1,11 @@
 import { useStore } from '@nanostores/react'
-import { memo, useEffect, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 
 import { CopyButton } from '@/components/ui/copy-button'
 import { PathText } from '@/components/ui/path-text'
 import { PixelIcon } from '@/components/ui/pixel-icon'
+import { useSeenOnce } from '@/hooks/use-seen-once'
+import { desktopFsCacheKey } from '@/lib/desktop-fs'
 import { ExternalLink, hostPathLabel, urlSlugTitleLabel, useLinkTitle } from '@/lib/external-link'
 import { type MediaReadIntent, resolveMediaDisplaySrc } from '@/lib/media'
 import { fmtDayTime } from '@/lib/time'
@@ -15,7 +17,9 @@ import { PageCard } from '../redesign/page-section'
 
 import { chatOfItem, itemOwner } from './library-actions'
 import { type LibraryCopy, useLibraryCopy } from './library-copy'
+import { readImageOnce } from './library-image-reads'
 import { LibraryRowMenu } from './library-row-menu'
+import { ItemFileActions, useItemRestores } from './library-versions'
 import { ShowItemInFolder } from './show-item-in-folder'
 
 export const formatItemTime = (timestamp: number) => fmtDayTime.format(new Date(timestamp))
@@ -36,17 +40,29 @@ export function itemTypeTag(item: ArtifactRecord): string {
 export function useItemImageSrc(
   item: ArtifactRecord,
   chat: IndexedChat | undefined,
-  intent: MediaReadIntent = 'automatic'
+  intent: MediaReadIntent = 'automatic',
+  /** False holds the read back (a thumbnail that is not near the visible list yet). */
+  wanted = true
 ): { failed: boolean; src: string } {
   const [state, setState] = useState({ failed: false, src: '' })
   const connectionId = itemOwner(chat)?.connectionId
   const profile = chat?.profile ?? item.profile
+  const restores = useItemRestores(item, chat)
 
   useEffect(() => {
+    if (!wanted) {
+      return
+    }
+
     let live = true
+    const read = () => resolveMediaDisplaySrc(item.value, { connectionId, profile }, item.sessionId, intent, true)
+
+    // The same path in another chat, profile or machine is another file.
+    const key = JSON.stringify([desktopFsCacheKey(), connectionId, item.sessionId, item.value, profile, restores])
+    const source = intent === 'automatic' ? readImageOnce(key, read) : read()
 
     setState({ failed: false, src: '' })
-    resolveMediaDisplaySrc(item.value, { connectionId, profile }, item.sessionId, intent, true).then(
+    source.then(
       src => live && setState({ failed: !src, src }),
       () => live && setState({ failed: true, src: '' })
     )
@@ -54,10 +70,13 @@ export function useItemImageSrc(
     return () => {
       live = false
     }
-  }, [connectionId, intent, item.sessionId, item.value, profile])
+  }, [connectionId, intent, item.sessionId, item.value, profile, restores, wanted])
 
   return state
 }
+
+/** About one row of cards ahead, so an image is there by the time it is scrolled to. */
+const THUMB_SEEN = { rootMargin: '160px', rootSelector: '.library-filmstrip, .library-stage' }
 
 interface ThumbProps {
   item: ArtifactRecord
@@ -67,20 +86,24 @@ interface ThumbProps {
 
 /** An image as a cover-cropped thumbnail; a source that cannot be shown says so in place. */
 export const ItemThumb = memo(function ItemThumb({ chat, className, item }: ThumbProps) {
-  const { failed, src } = useItemImageSrc(item, chat)
-  const [broken, setBroken] = useState(false)
+  const ref = useRef<HTMLSpanElement>(null)
+  // A page holds up to 24 whole images: each is read when it nears the visible part of its scroller.
+  const near = useSeenOnce(ref, true, THUMB_SEEN)
+  const { failed, src } = useItemImageSrc(item, chat, 'automatic', near)
+  // Which source failed to decode: a restored or replaced image is a different source, so it shows again.
+  const [brokenSrc, setBrokenSrc] = useState<null | string>(null)
   const copy = useLibraryCopy()
 
   return (
-    <span className={className} data-slot="library-thumb">
-      {failed || broken ? (
+    <span className={className} data-slot="library-thumb" ref={ref}>
+      {failed || brokenSrc === src ? (
         <span className="library-thumb-missing">
           <PixelIcon name="image" />
           <span className="sr-only">{copy.imageUnavailable}</span>
         </span>
       ) : (
         src && (
-          <img alt="" decoding="async" draggable={false} loading="lazy" onError={() => setBroken(true)} src={src} />
+          <img alt="" decoding="async" draggable={false} loading="lazy" onError={() => setBrokenSrc(src)} src={src} />
         )
       )}
     </span>
@@ -120,6 +143,48 @@ export function ImageGrid({ chats, items, onOpen }: ImageGridProps) {
       {items.map(item => (
         <ImageCard chat={chatOfItem(chats, item)} item={item} key={item.id} onOpen={onOpen} />
       ))}
+    </div>
+  )
+}
+
+export function ItemGrid({ items, chats, onOpen }: ImageGridProps) {
+  return (
+    <div className="library-grid">
+      {items.map(item => {
+        const chat = chatOfItem(chats, item)
+        if (item.kind === 'image') {
+          return <ImageCard chat={chat} item={item} key={item.id} onOpen={onOpen} />
+        }
+        const card = (
+          <>
+            <span className="library-card-thumb flex flex-col items-center justify-center gap-2 rounded-(--portal-radius-floating) bg-(--portal-surface-control) text-muted-foreground">
+              <PixelIcon className="size-8" name={item.kind === 'link' ? 'external-link' : 'file'} />
+              <span className="library-tag">{itemTypeTag(item)}</span>
+            </span>
+            <span className="library-card-meta">
+              <span className="library-card-name">{item.kind === 'link' ? <LinkName item={item} /> : item.label}</span>
+              <span className="library-card-sub">
+                {chat?.title ?? item.sessionTitle} · {formatItemTime(item.timestamp)}
+              </span>
+            </span>
+          </>
+        )
+        return item.kind === 'link' ? (
+          <ExternalLink className="library-card" href={item.href} key={item.id} title={item.value}>
+            {card}
+          </ExternalLink>
+        ) : (
+          <button
+            className="library-card"
+            data-library-id={item.id}
+            key={item.id}
+            onClick={() => onOpen(item)}
+            type="button"
+          >
+            {card}
+          </button>
+        )
+      })}
     </div>
   )
 }
@@ -199,6 +264,7 @@ const ItemTableRow = memo(function ItemTableRow({
             title={link ? 'Copy URL' : copyPathLabel}
           />
           {!link && <ShowItemInFolder chat={chat} item={item} />}
+          <ItemFileActions chat={chat} item={item} />
         </div>
       </td>
       <td className="library-col-chat">
