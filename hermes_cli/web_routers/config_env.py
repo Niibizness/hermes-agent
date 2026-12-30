@@ -515,10 +515,24 @@ def _api_key_display(entry: dict[str, Any]) -> tuple[bool, Optional[str]]:
     return False, None
 
 
+def _raw_legacy_custom_provider_api_key(endpoint_id: str) -> Any:
+    """The on-disk (un-expanded) ``api_key`` of the legacy ``custom_providers`` row whose name
+    slugs to *endpoint_id*, or ``None``."""
+    legacy = read_raw_config().get("custom_providers")
+    if isinstance(legacy, list):
+        for item in legacy:
+            if isinstance(item, dict) and _custom_endpoint_id(str(item.get("name") or "")) == endpoint_id:
+                return item.get("api_key")
+    return None
+
+
 def _raw_provider_api_key(endpoint_id: str) -> Any:
-    """The on-disk (un-expanded) ``api_key`` of a providers entry, or ``None``."""
+    """The on-disk (un-expanded) ``api_key`` of a providers entry (or the legacy
+    ``custom_providers`` row that names it), or ``None``."""
     _stored, entry = find_provider_entry(read_raw_config().get("providers"), endpoint_id)
-    return entry.get("api_key") if isinstance(entry, dict) else None
+    if isinstance(entry, dict):
+        return entry.get("api_key")
+    return _raw_legacy_custom_provider_api_key(endpoint_id)
 
 
 def _config_api_key_is_env_ref(endpoint_id: str) -> bool:
@@ -591,6 +605,46 @@ def _model_names_provider(model_cfg: dict[str, Any], provider_key: str, entry: O
     return current.removeprefix("custom:") in names
 
 
+def _legacy_custom_provider_to_entry(legacy: Any, provider_key: str) -> Optional[dict[str, Any]]:
+    """Convert a legacy ``custom_providers`` row to the v12 ``providers`` shape, restoring a raw
+    ``${VAR}`` ``api_key`` template that the loaded (env-expanded) row has lost, so promotion/edit
+    keeps the credential reference (and rotation) instead of persisting the resolved secret."""
+    entry = _custom_provider_entry_to_provider_config(legacy, provider_key=provider_key)
+    if not isinstance(entry, dict) or entry.get("key_env"):
+        return entry
+    raw_key = _raw_legacy_custom_provider_api_key(provider_key)
+    if isinstance(raw_key, str) and _ENV_REF_RE.search(raw_key):
+        entry["api_key"] = raw_key.strip()
+    return entry
+
+
+def _legacy_endpoint_is_current(model_cfg: dict[str, Any], entry: dict[str, Any]) -> bool:
+    """True when the bare ``provider: custom`` main slot names this legacy row.
+
+    The main slot cannot name a legacy row by key (it only says ``custom``), so match the route's
+    ``base_url`` the way the endpoint list marks a legacy row current, and require a shared
+    credential when both sides carry one: two rows on one host may hold different keys, and
+    deleting the inactive row must not detach the active one's mirror.
+    """
+    provider = str(model_cfg.get("provider") or "").strip().lower()
+    current_url = str(model_cfg.get("base_url") or "").strip()
+    entry_url = str(entry.get("base_url") or entry.get("url") or entry.get("api") or "").strip()
+    if provider != "custom" or not current_url or not entry_url:
+        return False
+    if current_url.rstrip("/") != entry_url.rstrip("/"):
+        return False
+    from hermes_cli.config_secret_refs import credential_markers
+    model_markers = credential_markers(model_cfg)
+    entry_markers = credential_markers(entry)
+    return not model_markers or not entry_markers or bool(model_markers & entry_markers)
+
+
+def _model_targets_provider(model_cfg: dict[str, Any], provider_key: str, entry: Optional[dict[str, Any]]) -> bool:
+    return _model_names_provider(model_cfg, provider_key, entry) or (
+        isinstance(entry, dict) and _legacy_endpoint_is_current(model_cfg, entry)
+    )
+
+
 def _custom_endpoint_response(cfg: dict[str, Any]) -> dict[str, Any]:
     model_cfg = cfg.get("model", {}) if isinstance(cfg.get("model"), dict) else {}
     current_provider = str(model_cfg.get("provider", "") or "")
@@ -632,7 +686,7 @@ def _custom_endpoint_response(cfg: dict[str, Any]) -> dict[str, Any]:
             continue
         seen_ids.add(endpoint_id)
         models = _models_from_custom_endpoint_entry(entry)
-        is_current = is_bare_custom and entry["base_url"].rstrip("/") == current_base_url.rstrip("/")
+        is_current = _legacy_endpoint_is_current(model_cfg, entry)
         model = str(entry.get("model") or (models[0] if models else ""))
         endpoints.append(_endpoint_row(
             endpoint_id, entry["name"], entry["base_url"], model, models,
@@ -680,7 +734,7 @@ def _detach_main_model_from_provider(cfg: dict[str, Any], provider_key: str, ent
     See #62269.
     """
     model_cfg = cfg.get("model")
-    if not isinstance(model_cfg, dict) or not _model_names_provider(model_cfg, provider_key, entry):
+    if not isinstance(model_cfg, dict) or not _model_targets_provider(model_cfg, provider_key, entry):
         return
     for field in ("provider", "base_url", "api_key", "key_env"):
         model_cfg.pop(field, None)
@@ -854,11 +908,9 @@ def _write_custom_endpoint(cfg: dict[str, Any], body: CustomEndpointUpdate) -> t
         # Settings saves the row the list rendered. A legacy custom_providers
         # entry is not in providers, so resolving only there forked a keyless
         # twin and left the list row (and its key_env) behind.
-        from hermes_cli.config_providers import _custom_provider_entry_to_provider_config
-
         legacy = _pop_legacy_custom_provider(cfg, endpoint_id)
         converted = (
-            _custom_provider_entry_to_provider_config(legacy, provider_key=endpoint_id)
+            _legacy_custom_provider_to_entry(legacy, provider_key=endpoint_id)
             if legacy is not None else None
         )
         if isinstance(converted, dict):
@@ -1038,7 +1090,7 @@ def activate_custom_endpoint(endpoint_id: str, profile: Optional[str] = None):
                 # migration would have written) before activating it.
                 provider_key = _custom_endpoint_id(endpoint_id)
                 legacy = _pop_legacy_custom_provider(cfg, provider_key)
-                entry = _custom_provider_entry_to_provider_config(legacy, provider_key=provider_key) if legacy else None
+                entry = _legacy_custom_provider_to_entry(legacy, provider_key=provider_key) if legacy else None
                 if entry is None:
                     raise HTTPException(status_code=404, detail="custom endpoint not found")
                 providers = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
@@ -1094,7 +1146,8 @@ def delete_custom_endpoint(endpoint_id: str, profile: Optional[str] = None):
             else:
                 # A legacy ``custom_providers:`` row is addressed by its slug.
                 provider_key = _custom_endpoint_id(endpoint_id)
-                if _pop_legacy_custom_provider(cfg, provider_key) is None:
+                entry = _pop_legacy_custom_provider(cfg, provider_key)
+                if entry is None:
                     raise HTTPException(status_code=404, detail="custom endpoint not found")
             _detach_main_model_from_provider(cfg, provider_key, entry)
             from hermes_cli.config_secret_refs import dashboard_endpoint_key_env, env_still_referenced

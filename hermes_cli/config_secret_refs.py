@@ -200,14 +200,43 @@ def repoint_endpoint_key_env(cfg: dict, base_url: str, old_env: str, new_env: st
 
 
 def dashboard_endpoint_key_env(entry: dict, endpoint_id: str) -> str:
-    """The ``.env`` name for a dashboard ``providers.<id>`` endpoint's key: the Hermes-written
-    ``key_env`` the row already has (an older release's ``HERMES_CUSTOM_<ID>_API_KEY`` keeps
-    working), else :func:`provider_name_key_env`, whose hash keeps ``my-host`` / ``my_host`` apart.
-    A user-chosen ``key_env`` (``OPENAI_API_KEY``) is never written over: it may serve elsewhere."""
-    current = str(entry.get("key_env") or "")
+    """The ``.env`` name for a dashboard ``providers.<id>`` / legacy ``custom_providers`` endpoint's
+    key: the Hermes-written ``key_env`` the row already has (an older release's
+    ``HERMES_CUSTOM_<ID>_API_KEY`` keeps working), else :func:`provider_name_key_env`, whose hash
+    keeps ``my-host`` / ``my_host`` apart. A user-chosen ``key_env`` (``OPENAI_API_KEY``) is never
+    written over: it may serve elsewhere."""
+    current = str(entry.get("key_env") or entry.get("api_key_env") or "")
     if current.startswith(("HERMES_CUSTOM_", "HERMES_PROVIDER_")):
         return current
     return provider_name_key_env(endpoint_id)
+
+
+def credential_markers(block: dict) -> set[str]:
+    """Identity markers for a config block's credential: ``env:<NAME>`` for a ``key_env`` /
+    ``api_key_env`` pointer or a ``${NAME}`` reference, and ``value:<secret>`` for a literal or the
+    value the named variable resolves to. Intersecting markers mean two blocks read the same
+    credential even after ``load_config`` expanded one side's ``${VAR}``."""
+    from hermes_cli.config import load_env
+    env = load_env()
+    markers: set[str] = set()
+    for field in ("key_env", "api_key_env"):
+        name = str(block.get(field) or "").strip()
+        if name:
+            markers.add(f"env:{name}")
+            value = env.get(name)
+            if value:
+                markers.add(f"value:{value}")
+    key = str(block.get("api_key") or "").strip()
+    if key:
+        if is_env_reference(key):
+            name = key[2:-1].strip()
+            markers.add(f"env:{name}")
+            value = env.get(name)
+            if value:
+                markers.add(f"value:{value}")
+        else:
+            markers.add(f"value:{key}")
+    return markers
 
 
 def is_env_reference(value: Any) -> bool:
