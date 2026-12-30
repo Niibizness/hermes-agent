@@ -93,7 +93,7 @@ def test_selection_made_while_isolated_turn_runs_survives_its_completion(monkeyp
             return frame["request_id"]
 
     monkeypatch.setattr(server, "_emit", lambda *a, **k: None)
-    monkeypatch.setattr(server, "_load_cfg", lambda: {})
+    monkeypatch.setattr(server, "_load_cfg", dict)
     monkeypatch.setattr(server, "_get_compute_host_supervisor", lambda cfg=None: _Supervisor())
     session = _session(running=True, _compute_host_active=True)
     server._sessions[sid] = session

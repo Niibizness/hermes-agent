@@ -72,7 +72,7 @@ def test_queued_text_drain_keeps_later_staged_media_for_next_isolated_submit(mon
             return frame["request_id"]
 
     monkeypatch.setattr(server, "_session_uses_compute_host", lambda _session, _cfg=None: True)
-    monkeypatch.setattr(server, "_load_cfg", lambda: {})
+    monkeypatch.setattr(server, "_load_cfg", dict)
     monkeypatch.setattr(server, "_get_compute_host_supervisor", lambda cfg=None: _Supervisor())
 
     assert server._drain_queued_prompt("r1", "sid", session) is True
