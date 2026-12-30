@@ -849,17 +849,24 @@ class SimplexAdapter(BasePlatformAdapter):
             thumb.save(buf, "JPEG", quality=70)
             thumb_uri = _THUMB_URI_PREFIX + base64.b64encode(buf.getvalue()).decode()
         except ImportError:
-            if needs_png:
-                # Only the first frame: ImageMagick otherwise writes numbered siblings for GIFs.
-                subprocess.run(["convert", file_path + "[0]", png_path],
-                               check=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
-                if not Path(png_path).stat().st_size:
-                    raise OSError("ImageMagick produced no PNG")
+            converted, png_path = png_path, file_path  # the original goes out unless the conversion works
             try:
+                from terminal_backends.local import hermes_subprocess_env
+                env = hermes_subprocess_env()  # a third-party tool: never Hermes' credentials
+                env["HOME"] = os.environ.get("HOME") or env["HERMES_REAL_HOME"]  # its own config lives there
+                if needs_png:
+                    # Only the first frame: ImageMagick otherwise writes numbered siblings for GIFs.
+                    subprocess.run(["convert", file_path + "[0]", converted], env=env,
+                                   check=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+                    png_path = converted
+                    if not Path(converted).stat().st_size:
+                        raise OSError("ImageMagick produced no PNG")
                 result = subprocess.run(["convert", png_path, "-resize", "128x128", "-quality", "70", "jpeg:-"],
-                                        check=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+                                        env=env, check=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
                 thumb_uri = _THUMB_URI_PREFIX + base64.b64encode(result.stdout).decode()
-            except (FileNotFoundError, subprocess.SubprocessError) as exc:
+            except (Exception, SystemExit) as exc:  # health: allow BLE001 -- the image still goes out (a config backend outage is a SystemExit)
+                if needs_png and not Path(converted).stat().st_size:
+                    raise
                 logger.warning("SimpleX: image conversion unavailable: %s", exc)
         return thumb_uri
 
