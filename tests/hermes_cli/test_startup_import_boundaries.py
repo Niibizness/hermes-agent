@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 from types import MappingProxyType
 
-from agent.message_metadata import extract_api_content_sidecar
+from session_rules.api_content import extract_api_content_sidecar
 
 
 def test_branch_copies_only_string_sidecars_verbatim():
