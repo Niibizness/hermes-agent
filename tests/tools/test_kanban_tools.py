@@ -1448,6 +1448,7 @@ def test_attach_url_happy_path_public_host(worker_env, default_url_guard, monkey
 
     def handler(request):
         assert str(request.url) == "http://files.example.com/docs/spec.pdf"
+        assert request.headers["user-agent"] == "hermes-kanban/attach"
         return httpx.Response(200, headers={"content-type": "application/pdf; charset=binary"}, content=payload)
 
     monkeypatch.setattr(kt, "create_ssrf_safe_client",

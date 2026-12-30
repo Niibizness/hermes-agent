@@ -1056,11 +1056,10 @@ _MAX_ATTACH_URL_REDIRECTS = 5
 def _download_url_with_cap(url: str, max_bytes: int) -> tuple[bytes, Optional[str]]:
     """Fetch ``url`` over http(s) capped at ``max_bytes`` -> ``(data, content_type)``.
     Every hop is SSRF-checked (redirects followed manually) so a model-controlled URL, or a
-    public host 302ing, cannot reach loopback/private/cloud-metadata ranges. ``ValueError``
+    public host 302ing, cannot reach loopback/private/cloud-metadata ranges; the client checks
+    again as it connects, so a name that rebinds in between is refused too. ``ValueError``
     for bad scheme, blocked target, too many redirects, or a body over the cap (checked
-    while streaming, so nothing oversize is buffered). The fetch dials through the SSRF-safe client,
-    which re-validates the address it actually connects to: a host that resolved public for the
-    preflight and private at connect time (DNS rebinding) is refused, not fetched."""
+    while streaming, so nothing oversize is buffered)."""
     current_url = url
     for _ in range(_MAX_ATTACH_URL_REDIRECTS + 1):
         scheme = (urlparse(current_url).scheme or "").lower()
@@ -1071,8 +1070,8 @@ def _download_url_with_cap(url: str, max_bytes: int) -> tuple[bytes, Optional[st
                 f"URL blocked by SSRF protection (private/internal address): {current_url}")
         chunks: list[bytes] = []
         total = 0
-        with create_ssrf_safe_client(timeout=30, follow_redirects=False) as client, client.stream(
-                "GET", current_url, headers={"User-Agent": "hermes-kanban/attach"}) as resp:
+        with create_ssrf_safe_client(headers={"User-Agent": "hermes-kanban/attach"}, timeout=30) as client, \
+                client.stream("GET", current_url) as resp:
             if resp.is_redirect:
                 location = resp.headers.get("location")
                 if not location:

@@ -1821,19 +1821,58 @@ class TestMatrixImageOnlyMediaNormalization:
     @pytest.mark.asyncio
     async def test_external_media_download_follows_safe_redirect(self, monkeypatch):
         """A redirect to another allowed URL is followed and its body returned."""
-        import httpx
+        import aiohttp
         from utils import url_safety
 
-        requested = []
+        class _Content:
+            async def iter_chunked(self, _size):
+                yield b"imgbytes"
 
-        def handler(request):
-            requested.append(str(request.url))
-            if len(requested) == 1:
-                return httpx.Response(302, headers={"Location": "https://cdn.example.com/final.png"})
-            return httpx.Response(200, headers={"content-type": "image/png"}, content=b"imgbytes")
+        class _RedirectResponse:
+            status = 302
+            headers = {"Location": "https://cdn.example.com/final.png"}
+            content_type = "image/png"
 
-        monkeypatch.setattr(url_safety, "create_ssrf_safe_async_client",
-                            lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler), **kw))
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            def raise_for_status(self):
+                return None
+
+        class _OkResponse:
+            status = 200
+            headers = {}
+            content_type = "image/png"
+            content = _Content()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            def raise_for_status(self):
+                return None
+
+        class _Session:
+            def __init__(self):
+                self.requested = []
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            def get(self, url, *_args, **_kwargs):
+                self.requested.append(url)
+                return _RedirectResponse() if len(self.requested) == 1 else _OkResponse()
+
+        session = _Session()
+        monkeypatch.setattr(aiohttp, "ClientSession", lambda **_kwargs: session)
         monkeypatch.setattr(url_safety, "is_safe_url", lambda *_args, **_kwargs: True)
 
         data, ct, _fname = await self.adapter._download_external_media_with_cap(
@@ -1842,7 +1881,7 @@ class TestMatrixImageOnlyMediaNormalization:
 
         assert data == b"imgbytes"
         assert ct == "image/png"
-        assert requested == [
+        assert session.requested == [
             "https://example.com/image.png",
             "https://cdn.example.com/final.png",
         ]

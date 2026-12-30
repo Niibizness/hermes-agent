@@ -5,6 +5,7 @@ hold at the read boundary even when the event omits ``info.size`` and the server
 ``Content-Length``.
 """
 
+import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -175,11 +176,12 @@ async def test_under_cap_inbound_media_is_cached_and_dispatched(monkeypatch):
     assert adapter.handle_message.await_args.args[0].media_urls == ["/cache/small.bin"]
 
 
-def _guarded_client_serving(monkeypatch, handler):
-    """Serve the outbound image fetch from ``handler`` through the client factory the adapter calls."""
+def _httpx_fallback_serving(monkeypatch, handler):
+    """Exercise the fallback even when aiohttp is installed."""
     import httpx
     from utils import url_safety
 
+    monkeypatch.setitem(sys.modules, "aiohttp", None)
     monkeypatch.setattr(url_safety, "create_ssrf_safe_async_client",
                         lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler), **kw))
 
@@ -200,7 +202,7 @@ async def test_outbound_image_fetch_uses_the_same_cap(monkeypatch, headers, yiel
                 produced.append(chunk)
                 yield chunk
 
-    _guarded_client_serving(monkeypatch, lambda request: httpx.Response(
+    _httpx_fallback_serving(monkeypatch, lambda request: httpx.Response(
         200, headers={"content-type": "image/png", **headers}, stream=_Body()))
     monkeypatch.setattr(url_safety, "is_safe_url", lambda *_a, **_k: True)
     adapter = _adapter(monkeypatch, _Client(_Response([])), max_bytes=16)
