@@ -4191,6 +4191,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     saveScopeChanged: string
     diskChangedTitle: string
     diskChangedBody: string
+    diskChangedKeepBoth: string
+    keepBoth: string
     overwrite: string
     discardReload: string
     console: {
@@ -4217,6 +4219,16 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       embeddedPreviewHint: string
       appFailedToBoot: string
       serverNotFound: string
+      siteSignInTitle: string
+      siteSignInBody: string
+      siteSignInUser: string
+      siteSignInPassword: string
+      siteSignInRetry: string
+      siteSignInSubmit: string
+      certificateTitle: string
+      certificateBody: string
+      certificateLocalBody: string
+      certificateOpenAnyway: string
       remoteLoopback: string
       failedToLoad: string
       tryAgain: string
@@ -4231,11 +4243,20 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       showConsole: string
       hideDevTools: string
       openDevTools: string
+      zoom: string
+      zoomIn: string
+      zoomOut: string
+      resetZoom: (percent: number) => string
       goBack: string
       goForward: string
       reload: string
       address: string
       addressPlaceholder: string
+      stopLoading: string
+      searchWeb: (text: string) => string
+      recentPages: string
+      clearRecentPages: string
+      removeRecentPage: (page: string) => string
       blankPageBody: string
       finishedRestarting: (message?: string) => string
       failedRestarting: (message: string) => string
