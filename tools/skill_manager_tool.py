@@ -42,8 +42,8 @@ from tools import skill_ledger, skill_provenance, skill_usage
 from tools.builtin.files.lint import LINTERS_INPROC
 from tools.skill_manager_guards import (
     _background_review_delete_guard, _background_review_preflight, _background_review_read_before_write_guard,
-    _containing_skills_root, _curator_consolidation_delete_guard, _is_path_redirect, _pinned_guard,
-    _validate_delete_target, _is_background_review, _refusal as _err)
+    _containing_skills_root, _curator_consolidation_delete_guard, _descendant_protection_guard, _is_path_redirect,
+    _pinned_guard, _validate_delete_target, _is_background_review, _refusal as _err)
 from tools.skill_manager_batch import (
     _PATCH_EITHER_OR, _PATCH_NEEDS_NEW_STRING, _PATCH_NEEDS_OLD_STRING, _op_shape_error,
     _batch_history, _provider_changed, _provider_claim, _skill_manage_batch, _stale_match_error)
@@ -419,7 +419,9 @@ def _validate_file_path(file_path: str, *, writing: bool = True) -> Optional[str
     """Validate a write_file/remove_file path: under an allowed subdir, no escape. A write never lands the
     catalog marker's name anywhere in the skill (``provenance._is_catalog_marker``, the hub strip's own
     predicate): only a catalog provider writes that file. ``remove_file`` may still clear one that arrived
-    by hand (a plugin tree copied under ``templates/``), which is an ordinary file below the skill root."""
+    by hand (a plugin tree copied under ``templates/``), which is an ordinary file below the skill root.
+    ``remove_file`` never targets a skill's root ``SKILL.md``: that would disable the skill without the
+    deletion guards (pins, essential skills, locks, ownership)."""
     from utils.path_safety import has_traversal_component
     if not file_path:
         return "file_path is required."
@@ -432,6 +434,11 @@ def _validate_file_path(file_path: str, *, writing: bool = True) -> Optional[str
                 f"path part may carry that name. Got: '{file_path}'")
     # SKILL.md lives at the skill root; accept 'SKILL.md' and '<skill>/SKILL.md'.
     if parts and parts[-1] == "SKILL.md" and len(parts) in (1, 2):
+        if not writing and (len(parts) == 1 or parts[0] not in ALLOWED_SUBDIRS):
+            # Removing the entry point silently disables the skill and bypasses delete's
+            # pinned/essential/lock/ownership guards. Deletion goes through action='delete'.
+            return ("Refusing to remove a skill's root SKILL.md: only action='delete' may remove a "
+                    "skill (pinned/essential/locked protections apply there).")
         return None
     if not parts or parts[0] not in ALLOWED_SUBDIRS:
         allowed = ", ".join(sorted(ALLOWED_SUBDIRS))
@@ -680,8 +687,10 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> dict[str, A
     skill_dir, guard = _locate_for_write(name, "delete")
     if guard := guard or _curator_consolidation_delete_guard(name, absorbed_into):
         return guard
-    if pinned_err := _pinned_guard(name):
+    if pinned_err := _pinned_guard(name, skill_dir):
         return _err(pinned_err)
+    if guard := _descendant_protection_guard(skill_dir):
+        return guard
     absorbed_target = absorbed_into.strip() if isinstance(absorbed_into, str) else ""
     if absorbed_target:
         if absorbed_target == name:

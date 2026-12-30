@@ -269,6 +269,59 @@ def read_skill_name(skill_md: Path, fallback: str) -> str:
     return next((v for v in values if v), fallback)
 
 
+def _descendant_skill_dirs(skill_dir: Path) -> list[Path]:
+    """Nested skill directories inside *skill_dir* (excluding the root itself), using the same
+    discovery walk as the skill index so support/excluded directories are not treated as skills."""
+    from agent.skill_utils import iter_skill_index_files
+    try:
+        root = skill_dir.resolve()
+    except OSError:
+        root = skill_dir
+    dirs: list[Path] = []
+    for skill_md in iter_skill_index_files(skill_dir, "SKILL.md"):
+        try:
+            child = skill_md.parent.resolve()
+        except OSError:
+            child = skill_md.parent
+        if child == root:
+            continue
+        try:
+            if not child.is_relative_to(root):
+                continue
+        except (OSError, ValueError):
+            continue
+        dirs.append(child)
+    return dirs
+
+
+def descendant_protection_guard(skill_dir: Path) -> Optional[str]:
+    """Refusal message when *skill_dir* contains a separately locked, pinned or essential nested
+    skill whose own guards would be bypassed by recursively deleting/archiving the parent tree."""
+    skill_dir = Path(skill_dir)
+    children = _descendant_skill_dirs(skill_dir)
+    if not children:
+        return None
+    usage = load_usage()
+    from agent.skill_utils import ESSENTIAL_SKILLS
+    for child in children:
+        name = read_skill_name(child / "SKILL.md", fallback=child.name)
+        candidates = list(dict.fromkeys(c for c in (child.name, name) if c))
+        locked = next((c for c in candidates if isinstance(usage.get(c), dict) and usage[c].get("locked")), None)
+        if locked:
+            return (f"Refusing to delete or archive '{skill_dir.name}': it contains nested skill "
+                    f"'{locked}', which is locked by the user. Unlock it with `hermes curator unlock "
+                    f"{locked}` first.")
+        essential = next((c for c in candidates if c in ESSENTIAL_SKILLS), None)
+        if essential:
+            return (f"Refusing to delete or archive '{skill_dir.name}': it contains essential nested "
+                    f"skill '{essential}'.")
+        pinned = next((c for c in candidates if isinstance(usage.get(c), dict) and usage[c].get("pinned")), None)
+        if pinned:
+            return (f"Refusing to delete or archive '{skill_dir.name}': it contains pinned nested "
+                    f"skill '{pinned}'. Ask the user to run `hermes curator unpin {pinned}` first.")
+    return None
+
+
 def is_agent_created(skill_name: str) -> bool:
     """Neither bundled nor hub-installed (and not only present in an external dir)."""
     return not (is_bundled(skill_name) or is_hub_installed(skill_name)) and (
@@ -723,6 +776,8 @@ def archive_skill(skill_name: str) -> tuple[bool, str]:
         return False, f"skill '{skill_name}' not found"
     if is_external_skill_path(skill_dir):
         return False, _external_read_only_message(skill_name)
+    if guard := descendant_protection_guard(skill_dir):
+        return False, guard
     # Flatten under the skill NAME, not the directory name: `mlops/training/accelerate` is the skill
     # `huggingface-accelerate`, and restore/list/purge all key on the name.
     dest = _archive_dir() / skill_name

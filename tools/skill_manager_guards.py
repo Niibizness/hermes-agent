@@ -142,25 +142,57 @@ def _is_pinned(name: str, what: str) -> Optional[bool]:
         return None
 
 
-def _pinned_guard(name: str) -> Optional[str]:
+def _skill_identities(name: str, skill_dir: Optional[Path] = None) -> list[str]:
+    """Every name a skill's usage record may be keyed under: supplied spelling, basename,
+    resolved directory name and frontmatter display name."""
+    candidates = [name, Path(name).name]
+    if skill_dir is not None:
+        candidates.append(skill_dir.name)
+        try:
+            from tools.skill_usage import read_skill_name
+            candidates.append(read_skill_name(skill_dir / "SKILL.md", fallback=skill_dir.name))
+        except Exception:
+            logger.debug("frontmatter name lookup failed for %s", skill_dir, exc_info=True)
+    return list(dict.fromkeys(c for c in candidates if c))
+
+
+def _pinned_guard(name: str, skill_dir: Optional[Path] = None) -> Optional[str]:
     """Refusal message if *name* is pinned or essential, else None. Pin only guards DELETION;
     patches/edits stay allowed. ESSENTIAL_SKILLS are permanently pinned (the system prompt
-    references them). Best-effort: an unreadable sidecar lets the delete through."""
+    references them). Best-effort: an unreadable sidecar lets the delete through.
+
+    The supplied name may be a bare name, ``category/name`` or a frontmatter display name;
+    usage records are keyed by directory name, so every resolved identity is checked."""
+    candidates = _skill_identities(name, skill_dir)
     try:
         from agent.skill_utils import ESSENTIAL_SKILLS
-        if name in ESSENTIAL_SKILLS:
+        if any(candidate in ESSENTIAL_SKILLS for candidate in candidates):
             return (
                 f"Skill '{name}' is essential to Hermes (the agent's own "
                 f"operating manual referenced by the system prompt) and "
                 f"cannot be deleted. Patches and edits are still allowed.")
     except Exception:
         logger.debug("essential-guard lookup failed for %s", name, exc_info=True)
-    if _is_pinned(name, "pinned-guard"):
+    if any(_is_pinned(candidate, "pinned-guard") for candidate in candidates):
         return (
             f"Skill '{name}' is pinned and cannot be deleted by skill_manage. Ask the user to "
             f"run `hermes curator unpin {name}` if they want to delete it. Patches and edits "
             f"are allowed on pinned skills; only deletion is blocked.")
     return None
+
+
+def _descendant_protection_guard(skill_dir: Path) -> Optional[dict[str, Any]]:
+    """Refuse deleting/archiving a skill tree that contains a separately locked or protected nested
+    skill: parent deletion/archival would remove that child without its own delete guards running."""
+    try:
+        from tools import skill_usage
+        message = skill_usage.descendant_protection_guard(skill_dir)
+    except Exception:
+        logger.warning("nested skill protection lookup failed for %s", skill_dir, exc_info=True)
+        return _refusal(
+            f"Refusing to delete or archive '{Path(skill_dir).name}': could not verify that no nested "
+            f"skill inside it is locked or protected. Nothing was removed.")
+    return _refusal(message) if message else None
 
 
 def _background_review_delete_guard(name: str, skill_dir: Path) -> Optional[dict[str, Any]]:
@@ -170,7 +202,7 @@ def _background_review_delete_guard(name: str, skill_dir: Path) -> Optional[dict
     if not _is_background_review():
         return None
     refuse = "Refusing background curator delete for"
-    if _is_pinned(name, "pinned skill guard"):
+    if any(_is_pinned(candidate, "pinned skill guard") for candidate in _skill_identities(name, skill_dir)):
         return _refusal(
             f"{refuse} pinned skill '{name}': pinned skills "
             f"are off-limits to autonomous maintenance. Ask the user to run `hermes curator "

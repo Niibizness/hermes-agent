@@ -253,6 +253,9 @@ def _load_listed_entry_point(entry_point) -> Optional[MemoryProvider]:
 
 
 def _load_entry_point_in_process(entry_point, *, register_skills: bool) -> Optional[MemoryProvider]:
+    package_dir = _entry_point_package_dir(entry_point)
+    if _loader.removed_refusal(entry_point.name, package_dir, bundled=False, kind="Memory provider", logger=logger):
+        return None
     from hermes_cli.plugin_isolation import in_process_import_refusal
     refusal = in_process_import_refusal(f"pip-installed memory provider {entry_point.name!r}")
     if refusal:
@@ -281,6 +284,9 @@ def load_memory_provider(name: str, *, register_skills: Optional[bool] = None,
         # user or pip provider in ``plugins.disabled``; the loader must honour it or "disabled" is a lie.
         logger.warning("%s", parked_provider_notice(name))
         return None
+    if _loader.removed_refusal(name, provider_dir, bundled=bool(provider_dir and _is_bundled(provider_dir)),
+                               kind="Memory provider", logger=logger):
+        return None
 
     def _load(_dir):
         if provider_dir:
@@ -301,14 +307,20 @@ def import_memory_provider_module(name: Optional[str] = None) -> bool:
     name = name or _get_active_memory_provider()
     if not name or memory_provider_turned_off(name):  # the load it would warm is refused too
         return False
+    provider_dir = find_provider_dir(name)
+    entry_point = None if provider_dir else find_provider_entry_point(name)
+    plugin_dir = provider_dir or (_entry_point_package_dir(entry_point) if entry_point is not None else None)
+    if _loader.removed_refusal(name, plugin_dir, bundled=bool(provider_dir and _is_bundled(provider_dir)),
+                               kind="Memory provider", logger=logger):
+        return False
     from hermes_cli.plugin_isolation import ISOLATION_HOST, isolation_mode
-    if isolation_mode() == ISOLATION_HOST and not _is_bundled(find_provider_dir(name) or Path("/")):
+    if isolation_mode() == ISOLATION_HOST and not _is_bundled(provider_dir or Path("/")):
         return False  # third-party code runs in the plugin host; nothing to warm in this process
     imported = False
     try:
-        if provider_dir := find_provider_dir(name):
+        if provider_dir:
             imported = _load_package(provider_dir, name) is not None
-        elif (entry_point := find_provider_entry_point(name)) is not None:
+        elif entry_point is not None:
             entry_point.load()
             imported = True
     except Exception:
@@ -329,6 +341,9 @@ def _load_package(provider_dir: Path, name: str):
     """Import the provider package at *provider_dir* under the module name the loader owns
     (``plugins.memory.<name>`` bundled, synthetic user namespace otherwise); None when refused,
     the package's own exception when it fails to import."""
+    if _loader.removed_refusal(name, provider_dir, bundled=_is_bundled(provider_dir),
+                               kind="Memory provider", logger=logger):
+        return None
     return _loader.load_plugin_module(
         _module_name(provider_dir, name), provider_dir,
         parents=(__package__.rpartition(".")[0], __package__),
@@ -355,6 +370,9 @@ def import_provider_module(name: str, submodule: Optional[str] = None):
     loaded = sys.modules.get(_module_name(provider_dir, name))
     if getattr(loaded, "__file__", None) is None and _explicitly_disabled(name, provider_dir):
         raise ImportError(parked_provider_notice(name))
+    if refusal := _loader.removed_refusal(name, provider_dir, bundled=_is_bundled(provider_dir),
+                                          kind="Memory provider", logger=logger):
+        raise ImportError(refusal)
     try:
         package = _load_package(provider_dir, name)
     except Exception as exc:
@@ -425,6 +443,9 @@ def _load_provider_from_dir(provider_dir: Path, *, register_skills: bool = True,
                             manager=None) -> Optional[MemoryProvider]:
     """Import a provider module; ``register(ctx)`` first, else a top-level subclass."""
     name = provider_dir.name
+    if _loader.removed_refusal(name, provider_dir, bundled=_is_bundled(provider_dir),
+                               kind="Memory provider", logger=logger):
+        return None
     from hermes_cli.plugin_isolation import user_plugin_host
     host = None if _is_bundled(provider_dir) else (
         manager._plugin_host() if manager is not None else user_plugin_host())
@@ -644,6 +665,9 @@ def active_memory_provider_commands() -> set[str]:
     provider_dir = find_provider_dir(name)
     if provider_dir is None or not (provider_dir / "cli.py").exists() or _explicitly_disabled(name, provider_dir):
         return set()
+    if _loader.removed_refusal(name, provider_dir, bundled=_is_bundled(provider_dir),
+                               kind="Memory provider", logger=logger):
+        return set()
     return {name}
 
 
@@ -752,6 +776,9 @@ def discover_plugin_cli_commands() -> list[dict]:
         return []
     plugin_dir = find_provider_dir(active_provider)
     if not plugin_dir or not (plugin_dir / "cli.py").exists() or _explicitly_disabled(active_provider, plugin_dir):
+        return []
+    if _loader.removed_refusal(active_provider, plugin_dir, bundled=_is_bundled(plugin_dir),
+                               kind="Memory provider", logger=logger):
         return []
 
     module_name = _module_name(plugin_dir, active_provider) + ".cli"

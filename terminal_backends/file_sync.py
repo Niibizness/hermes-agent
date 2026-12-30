@@ -265,6 +265,10 @@ class FileSyncManager:
         self._skip_warned = False  # one WARNING per outage, not one per rate-limited call
         self._synced_files: dict[str, tuple[int, int, int, int]] = {}  # remote_path -> file_signature
         self._pushed_hashes: dict[str, str] = {}  # remote_path -> sha256 hex digest
+        # Committed upload mapping (remote_path -> SyncEntry) for the files in the last successful
+        # sync. Sync-back resolves remote paths against THIS, never against a mapping re-enumerated
+        # later: a skill-root reorder would otherwise map a remote edit onto a different root.
+        self._committed_mapping: dict[str, SyncEntry] = {}
         self._upload_only_host_paths: set[str] = set()
         self._last_sync_time: float = 0.0  # monotonic; 0 ensures first sync runs
         self._sync_interval = sync_interval
@@ -310,6 +314,7 @@ class FileSyncManager:
         self._upload_only_host_paths.update(_credential_host_paths())
         prev_files = dict(self._synced_files)
         prev_hashes = dict(self._pushed_hashes)
+        prev_mapping = dict(self._committed_mapping)
         try:
             # Planning reads files too (content check against the pushed hash): a file removed
             # or unreadable after its stat fails the cycle here like a staging read, so the
@@ -318,6 +323,7 @@ class FileSyncManager:
 
             if not to_upload and not to_delete:
                 self._synced_files = new_files  # content-confirmed keys, nothing to push
+                self._committed_mapping = self._mapping_for(current_files, new_files)
                 self._last_sync_time = _monotonic()
                 return
 
@@ -338,10 +344,12 @@ class FileSyncManager:
                 new_files.pop(p, None)
                 self._pushed_hashes.pop(p, None)
             self._synced_files = new_files
+            self._committed_mapping = self._mapping_for(current_files, new_files)
             self._last_sync_time = _monotonic()
         except Exception as exc:
             self._synced_files = prev_files
             self._pushed_hashes = prev_hashes
+            self._committed_mapping = prev_mapping
             # Do NOT advance _last_sync_time: bumping the rate-limit clock on failure would
             # suppress the retry for up to _sync_interval, contradicting the retry contract.
             logger.warning("file_sync: sync failed, rolled back state: %s", exc)
@@ -369,6 +377,45 @@ class FileSyncManager:
         current_remote_paths = {entry.remote_path for entry in current_files}
         to_delete = [p for p in self._synced_files if p not in current_remote_paths]
         return to_upload, new_files, to_delete
+
+    @staticmethod
+    def _mapping_for(current_files: list[SyncEntry], synced_keys) -> dict[str, SyncEntry]:
+        """The upload mapping to commit with *synced_keys*: remote path -> its source SyncEntry."""
+        mapping: dict[str, SyncEntry] = {}
+        for entry in current_files:
+            if entry.remote_path in synced_keys:
+                mapping.setdefault(entry.remote_path, entry)
+        return mapping
+
+    @staticmethod
+    def _same_mapping(a: SyncEntry, b: SyncEntry) -> bool:
+        """Whether two mapping entries name the same host file with the same skill provenance."""
+        return (_resolve_host_path_str(a.host_path) == _resolve_host_path_str(b.host_path)
+                and a.skill_path == b.skill_path)
+
+    def _sync_back_mapping(self, current_files: list[SyncEntry]) -> list[SyncEntry]:
+        """Mapping sync-back may write through: the committed upload mapping, restricted to entries
+        whose current mapping still agrees. A changed mapping (e.g. reordered skill roots) is dropped
+        instead of redirecting a remote edit to whichever root now occupies the same remote path.
+        Legacy/manual state without a committed mapping falls back to *current_files*."""
+        committed = self._committed_mapping
+        if not committed:
+            return current_files
+        current_by_remote: dict[str, SyncEntry] = {}
+        for entry in current_files:
+            current_by_remote.setdefault(entry.remote_path, entry)
+        trusted: list[SyncEntry] = []
+        for remote_path, entry in committed.items():
+            current = current_by_remote.get(remote_path)
+            if current is not None and self._same_mapping(entry, current):
+                trusted.append(entry)
+            elif current is not None:
+                logger.warning(
+                    "sync_back: mapping for %s changed since upload (%s -> %s); preserving host files",
+                    remote_path, entry.host_path, current.host_path)
+            else:
+                logger.debug("sync_back: committed mapping for %s no longer present; skipping", remote_path)
+        return trusted
 
     def _push(self, to_upload: list[tuple[str, str]], to_delete: list[str]) -> None:
         """Run the transport calls for one cycle (bulk upload when available)."""
@@ -475,11 +522,14 @@ class FileSyncManager:
         if self._bulk_download_fn is None:
             raise RuntimeError("_sync_back_impl called without bulk_download_fn")
 
-        # Cache file mapping once to avoid O(n*m) from repeated iteration
+        # Cache file mapping once to avoid O(n*m) from repeated iteration. Resolve it against the
+        # mapping committed with the last upload, never a re-enumerated one (a root reorder between
+        # upload and cleanup must not redirect a remote edit onto a different host root).
         try:
-            file_mapping = self._current_files()
+            current_files = self._current_files()
         except Exception:
-            file_mapping = []
+            current_files = []
+        file_mapping = self._sync_back_mapping(current_files)
 
         # A hard kill bypasses the finally below. Reclaim only old entries carrying our
         # prefix before allocating another full-tree download.

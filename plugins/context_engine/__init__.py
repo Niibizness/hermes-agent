@@ -105,6 +105,9 @@ def load_context_engine(name: str) -> Optional[ContextEngine]:
     if _loader.refused_as_disabled(name, engine_dir, bundled=_is_bundled(engine_dir), kind="Context engine",
                                    logger=logger):
         return None
+    if _loader.removed_refusal(name, engine_dir, bundled=_is_bundled(engine_dir), kind="Context engine",
+                               logger=logger):
+        return None
     return _loader.load_named(
         name, engine_dir, _load_engine_from_dir, kind="Context engine", noun="engine", logger=logger
     )
@@ -115,6 +118,8 @@ def _load_engine_from_dir(engine_dir: Path) -> Optional[ContextEngine]:
     from agent.context_engine import ContextEngine
     name = engine_dir.name
     is_bundled = _is_bundled(engine_dir)
+    if _loader.removed_refusal(name, engine_dir, bundled=is_bundled, kind="Context engine", logger=logger):
+        return None
     namespace = None if is_bundled else _loader.user_namespace(_USER_NAMESPACE, engine_dir)
     module_name = f"{__package__}.{name}" if namespace is None else f"{namespace}.{name}"
     from hermes_cli.plugin_isolation import user_plugin_host

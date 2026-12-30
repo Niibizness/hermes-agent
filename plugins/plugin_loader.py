@@ -244,6 +244,39 @@ def refused_as_disabled(name: str, plugin_dir: Path, *, bundled: bool, kind: str
     return True
 
 
+def removed_refusal(name: str, plugin_dir: Optional[Path], *, bundled: bool, kind: str,
+                    logger: logging.Logger) -> Optional[str]:
+    """Refusal message when a selected NON-bundled provider was recalled by the catalog, else None.
+
+    ``installed_plugin_removal`` is the same offline check the general loader applies, and honours an
+    install record carrying ``allow_removed``. Dedicated category loaders call this before importing or
+    handing a provider to the plugin host, so a recalled plugin cannot keep running through them.
+    """
+    if bundled:
+        return None
+    from hermes_cli.plugin_identity import _manifest_name
+    from hermes_cli.plugins_cmd_catalog import installed_plugin_removal
+
+    manifest_name = name
+    if plugin_dir is not None:
+        try:
+            manifest_name = _manifest_name(plugin_dir) or name
+        except Exception:
+            logger.debug("could not read plugin manifest name for %s", plugin_dir, exc_info=True)
+    try:
+        removed = installed_plugin_removal(manifest_name, plugin_dir)
+    except Exception:
+        logger.warning("catalog removal check failed for %s '%s'; refusing to load", kind.lower(), name,
+                       exc_info=True)
+        return f"{kind} '{name}' could not be checked against the Hermes plugin catalog removal list"
+    if removed is None:
+        return None
+    message = (f"{kind} '{name}' was removed from the Hermes plugin catalog: "
+               f"{removed.reason or 'no reason recorded'}; run `hermes plugins remove {name}`")
+    logger.warning("Refusing to load %s", message)
+    return message
+
+
 def _new_module(name: str, file: Path, search_locations: Optional[list[str]] = None) -> Optional[Any]:
     """spec -> module -> sys.modules[name] (NOT executed); None if no spec."""
     spec = importlib.util.spec_from_file_location(
