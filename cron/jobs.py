@@ -121,6 +121,9 @@ SKIP_MISSED_ON_RESUME = "skip_missed_on_resume"
 # When that first resume happened: the stale-error re-arm counts from it, so an old failed run on
 # the other computer does not fire the copy before its next scheduled time.
 SKIP_MISSED_RESUMED_AT = "skip_missed_resumed_at"
+# A job paused across a real schedule edit keeps its stored next_run_at for the edit card, but that
+# instant belonged to the old schedule: resume recomputes from now instead of firing it late.
+PAUSED_SCHEDULE_CHANGED = "paused_schedule_changed"
 
 
 @dataclass(frozen=True)
@@ -863,6 +866,26 @@ def parse_schedule(schedule: str, *, timezone: Any = None) -> dict[str, Any]:
         f"  - Cron: '0 9 * * *' (cron expression)\n"
         f"  - Timestamp: '2026-02-03T14:00:00' (one-shot at time)"
     )
+
+
+def _schedules_equivalent(left: Any, right: Any) -> bool:
+    """Whether two parsed schedule dicts mean the same thing (ignoring wording/display)."""
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return left == right
+    if left.get("kind") != right.get("kind"):
+        return False
+    kind = left.get("kind")
+    if kind == "interval":
+        return left.get("minutes") == right.get("minutes")
+    if kind == "cron":
+        return left.get("expr") == right.get("expr")
+    if kind == "once":
+        left_at = _parse_aware(left.get("run_at"))
+        right_at = _parse_aware(right.get("run_at"))
+        if left_at is not None and right_at is not None:
+            return left_at == right_at
+        return left.get("run_at") == right.get("run_at")
+    return left == right
 
 
 def _ensure_aware(dt: datetime, target_tz: Optional[Any] = None) -> datetime:
@@ -1673,9 +1696,10 @@ def _complete_job_record(job: dict[str, Any]) -> None:
 
 
 def _activate_job_record(job: dict[str, Any]) -> None:
-    """Clear pause markers in place so *job* is runnable again."""
+    """Clear pause markers in place so the job is runnable again."""
     job.update(enabled=True, state="scheduled", paused_at=None, paused_reason=None)
     job.pop(SKIP_MISSED_ON_RESUME, None)
+    job.pop(PAUSED_SCHEDULE_CHANGED, None)
 
 
 def _normalize_workdir(workdir: Optional[str]) -> Optional[str]:
@@ -2109,8 +2133,14 @@ def merge_job_update(job: dict[str, Any], updates: dict[str, Any], *,
     bad_fields = _IMMUTABLE_JOB_FIELDS.intersection(updates or {})
     if bad_fields:
         raise ValueError(f"Cron job field(s) cannot be updated: {', '.join(sorted(bad_fields))}")
+    repeat_edited = "repeat" in updates
     _rederive_repeat_for_schedule_change(job, updates)
     _normalize_job_updates(job, updates)
+    if "schedule" in updates and isinstance(updates["schedule"], str):
+        # Parse before validating the merged record: a replacement cron schedule must be judged
+        # with its own kind, not the schedule it replaces (and invalid text fails early).
+        updates["schedule"] = parse_schedule(
+            updates["schedule"], timezone=updates.get("timezone", job.get("timezone")))
     _apply_pin_update(job, updates)
     updated = _apply_skill_fields({**job, **updates})
     drop_default_mark_on_tool_edit(job, updated)
@@ -2122,7 +2152,14 @@ def merge_job_update(job: dict[str, Any], updates: dict[str, Any], *,
             bool(updated.get("no_agent")), _normalize_job_optional_text(updated.get("script")))
     if any(k in updates for k in _PAYLOAD_FIELDS) and job_payload_is_empty(updated):
         raise ValueError(EMPTY_PAYLOAD_ERROR)
-    if {"timezone", "grace_minutes"}.intersection(updates):
+    schedule_changed = "schedule" in updates and not _schedules_equivalent(
+        job.get("schedule"), updated.get("schedule"))
+    if (schedule_changed and (updated.get("schedule") or {}).get("kind") != "cron"
+            and "grace_minutes" not in updates):
+        # A catch-up window inherited from a cron schedule cannot apply to the new interval or
+        # one-shot; drop it silently (an explicitly supplied value is still validated/rejected).
+        updated.pop("grace_minutes", None)
+    if schedule_changed or {"timezone", "grace_minutes"}.intersection(updates):
         validate_schedule_knobs(updated.get("schedule") or {}, updated.get("timezone"), updated.get("grace_minutes"))
         jobs_time.prune_inherited_knobs(updated)
     if "jitter_seconds" in updates:
@@ -2145,10 +2182,28 @@ def merge_job_update(job: dict[str, Any], updates: dict[str, Any], *,
         # An explicit schedule/lifecycle rewrite supersedes any occurrence the dispatcher
         # left unclaimed — pause/resume/edit must not resurrect a slot from before the edit.
         updated.pop("pending_slot", None)
+    if effective_job_state(updated) == "paused":
+        if schedule_changed:
+            updated[PAUSED_SCHEDULE_CHANGED] = True
+            if _already_due(updated.get("next_run_at")):
+                # An already-overdue slot belongs to the old schedule: drop it now (a future
+                # stored slot stays for the paused edit card and is recomputed on resume).
+                updated.pop("next_run_at", None)
+                updated.pop("pending_slot", None)
+    else:
+        updated.pop(PAUSED_SCHEDULE_CHANGED, None)
     _fill_missing_next_run(updated)
     if shown_next_run and updated.get("next_run_at") != shown_next_run and effective_job_state(updated) != "paused":
         updated["next_run_at"] = shown_next_run
         updated.pop("pending_slot", None)
+    if repeat_edited and (updated.get("schedule") or {}).get("kind") in {"cron", "interval"}:
+        repeat = updated.get("repeat") or {}
+        times = repeat.get("times")
+        if times is not None and times > 0 and repeat.get("completed", 0) >= times:
+            # Lowering the limit to (or below) the runs already completed exhausts a recurring
+            # job immediately, under the same save: it must never dispatch one more time.
+            _complete_job_record(updated)
+            updated.pop("pending_slot", None)
     _reject_terminal_activation(job, updated, job_id)
     return updated
 
@@ -2202,7 +2257,8 @@ def plan_resume(job: dict[str, Any]) -> dict[str, Any]:
     """
     schedule, next_run_at = job["schedule"], job.get("next_run_at")
     skip_missed = bool(job.get(SKIP_MISSED_ON_RESUME))
-    if skip_missed or schedule.get("kind") not in {"cron", "interval"} or not _already_due(next_run_at):
+    if (skip_missed or job.get(PAUSED_SCHEDULE_CHANGED)
+            or schedule.get("kind") not in {"cron", "interval"} or not _already_due(next_run_at)):
         next_run_at = compute_next_run(schedule, timezone=job.get("timezone"))
     if schedule.get("kind") == "once" and (
             next_run_at is None or (skip_missed and _already_due(next_run_at))):
@@ -3258,7 +3314,7 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     if not manual_run and recurring and fast_forward_missed_recurring(d, grace):
         return False
     if kind == "once":
-        if retire_expired_oneshot(d) or _oneshot_dispatch_limit_reached(job, scan):
+        if not manual_run and (retire_expired_oneshot(d) or _oneshot_dispatch_limit_reached(job, scan)):
             return False
         # Durably claim the one-shot for the DURATION of its run: a second scheduler process on the
         # same HERMES_HOME must not re-dispatch it while in flight, and advancing next_run_at by a

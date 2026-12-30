@@ -834,3 +834,21 @@ class TestScheduleKnobToolSurface:
             action="create", prompt="x", schedule="every 2h", grace_minutes=30))
         assert created["success"] is False
         assert "grace_minutes" in created["error"]
+
+    def test_schedule_transitions_validate_the_merged_grace_policy(self):
+        created = json.loads(cronjob(action="create", prompt="x", schedule="every 2h"))
+        job_id = created["job_id"]
+
+        # interval -> cron: a valid grace supplied in the same edit is accepted.
+        updated = json.loads(cronjob(
+            action="update", job_id=job_id, schedule="0 9 * * *", grace_minutes=20))
+        assert updated["success"] is True, updated
+        job = self._stored()
+        assert job["schedule"]["kind"] == "cron" and job["grace_minutes"] == 20
+
+        # cron -> interval: inherited grace is incompatible and silently cleared.
+        updated = json.loads(cronjob(action="update", job_id=job_id, schedule="every 15m"))
+        assert updated["success"] is True, updated
+        job = self._stored()
+        assert job["schedule"]["kind"] == "interval"
+        assert "grace_minutes" not in job

@@ -204,3 +204,33 @@ def test_quota_hold_on_a_manual_run_delays_a_queued_run_now_without_spending_the
 
     after = get_job(job["id"])
     assert (after["next_run_at"], after["repeat"]) == (slot, {"times": 3, "completed": 0})
+
+
+def test_delayed_manual_run_keeps_a_future_oneshot_slot_and_retries(clock):
+    """A queued run-now scanned three minutes late (past the 120s one-shot grace) must still
+    fire as an extra fire: it must not retire/delete the job or lose its saved future slot."""
+    from cron.jobs import clear_run_claim
+
+    job = create_job("remind me", "in 30m", name="reminder")
+    slot = job["next_run_at"]
+    trigger_job(job["id"])
+    clock["now"] += timedelta(minutes=3)
+
+    assert [d["id"] for d in get_due_jobs()] == [job["id"]]
+    assert get_job(job["id"])["manual_run_restore_at"] == slot
+    # A failed dispatch clears the claim; the next scan must retry the delayed manual run,
+    # still keeping the future reminder intact.
+    assert clear_run_claim(job["id"])
+    assert [d["id"] for d in get_due_jobs()] == [job["id"]]
+    _fire(job["id"])
+
+    after = get_job(job["id"])
+    assert (after["state"], after["next_run_at"]) == ("scheduled", slot)
+    assert after["repeat"] == {"times": 1, "completed": 0}
+    assert "manual_run_restore_at" not in after
+
+    clock["now"] += timedelta(minutes=27, seconds=5)
+    assert [d["id"] for d in get_due_jobs()] == [job["id"]]
+    _fire(job["id"])
+    done = get_job(job["id"])
+    assert (done["state"], done["repeat"]) == ("completed", {"times": 1, "completed": 1})

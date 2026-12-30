@@ -646,6 +646,42 @@ class TestPauseResumeJob:
             assert jid not in {j["id"] for j in get_due_jobs()}
 
 
+    def test_paused_schedule_edit_does_not_resurrect_old_occurrence_on_resume(self, hermes_home, fake_clock):
+        """A schedule edited while paused keeps the stored timestamp for the paused card, but
+        resume must recompute for the NEW schedule instead of firing the obsolete old slot."""
+        hermes_home.set_timezone("UTC")
+        now = fake_clock.freeze(datetime(2026, 9, 16, 17, 0, 0, tzinfo=UTC))
+        job = create_job(prompt="poll", schedule="every 1h", deliver="local")
+        old_slot = job["next_run_at"]
+        pause_job(job["id"], reason="hold")
+        fake_clock.freeze(now + timedelta(minutes=5))
+        paused = update_job(job["id"], {"schedule": "every 10m"})
+        assert paused["schedule"]["kind"] == "interval"
+        assert paused["next_run_at"] == old_slot  # paused-edit card keeps its stored timestamp
+
+        resumed_at = datetime.fromisoformat(old_slot) + timedelta(minutes=30)
+        fake_clock.freeze(resumed_at)
+        resumed = resume_job(job["id"])
+        assert datetime.fromisoformat(resumed["next_run_at"]) > resumed_at
+        assert "paused_schedule_changed" not in resumed
+        assert job["id"] not in {j["id"] for j in get_due_jobs()}
+
+    def test_paused_overdue_interval_edit_clears_the_obsolete_slot(self, hermes_home, fake_clock):
+        hermes_home.set_timezone("UTC")
+        now = fake_clock.freeze(datetime(2026, 9, 16, 17, 0, 0, tzinfo=UTC))
+        job = create_job(prompt="poll", schedule="every 1h", deliver="local")
+        old_slot = datetime.fromisoformat(job["next_run_at"])
+        pause_job(job["id"], reason="hold")
+        later = old_slot + timedelta(minutes=10)
+        fake_clock.freeze(later)
+
+        edited = update_job(job["id"], {"schedule": "every 10m"})
+        assert edited.get("next_run_at") is None
+        assert edited["state"] == "paused"
+        resumed = resume_job(job["id"])
+        assert datetime.fromisoformat(resumed["next_run_at"]) > later
+
+
 class TestResolveJobRef:
     """Name-based job lookup for CLI/tool callers (PR #2627, @buntingszn)."""
 

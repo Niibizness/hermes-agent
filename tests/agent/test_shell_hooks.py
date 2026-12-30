@@ -854,3 +854,24 @@ def test_real_tool_hooks_receive_only_the_owning_workers_identity(tmp_path, monk
             payload = json.loads(capture.read_text())
             assert payload["hook_event_name"] == "post_tool_call"
             assert payload["extra"]["kanban_task_id"] == expected
+
+
+def test_home_relative_hook_command_with_spaces_in_home_spawns(tmp_path, monkeypatch):
+    """A ~-relative script path must tokenize before home expansion: Windows home paths can
+    contain spaces, and expanding first split the executable into bogus argv elements."""
+    home = tmp_path / "home with spaces"
+    hooks_dir = home / ".hermes" / "agent-hooks"
+    hooks_dir.mkdir(parents=True)
+    script = hooks_dir / "notify.py"
+    script.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write('spawned')\n", encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+
+    spec = shell_hooks.ShellHookSpec(
+        event="pre_tool_call", command="~/.hermes/agent-hooks/notify.py")
+    result = shell_hooks.spawn.spawn_hook(spec, "{}")
+
+    assert result["error"] is None, result["error"]
+    assert result["returncode"] == 0, result
+    assert result["stdout"] == "spawned"

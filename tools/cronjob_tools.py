@@ -1064,21 +1064,28 @@ def _update_run_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[str
     if a["timezone"] is not None:
         # '' clears the pin (the job inherits the profile timezone); update_job validates the key.
         updates["timezone"] = _normalize_optional_job_value(a["timezone"]) or ""
+    parsed_schedule = None
+    schedule_changed = False
+    if a["schedule"] is not None:
+        parsed_schedule = parse_schedule(a["schedule"], timezone=_pick(updates, job, "timezone"))
+        schedule_changed = consent.schedule_key(parsed_schedule) != consent.schedule_key(job.get("schedule"))
     if a["grace_minutes"] is not None:
         # '' / null clears the override; 0 is a real value ("never catch up") and passes through.
         updates["grace_minutes"] = (
             None if isinstance(a["grace_minutes"], str) and not a["grace_minutes"].strip()
             else a["grace_minutes"])
         if _pick(updates, job, "grace_minutes") is not None:
-            kind = (_pick(updates, job, "schedule") or {}).get("kind")
+            # Judge a catch-up window against the schedule this update will store: entering cron
+            # from an interval is valid even though the old schedule kind was not cron.
+            effective_schedule = parsed_schedule if schedule_changed else _pick(updates, job, "schedule")
+            kind = (effective_schedule or {}).get("kind")
             if kind != "cron":
                 return "grace_minutes only applies to cron schedules."
     if a["jitter_seconds"] is not None:
         # 0 / '' clears it; update_job validates the value.
         updates["jitter_seconds"] = a["jitter_seconds"]
     if a["schedule"] is not None:
-        parsed_schedule = parse_schedule(a["schedule"], timezone=_pick(updates, job, "timezone"))
-        if consent.schedule_key(parsed_schedule) == consent.schedule_key(job.get("schedule")):
+        if not schedule_changed:
             # A model re-sending the schedule a job already has ("every 1d" for "every 24h") changes nothing,
             # so it must not re-anchor the next run unasked: the stored schedule and run stay.
             return None

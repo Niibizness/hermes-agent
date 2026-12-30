@@ -129,6 +129,10 @@ def retire_expired_oneshot(d: Any) -> bool:
     from cron.dispatch_hold import grace_starts_at
     from cron.jobs_oneshot_diagnostics import write_missed
 
+    if d.job.get("manual_run_at") == d.next_run:
+        # A queued run-now (trigger_job) is an explicit extra fire, not the scheduled occurrence:
+        # its saved future slot must survive a late tick instead of retiring the reminder.
+        return False
     if _elapsed_seconds(d.scan.now, d.next_run_dt) <= ONESHOT_GRACE_SECONDS:
         return False
     # Due while a gateway drain held dispatch: its grace counts from the end of the hold. A claimed

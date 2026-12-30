@@ -232,3 +232,17 @@ class TestRecurringJobStuckInErrorStateIsRecoverable:
         assert claim_job_for_fire(job["id"], return_job=True) is False
         assert advance_next_runs([job["id"]]) == 0
         assert get_due_jobs() == []
+
+
+def test_lowering_recurring_repeat_limit_completes_without_extra_dispatch(tmp_cron_dir):
+    """Lowering repeat to the completed count must complete the recurring job in the same save,
+    so the next due scan cannot dispatch one more run."""
+    job = create_job("digest", "every 1h", name="digest", repeat=5)
+    for _ in range(3):
+        assert mark_job_run(job["id"], success=True)
+
+    updated = update_job(job["id"], {"repeat": 3})
+    assert updated["repeat"] == {"times": 3, "completed": 3}
+    assert (updated["state"], updated["enabled"], updated["next_run_at"]) == ("completed", False, None)
+    assert get_due_jobs() == []
+    assert claim_job_for_fire(job["id"]) is False

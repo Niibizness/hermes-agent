@@ -269,6 +269,22 @@ class TestGraceMinutesOverride:
         assert jobs._compute_grace_seconds(stored["schedule"], stored["grace_minutes"]) == expected
 
 
+    def test_schedule_edits_validate_the_merged_schedule_and_knobs(self, la_profile, cron_store):
+        cron_store.set(datetime(2026, 10, 22, 12, 0, tzinfo=LA))
+        job = jobs.create_job(prompt="p", schedule="0 9 * * *", model="fixture",
+                              deliver="local", grace_minutes=0)
+
+        interval = jobs.update_job(job["id"], {"schedule": "every 15m"})
+        assert interval["schedule"]["kind"] == "interval"
+        assert "grace_minutes" not in interval
+
+        cron = jobs.update_job(job["id"], {"schedule": "0 9 * * *", "grace_minutes": 30})
+        assert cron["schedule"]["kind"] == "cron" and cron["grace_minutes"] == 30
+
+        with pytest.raises(ValueError, match="grace_minutes only applies to cron"):
+            jobs.update_job(job["id"], {"schedule": "every 5m", "grace_minutes": 10})
+
+
 class TestSlotMovesFollowThePin:
     def test_manual_run_settle_recomputes_in_the_job_zone(self, la_profile, cron_store):
         """A finished extra fire whose slot passed takes the next natural occurrence: in the
