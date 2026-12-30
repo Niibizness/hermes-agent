@@ -89,7 +89,7 @@ def _fail_zip_member(monkeypatch, member: str) -> None:
 
 
 def test_failed_manual_backup_does_not_replace_existing_archive(tmp_path, monkeypatch):
-    home, private = _make_home(tmp_path)
+    home, _private = _make_home(tmp_path)
     # Keep the traversal clean here: this test isolates an entry read failure.
     (home / "broken.txt").write_text("cannot read\n")
     _point_home(monkeypatch, tmp_path, home)
@@ -111,7 +111,7 @@ def test_failed_manual_backup_does_not_replace_existing_archive(tmp_path, monkey
 
 
 def test_failed_manual_backup_at_new_destination_publishes_incomplete_archive(tmp_path, monkeypatch):
-    home, private = _make_home(tmp_path)
+    home, _private = _make_home(tmp_path)
     (home / "broken.txt").write_text("cannot read\n")
     _point_home(monkeypatch, tmp_path, home)
     _fail_zip_member(monkeypatch, "broken.txt")

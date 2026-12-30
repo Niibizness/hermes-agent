@@ -10,6 +10,7 @@ We mock the telegram module at import time to avoid collection errors.
 
 import asyncio
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -438,8 +439,7 @@ class TestImageDocuments:
         assert event.message_type == MessageType.DOCUMENT
         assert len(event.media_urls) == 1 and event.media_urls[0].endswith(".svg")
         assert event.media_types == ["image/svg+xml"]
-        with open(event.media_urls[0], "rb") as cached:
-            assert cached.read() == payload
+        assert Path(event.media_urls[0]).read_bytes() == payload
         assert "could not be read" not in (event.text or "")
         assert "could not be cached" not in (event.text or "")
 
