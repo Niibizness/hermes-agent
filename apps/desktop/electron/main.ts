@@ -235,6 +235,7 @@ import type { RosterProfileMetadata } from './connection-registry-profile-metada
 import { forgetRemovedGlobalRoute, registerGlobalRoute, removeSavedConnection } from './connection-registry-remove'
 import { buildRemoteBlock } from './connection-remote-block'
 import { dialUrlRoute, followEditedGateway, saveGatewayEdit } from './connection-route-follow'
+import { withRouteOwner } from './connection-route-identity'
 import { liveWindowState, overlayWindowState } from './connection-window-state'
 import { describeCrashReason, installCrashForensics } from './crash-forensics'
 import { createCrashRecoveryTracker, fileRunStateStore } from './crash-recovery-notice'
@@ -495,7 +496,9 @@ import { onPreviewWatchOwnerDestroyed, sendPreviewFileChangedToOwner } from './p
 import { previewGuestInputAction } from './preview-guest-escape'
 import { registerPreviewGuestIpc } from './preview-guest-ipc'
 import { commandFocusedGuest } from './preview-guest-offscreen'
+import { focusedAppWindow, installPreviewGuestPopups } from './preview-guest-popups'
 import { applyPreviewGuestAttachPrefs } from './preview-guest-throttle'
+import { installPreviewPageZoom, reassertPageZooms } from './preview-page-zoom'
 import { PreviewReachRegistry } from './preview-reach'
 import { registerPreviewSignins, runSigninExport } from './preview-signins'
 import { previewHttpUrlTarget } from './preview-url-target'
@@ -523,7 +526,7 @@ import {
   applyRemoteProfileSessionOutcomes,
   buildSidebarSessionSliceParams,
   composeUnifiedSessionResponse,
-  fetchPrimaryProfileSessions,
+  fetchOwnedPrimarySessions,
   fetchProfileRemoteSessionList,
   findRemoteOwnerProfileForSession,
   hasPinnedRegistrySessionSource,
@@ -536,7 +539,7 @@ import {
   remoteProfileQueryScope,
   settleRemoteProfileSessions,
   shouldIncludeLocalRegistrySessionSource,
-  tagPrimaryAggregateRows,
+  tagAppWideResponse,
   tagRegistrySessionResponse,
   uncoveredRegistryConnections,
   withUncoveredConnections
@@ -744,7 +747,7 @@ import { startUpdateRelaunchWaiter } from './updater/relaunch-waiter'
 import { localUpdateAllRow, runningWorkRefusal } from './updater/running-work'
 import { preflightStateDb } from './updater/state-db-preflight'
 import { filenameFromUrl } from './url-filename'
-import { registerUserDeviceIpc } from './user-device/ipc'
+import { dialedRoute, dialedSource, registerUserDeviceIpc } from './user-device/ipc'
 import { isExternalVenvHolder, isHermesOwnedVenvDaemon } from './venv-holder-select'
 import { createWakeIndicatorWindowController } from './wake-indicator-window'
 import { dirWatchSnapshot, fileWatchSnapshot, guardedWatch } from './watch-storm-breaker'
@@ -3343,7 +3346,7 @@ async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
       return storeMod.createStoreStrategy({
         python: payload.storePython, module: 'hermes_cli.windows_store_update',
         pythonPath: payloadPythonPath(payload), env: process.env, channel: resolveUpdaterChannelFromStamp(),
-        windowHandle: () => (BrowserWindow.getFocusedWindow() ?? mainWindow)?.getNativeWindowHandle() ?? null,
+        windowHandle: () => (focusedAppWindow() ?? mainWindow)?.getNativeWindowHandle() ?? null,
         appVersion: app.getVersion(), teardown: handoff.teardown, restore: handoff.restore,
         confirmTeardown: confirmTeardownGatedUnsavedEdits,
         emitProgress: emitUpdateProgress, quit: () => app.quit(),
@@ -4123,7 +4126,7 @@ async function releaseBackendLock(updateRoot: string, tag: string): Promise<{ un
 const unsavedEditsWindow = () => revealUnsavedWindow(BrowserWindow.getAllWindows(), activeWorkByWebContents)
 
 const declinedRestartForUnsavedEdits = (action: UnsavedEditsAction = 'update') =>
-  confirmUpdateDiscardsUnsaved(activeWorkByWebContents.values(), BrowserWindow.getFocusedWindow() ?? unsavedEditsWindow(), dialog, action)
+  confirmUpdateDiscardsUnsaved(activeWorkByWebContents.values(), focusedAppWindow() ?? unsavedEditsWindow(), dialog, action)
 
 /**
  * Re-check dirty drafts at the last reversible instant, before a packaged
@@ -6063,9 +6066,11 @@ import {
   DEFAULT_ZOOM_LEVEL,
   installZoomReassertOnNavigation,
   installZoomReassertOnWindowEvents,
+  installZoomShortcuts,
   percentToZoomLevel,
   ZOOM_STEP,
   ZOOM_STORAGE_KEY,
+  type ZoomAction,
   zoomLevelToPercent,
   zoomWiringForWindowKind
 } from './zoom'
@@ -6142,45 +6147,15 @@ function restorePersistedZoomLevel(window) {
 }
 
 function syncZoomChrome(window) {
+  reassertPageZooms()
   sendWindowStateChanged(undefined, window)
 }
 
-function installZoomShortcuts(window) {
-  // Override Ctrl/Cmd + +/-/0 with half Chromium's default zoom step (ZOOM_STEP
-  // is 0.1 vs Chromium's 0.2). The menu items handle this on macOS (where the
-  // menu is always present), but on Linux/Windows the menu is null and
-  // Chromium's default handler would use the full 0.2 step, so we intercept
-  // here for consistency. Ctrl/Cmd+0 resets to DEFAULT_ZOOM_LEVEL, not Chromium 0.
-  window.webContents.on('before-input-event', (event, input) => {
-    const action = windowAcceleratorAction(input, IS_MAC)
-
-    if (action === 'zoom-reset') {
-      event.preventDefault()
-      setAndPersistZoomLevel(window, DEFAULT_ZOOM_LEVEL)
-    } else if (action === 'zoom-in') {
-      // Zoom-in must accept the shift modifier: on US layouts Plus is
-      // physically Shift+=, so Cmd+Plus arrives as Cmd+Shift+'+' (or '='
-      // depending on platform). The old blanket shift guard silently
-      // dropped keyboard zoom-in on macOS (#43517).
-      event.preventDefault()
-      setAndPersistZoomLevel(window, window.webContents.getZoomLevel() + ZOOM_STEP)
-    } else if (action === 'zoom-out') {
-      event.preventDefault()
-      setAndPersistZoomLevel(window, window.webContents.getZoomLevel() - ZOOM_STEP)
-    }
-  })
-
-  // Ctrl/Cmd + mouse wheel — the standard desktop/browser zoom gesture
-  // (#40295). Chromium surfaces it as the main-process 'zoom-changed' event
-  // (wheel events are DOM-side, so before-input-event never sees them).
-  // Route through the same persist+notify funnel as the keyboard shortcuts
-  // so wheel zoom survives restarts and the settings Scale control stays in
-  // sync, and use the same half step for consistency.
-  window.webContents.on('zoom-changed', (event, zoomDirection) => {
-    event.preventDefault()
-    const delta = zoomDirection === 'in' ? ZOOM_STEP : -ZOOM_STEP
-    setAndPersistZoomLevel(window, window.webContents.getZoomLevel() + delta)
-  })
+// Chords and wheel step by ZOOM_STEP, half Chromium's own; reset goes to
+// DEFAULT_ZOOM_LEVEL. Same persist+notify funnel as the menu and Settings.
+function changeWindowZoom(window: BrowserWindow, action: ZoomAction) {
+  const step = action === 'zoom-in' ? ZOOM_STEP : -ZOOM_STEP
+  setAndPersistZoomLevel(window, action === 'zoom-reset' ? DEFAULT_ZOOM_LEVEL : window.webContents.getZoomLevel() + step)
 }
 
 /**
@@ -8851,7 +8826,7 @@ async function resolveRemoteBackend(
       }
     )
 
-    return { ...connection, connectionId: source.id }
+    return { ...connection, ...dialedSource(source) }
   }
 
   const config = readDesktopConnectionConfig()
@@ -8906,7 +8881,7 @@ async function resolveRemoteBackend(
     Object.assign(connection, { launcher: route.launcher, remoteProfile: route.remoteProfile })
   }
 
-  return route.connectionId ? { ...connection, connectionId: route.connectionId } : connection
+  return dialedRoute(registry, route, withRouteOwner(connection, registry, route, { headers: decryptRemoteHeaders, token: decryptDesktopSecret }))
 }
 
 // A remote profile's sessions live on its remote host's state.db, not on a local
@@ -9504,7 +9479,7 @@ async function ensureRegistryBackend(
     return {
       ...primary,
       profile: profileKey,
-      connectionId: id
+      ...dialedSource(source)
     }
   }
 
@@ -9645,8 +9620,8 @@ async function connectRegistryBackend(
 
     return {
       ...connection,
+      ...dialedSource(source),
       profile: profileKey,
-      connectionId: source.id,
       // The remote process runs as this profile; the desktop-side profile key
       // is only the routing label. hermes:api uses it to translate explicit
       // self-profile query filters into the backend's namespace.
@@ -9681,8 +9656,8 @@ async function connectRegistryBackend(
 
   return {
     ...connection,
+    ...dialedSource(source),
     profile: profileKey,
-    connectionId: source.id,
     // One host, many profiles: REST paths must carry ?profile= (same contract
     // as the global-remote shared-primary route).
     sharedRemote: true,
@@ -10839,13 +10814,16 @@ function wireCommonWindowHandlers(win, { zoom = true }: { zoom?: boolean } = {})
   if (zoom) {
     // Lock trackpad visual pinch-zoom (unobserved by webContents zoom-changed) so traffic lights never collide.
     void win.webContents.setVisualZoomLevelLimits?.(1, 1).catch(() => undefined)
-    installZoomShortcuts(win)
+    installZoomShortcuts(win.webContents, IS_MAC, action => changeWindowZoom(win, action))
     // (Chromium can drop webContents zoom after these window transitions), on
     // EVERY full load — not once, since crash recovery reloads and would
     // outlive a spent `once` listener (#46429) — and after in-page navigation,
     // where Chromium applies the target hash route's own per-URL zoom record
     // (see installZoomReassertOnNavigation; #48658, #38854, #79863).
-    const reassertZoom = () => restorePersistedZoomLevel(win)
+    const reassertZoom = () => {
+      restorePersistedZoomLevel(win)
+      reassertPageZooms()
+    }
 
     installZoomReassertOnWindowEvents(win, reassertZoom)
     installZoomReassertOnNavigation(win.webContents, reassertZoom)
@@ -10927,13 +10905,8 @@ function installPreviewGuestEscapeHatch() {
  * partition, so the partition is the ownership key: any future webview that does not opt into that partition
  * gets no preload at all, not even one it names itself; web security stays on for every guest.
  *
- * The preload (preview-guest-preload-entry.ts) never opens anything itself.
- * It forwards a clicked `_blank` anchor to the host renderer via
- * `sendToHost`, and the pane admits the scheme and routes the URL through the
- * audited `hermes:openExternal` channel. Popup requests themselves stay
- * denied-by-omission: the webview has no `allowpopups`, and the
- * `setWindowOpenHandler` contract (GHSA-9f4c-93c8-jc8g) stays side-effect
- * free.
+ * What a guest page may open (tabs, sign-in popups) and the click that has to be behind it live in
+ * preview-guest-popups.ts (GHSA-9f4c-93c8-jc8g).
  */
 function installPreviewGuestPreload() {
   app.on('web-contents-created', (_event, contents) => {
@@ -10946,6 +10919,9 @@ function installPreviewGuestPreload() {
         installPreviewFileScope(session.fromPartition(p))
       )
     })
+    contents.on('did-attach-webview', (_attachEvent, guest) =>
+      installPreviewGuestPopups(guest, contents, { log: rememberLog, openExternal: openExternalUrl })
+    )
   })
 }
 
@@ -11190,7 +11166,7 @@ const instanceWindows = new Set<any>()
 // exactly on top of its source. Falls back to the persisted primary geometry
 // when there's no live source window (e.g. all windows closed on macOS). The
 // pure cascade math lives in session-windows.ts (instanceWindowBounds).
-function nextInstanceBounds(source: BrowserWindow | null = BrowserWindow.getFocusedWindow() || mainWindow) {
+function nextInstanceBounds(source: BrowserWindow | null = focusedAppWindow() || mainWindow) {
   const displays = screen.getAllDisplays()
 
   const fallback = computeWindowOptions(
@@ -11210,7 +11186,7 @@ function nextInstanceBounds(source: BrowserWindow | null = BrowserWindow.getFocu
 // joins the requested pooled backend through its own connection/profile route.
 function createInstanceWindow(
   options?: DesktopProfileRoute,
-  source: BrowserWindow | null = BrowserWindow.getFocusedWindow() || mainWindow
+  source: BrowserWindow | null = focusedAppWindow() || mainWindow
 ) {
   const route = resolveDesktopWindowLaunch(
     options,
@@ -14431,11 +14407,11 @@ async function fetchProfilesSessionSlice(searchParams, remoteProfiles, registryS
   const requested = (searchParams.get('profile') || 'all').trim() || 'all'
 
   if (requested !== 'all') {
+    const aggregate = globalRemoteSessions.fetchOptions()
+
     const data = profileHasRemoteOverride(requested)
       ? await remoteSessionList(requested, searchParams)
-      : await fetchPrimaryProfileSessions(searchParams, fetchJsonForProfile, {
-          aggregate: globalRemoteSessions.fetchOptions()
-        })
+      : (await fetchOwnedPrimarySessions(searchParams, fetchJsonForProfile, { aggregate }, pinnedConnectionId)).data
 
     // The batched sidebar's Load more reads this profile's own flag; a slice read
     // straight from /api/profiles/sessions carries only totals (HADESK-1174).
@@ -14456,14 +14432,12 @@ async function mergeRemoteProfileSessions(searchParams, remoteProfiles, registry
   const offset = Math.max(0, Number(searchParams.get('offset')) || 0)
   const order = searchParams.get('order') === 'created' ? 'started_at' : 'last_active'
 
-  const base = (await fetchPrimaryProfileSessions(searchParams, fetchJsonForProfile, {
-    prefixForMerge: true,
-    aggregate: globalRemoteSessions.fetchOptions()
-  })) as any
+  const aggregate = globalRemoteSessions.fetchOptions()
 
   // The gateway the primary aggregate read. A URL/cloud registry primary is served by the primary backend
   // (reuseMatchingPrimaryRemoteBackend), never as a pooled registry source: answered here unless the read failed.
-  const primaryOwner = pinned ? await tagPrimaryAggregateRows(base, globalRemoteSessions.aggregateBackend, pinned) : null
+  const { data, owner: primaryOwner } = await fetchOwnedPrimarySessions(searchParams, fetchJsonForProfile, { prefixForMerge: true, aggregate }, pinned)
+  const base = data as any
 
   // Over-fetch each remote from offset 0 (limit+offset rows) so the merged window
   // is correct for this page — mirrors the primary's per-profile over-fetch.
@@ -14760,7 +14734,7 @@ async function forwardHermesApiRequest(request, registryConnectionId) {
     await profileRename?.complete()
   }
 
-  return response
+  return tagAppWideResponse(request, connection, response, () => readDesktopConnectionsRegistry().connections)
 }
 
 ipcMain.handle('hermes:api', withCloudSignInSentinel(async (_event, request) => {
@@ -15288,7 +15262,7 @@ ipcMain.on('hermes:translucency:support', event => {
 ipcMain.on('hermes:feature-flags', (event: IpcMainEvent): void => {
   const isMainSender = !mainWindow || mainWindow.isDestroyed() || event.sender.id === mainWindow.webContents.id
   const isRemote = Boolean(windowConnectionRoutes.get(event.sender.id) || primaryBackendIsRemote())
-  const remoteLaunch = !isMainSender || windowConnectionRoutes.get(event.sender.id) || !primaryBackendIsRemote() ? null : resolveRemoteLaunchTarget({ profile: primaryProfileKey(), config: readDesktopConnectionConfig(), registry: readAvailableConnections(), env: { token: process.env.HERMES_DESKTOP_REMOTE_TOKEN, url: process.env.HERMES_DESKTOP_REMOTE_URL }, normalizeBaseUrl: normalizeRemoteBaseUrl, loadNativeTokens: _loadNativeTokens, decryptSecret: decryptDesktopSecret })
+  const remoteLaunch = !isMainSender || windowConnectionRoutes.get(event.sender.id) || !primaryBackendIsRemote() ? null : resolveRemoteLaunchTarget({ profile: primaryProfileKey(), config: readDesktopConnectionConfig(), registry: readAvailableConnections(), env: { token: process.env.HERMES_DESKTOP_REMOTE_TOKEN, url: process.env.HERMES_DESKTOP_REMOTE_URL }, normalizeBaseUrl: normalizeRemoteBaseUrl, loadNativeTokens: _loadNativeTokens, decryptHeaders: decryptRemoteHeaders, decryptSecret: decryptDesktopSecret })
   event.returnValue = resolveLaunchFacts({ argv: process.argv, canary: resolveUpdaterChannelFromStamp() === 'canary', localProfile: isRemote ? null : profileBeforeConnect({ hermesHome: HERMES_HOME, profile: readActiveDesktopProfile() }, primaryProfileKey()), packaged: app.isPackaged, remoteLaunch })
 })
 
@@ -16506,6 +16480,7 @@ app.whenReady().then(async () => {
 
   installPreviewGuestEscapeHatch()
   installPreviewGuestPreload()
+  installPreviewPageZoom()
 
   ensureWslWindowsFonts()
   configureSpellChecker()
@@ -16700,7 +16675,7 @@ function heldQuitForActiveWork(event: Electron.Event): boolean {
 
   // A hidden aux window must never parent the quit prompt: the dialog would
   // be invisible and the held quit unanswerable (#116376 §E).
-  const parent = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows().find(window => window.isVisible()) ?? unsavedEditsWindow()
+  const parent = focusedAppWindow() ?? BrowserWindow.getAllWindows().find(window => window.isVisible()) ?? unsavedEditsWindow()
 
   if (!prompt || !parent || parent.isDestroyed()) {
     return false
