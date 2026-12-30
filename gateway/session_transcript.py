@@ -10,8 +10,8 @@ import logging
 import threading
 import time
 from collections import deque
-from agent.turn_context import extract_api_content_sidecar
 from gateway.session_routing_state import SessionStoreHost
+from session_rules.api_content import extract_api_content_sidecar
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 if TYPE_CHECKING:
