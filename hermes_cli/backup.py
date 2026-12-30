@@ -335,15 +335,27 @@ def _should_exclude(rel_path: Path) -> bool:
     return name in _EXCLUDED_NAMES or name.startswith(_EXCLUDED_PREFIXES) or name.endswith(_EXCLUDED_SUFFIXES)
 
 
-def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional[set] = None):
+def _iter_backup_files(
+    hermes_root: Path, out_path: Path, skipped_dirs: Optional[set] = None,
+    walk_errors: Optional[list[str]] = None,
+):
     """Yield ``(abs_path, rel_path)`` for every file a full backup should hold.
 
     The one owner of the walk policy (directory pruning so os.walk never descends a multi-GB
     excluded tree, the root-only ``hermes-agent`` carve-out, root runtime trees, per-file rules),
-    shared by ``hermes backup`` and the pre-update path so they can never drift.
+    shared by ``hermes backup`` and the pre-update path so they can never drift. A directory
+    enumeration failure is never silently ignored: it is appended to *walk_errors* when the
+    caller supplies one, otherwise it propagates to fail the walk.
     """
     sweep_backup_folders(hermes_root, out_path.parent, _PRE_UPDATE_BACKUPS_DIR)
-    for dirpath, dirnames, filenames in os.walk(hermes_root, followlinks=False):
+
+    def _on_walk_error(exc: OSError) -> None:
+        message = f"{getattr(exc, 'filename', None) or hermes_root}: {exc}"
+        if walk_errors is None:
+            raise exc
+        walk_errors.append(message)
+
+    for dirpath, dirnames, filenames in os.walk(hermes_root, followlinks=False, onerror=_on_walk_error):
         rel_dir = Path(dirpath).relative_to(hermes_root)
         is_root = rel_dir == Path(".")
         kept = [
@@ -438,6 +450,8 @@ def _print_capped(header: str, lines: list[str], indent: str) -> None:
 # --- Backup ---
 
 _RUN_BACKUP_PREFIX = "hermes-backup-"
+# The generated automatic-backup filename form: ``hermes-backup-YYYY-MM-DD-HHMMSS.zip``.
+_RUN_BACKUP_TIMESTAMP_RE = re.compile(rf"{re.escape(_RUN_BACKUP_PREFIX)}\d{{4}}-\d{{2}}-\d{{2}}-\d{{6}}\.zip")
 
 
 def _resolve_backup_output_path(output: Optional[str]) -> Path:
@@ -513,10 +527,16 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     logger.info("backup phase=scan status=started")
     print(f"Scanning {display_hermes_home()} ...")
     skipped_dirs: set = set()
-    files_to_add: list[tuple[Path, Path]] = list(_iter_backup_files(hermes_root, out_path, skipped_dirs))
+    walk_errors: list[str] = []
+    files_to_add: list[tuple[Path, Path]] = list(
+        _iter_backup_files(hermes_root, out_path, skipped_dirs, walk_errors))
     external_to_add, skipped_external = _collect_external_entries()
     if not files_to_add and not external_to_add:
         logger.info("backup phase=scan status=empty duration_ms=%.1f", (time.monotonic() - scan_started) * 1000)
+        if walk_errors:
+            _print_capped(f"Error: backup could not scan every directory ({len(walk_errors)} error(s)):",
+                          walk_errors, "  ")
+            return False
         print("No files to back up.")
         return True
 
@@ -525,14 +545,31 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
                 (time.monotonic() - scan_started) * 1000, file_count)
     logger.info("backup phase=archive status=started files=%d", file_count)
     print(f"Backing up {file_count} files ...")
-    errors = []
+    errors: list[str] = list(walk_errors)
     t0 = time.monotonic()
 
     def _progress(i: int) -> None:
         print(f"  {i}/{file_count} files ...")
         logger.info("backup phase=archive status=progress completed=%d total=%d", i, file_count)
 
-    with _atomic_output_path(out_path) as archive_path, zipfile.ZipFile(
+    salvage_path = out_path.with_name(out_path.stem + _INCOMPLETE_ZIP_SUFFIX)
+    published: Optional[Path] = None
+
+    def _publish_path() -> Optional[Path]:
+        # Same publication rule as the automatic writer: never replace an existing complete
+        # archive with an incomplete run. When the destination is free, keep the old manual
+        # behavior of publishing the incomplete archive at the requested path.
+        nonlocal published
+        if not errors:
+            published = out_path
+        elif out_path.exists():
+            if len(errors) < file_count + len(walk_errors):
+                published = salvage_path
+        else:
+            published = out_path
+        return published
+
+    with _atomic_output_path(out_path, _publish_path) as archive_path, zipfile.ZipFile(
             archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         jobs_files = routine_stores(files_to_add) if getattr(args, "routines_paused", False) else []
         total_bytes = _write_zip_entries(
@@ -549,14 +586,17 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
             except (PermissionError, OSError, ValueError) as exc:
                 errors.append(f"{arcname}: {exc}")
     elapsed = time.monotonic() - t0
-    zip_size = out_path.stat().st_size
+    display_path = published if published is not None else out_path
+    zip_size = published.stat().st_size if published is not None else 0
     logger.info("backup phase=archive status=complete duration_ms=%.1f files=%d errors=%d bytes=%d",
                 elapsed * 1000, file_count, len(errors), zip_size)
-    print(f"\nBackup {'incomplete' if errors else 'complete'}: {out_path}\n"
+    print(f"\nBackup {'incomplete' if errors else 'complete'}: {display_path}\n"
           f"  Files:       {file_count}\n"
           f"  Original:    {_format_size(total_bytes)}\n"
           f"  Compressed:  {_format_size(zip_size)}\n"
           f"  Time:        {elapsed:.1f}s")
+    if published is None:
+        print(f"\n  Existing archive kept at {out_path}; no incomplete archive was written.")
     if external_to_add:
         print(f"\n  Included {len(external_to_add)} memory-provider file(s) stored outside {display_hermes_home()}.")
     if skipped_external:
@@ -571,10 +611,14 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     else:
         print(f"\nRestore with: hermes import {out_path.name}")
     # Prune only after a complete archive: a timer hitting the same unreadable file every run must
-    # not rotate the last good backups out in favour of incomplete ones.
+    # not rotate the last good backups out in favour of incomplete ones. Retention is limited to
+    # the generated timestamp filename, so a custom output archive that merely shares the prefix
+    # can never be pruned, and the current output is always preserved.
     keep = getattr(args, "keep", 0)  # 0 / absent: never prune (non-CLI callers)
     if keep and not errors and out_path.name.startswith(_RUN_BACKUP_PREFIX):
-        pruned = _prune_prefixed_zips(out_path.parent, _RUN_BACKUP_PREFIX, keep, "backup")
+        pruned = _prune_prefixed_zips(
+            out_path.parent, _RUN_BACKUP_PREFIX, keep, "backup",
+            name_matches=_RUN_BACKUP_TIMESTAMP_RE.fullmatch, preserve=out_path)
         if pruned:
             print(f"  Pruned {pruned} older {_RUN_BACKUP_PREFIX}*.zip (keeping {keep}).")
     if getattr(args, "routines_paused", False):  # last, so a status tail of the action carries it
@@ -1052,14 +1096,28 @@ _PRE_MIGRATION_DEFAULT_KEEP = 5
 _INCOMPLETE_ZIP_SUFFIX = ".incomplete.zip"
 
 
-def _prune_prefixed_zips(backup_dir: Path, prefix: str, keep: int, what: str) -> int:
+def _prune_prefixed_zips(
+    backup_dir: Path, prefix: str, keep: int, what: str, *,
+    name_matches: Optional[Callable[[str], bool]] = None,
+    preserve: Optional[Path] = None,
+) -> int:
     """Remove oldest ``<prefix>*.zip`` in *backup_dir* beyond *keep*; return count deleted.
 
     Only prefix-matched files are touched, so hand-made zips or other backup kinds survive.
+    ``name_matches`` further narrows which same-prefix names count as retention candidates;
+    ``preserve`` is never deleted and counts toward *keep* when it is a candidate.
     """
-    backups = _newest_first(backup_dir, lambda p: p.is_file() and p.name.startswith(prefix)
-                            and p.suffix.lower() == ".zip"
-                            and not p.name.lower().endswith(_INCOMPLETE_ZIP_SUFFIX))
+    def _is_candidate(p: Path) -> bool:
+        return (p.is_file() and p.name.startswith(prefix) and p.suffix.lower() == ".zip"
+                and not p.name.lower().endswith(_INCOMPLETE_ZIP_SUFFIX)
+                and (name_matches is None or name_matches(p.name)))
+
+    backups = _newest_first(backup_dir, _is_candidate)
+    if preserve is not None:
+        preserved = next((p for p in backups if p.name == preserve.name), None)
+        if preserved is not None:
+            backups = [p for p in backups if p != preserved]
+            keep = max(keep - 1, 0)
     return _prune_oldest(backups, keep, Path.unlink, what)
 
 
@@ -1926,8 +1984,9 @@ def _write_full_zip_backup(out_path: Path, hermes_root: Path, extra: list[tuple[
 def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list[tuple[Path, Path]]) -> Optional[Path]:
     scan_started = time.monotonic()
     logger.info("automatic backup phase=scan status=started")
+    walk_errors: list[str] = []
     try:
-        files_to_add = list(_iter_backup_files(hermes_root, out_path)) + extra
+        files_to_add = list(_iter_backup_files(hermes_root, out_path, walk_errors=walk_errors)) + extra
     except OSError as exc:
         logger.warning("Full-zip backup: walk failed: %s", exc)
         return None
@@ -1940,7 +1999,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
         logger.warning("Full-zip backup aborted: SQLite snapshot failed for %s", rel_path)
         raise _SQLiteSnapshotError(str(rel_path))
 
-    errors: list[str] = []
+    errors: list[str] = list(walk_errors)
 
     def _capped_errors() -> str:
         # Cap the logged list: a broken tree can fail thousands of entries in one run.
@@ -1960,7 +2019,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
         nonlocal published
         if not errors:
             published = out_path
-        elif len(errors) < len(files_to_add):
+        elif len(errors) < len(files_to_add) + len(walk_errors):
             published = salvage_path
         return published
 

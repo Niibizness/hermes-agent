@@ -41,6 +41,32 @@ def test_run_backup_prunes_older_default_named_zips_but_not_others(tmp_path, mon
     assert (tmp_path / "my-archive.zip").exists()
 
 
+def test_retention_does_not_delete_custom_prefix_sharing_output(tmp_path, monkeypatch):
+    """A custom -o name starting with hermes-backup- must survive retention pruning."""
+    import zipfile
+    from argparse import Namespace
+    from hermes_cli import backup as backup_mod
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (home / "config.yaml").write_text("model: x\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    older = tmp_path / "hermes-backup-2026-01-01-000000.zip"
+    newer = tmp_path / "hermes-backup-2026-01-02-000000.zip"
+    older.write_bytes(b"old")
+    newer.write_bytes(b"new")
+    out_zip = tmp_path / "hermes-backup-0.zip"
+
+    assert backup_mod.run_backup(Namespace(output=str(out_zip), keep=1)) is True
+
+    assert out_zip.exists(), "retention must not delete the archive just created"
+    assert newer.exists(), "timestamped retention keeps the newest generated archive"
+    assert not older.exists(), "timestamped retention still prunes older generated archives"
+    with zipfile.ZipFile(out_zip) as zf:
+        assert "config.yaml" in zf.namelist()
+
+
 @pytest.fixture
 def hermes_home(tmp_path):
     from persistence_assembly import close_stores_under

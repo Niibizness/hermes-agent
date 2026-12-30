@@ -420,6 +420,47 @@ class TestImageDocuments:
         assert event.media_urls == []
         assert "could not be read as an image" in (event.text or "")
 
+    @pytest.mark.asyncio
+    async def test_svg_document_is_cached_as_ordinary_document(self, adapter):
+        """image/svg+xml is valid Telegram document upload, not a raster image."""
+        payload = (
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">'
+            b'<rect width="10" height="10" fill="red"/></svg>'
+        )
+        doc = _make_document(file_name="diagram.svg", mime_type="image/svg+xml",
+                             file_size=len(payload), file_obj=_make_file_obj(payload))
+        msg = _make_message(document=doc)
+
+        await adapter._handle_media_message(_make_update(msg), MagicMock())
+
+        adapter.handle_message.assert_awaited_once()
+        event = adapter.handle_message.await_args.args[0]
+        assert event.message_type == MessageType.DOCUMENT
+        assert len(event.media_urls) == 1 and event.media_urls[0].endswith(".svg")
+        assert event.media_types == ["image/svg+xml"]
+        with open(event.media_urls[0], "rb") as cached:
+            assert cached.read() == payload
+        assert "could not be read" not in (event.text or "")
+        assert "could not be cached" not in (event.text or "")
+
+    @pytest.mark.asyncio
+    async def test_png_document_still_uses_image_cache(self, adapter):
+        """Supported raster image documents keep taking the PHOTO path."""
+        payload = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+        doc = _make_document(file_name="shot.png", mime_type="image/png",
+                             file_size=len(payload), file_obj=_make_file_obj(payload))
+        msg = _make_message(document=doc)
+
+        await adapter._handle_media_message(_make_update(msg), MagicMock())
+        await async_wait_until(lambda: adapter.handle_message.await_count, timeout=5)
+
+        adapter.handle_message.assert_awaited_once()
+        event = adapter.handle_message.await_args.args[0]
+        assert event.message_type == MessageType.PHOTO
+        assert len(event.media_urls) == 1 and event.media_urls[0].endswith(".png")
+        assert event.media_types == ["image/png"]
+        assert "could not be read" not in (event.text or "")
+
 
 class TestMediaGroups:
     @pytest.mark.asyncio

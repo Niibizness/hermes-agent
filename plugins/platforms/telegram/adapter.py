@@ -6126,6 +6126,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             original_filename = doc.file_name or ""
             ext = os.path.splitext(original_filename)[1].lower() if original_filename else ""
             doc_mime = (doc.mime_type or "").lower()  # some clients send "IMAGE/PNG"
+            doc_mime_base = doc_mime.split(";", 1)[0].strip()
             if not ext and doc_mime:
                 ext = _TELEGRAM_IMAGE_MIME_TO_EXT.get(doc_mime, "")
                 if not ext:
@@ -6136,8 +6137,12 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 logger.info("[Telegram] Document too large: %s bytes", doc.file_size)
                 return self._note_instead_of_media(
                     event, f"Document '{display}' is too large or its size could not be verified. Maximum: {self._max_doc_bytes // (1024 * 1024)} MB.")
-            # Screenshots/photos sent as documents take the image cache + batching path.
-            if is_image_document(doc) or ext in _TELEGRAM_IMAGE_EXTENSIONS:
+            # Screenshots/photos sent as documents take the image cache + batching path. Only
+            # supported raster formats qualify: image/svg+xml and other image/* MIME types that
+            # cannot pass raster validation are ordinary document uploads, cached below as files.
+            is_raster_image = is_image_document(doc) and (
+                ext in _TELEGRAM_IMAGE_EXTENSIONS or doc_mime_base in _TELEGRAM_IMAGE_MIME_TO_EXT)
+            if is_raster_image:
                 _, image_bytes = await fetch_telegram_file(doc, "image document", local_root(self))
                 image_ext = ext if ext in _TELEGRAM_IMAGE_EXTENSIONS else _TELEGRAM_IMAGE_MIME_TO_EXT.get(doc_mime, ".jpg")
                 try:
@@ -6170,11 +6175,16 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             # application/octet-stream. Image documents already returned above.
             _, raw_bytes = await fetch_telegram_file(doc, "document", local_root(self))
             from gateway.platforms.base import cache_media_bytes_async
-            cached = await cache_media_bytes_async(raw_bytes, filename=original_filename or f"document{ext or '.bin'}", mime_type=doc_mime)
+            # Unsupported image/* formats (SVG, etc.) must not re-enter cache_media_bytes' image
+            # classification: it only accepts raster payloads and returns None for SVG XML.
+            unsupported_image_mime = doc_mime.startswith("image/") and not is_raster_image
+            cached = await cache_media_bytes_async(
+                raw_bytes, filename=original_filename or f"document{ext or '.bin'}",
+                mime_type="" if unsupported_image_mime else doc_mime)
             if cached is None:
                 return self._note_instead_of_media(event, f"Document '{display}' could not be cached.")
             event.media_urls = [cached.path]
-            event.media_types = [cached.media_type]
+            event.media_types = [doc_mime if unsupported_image_mime else cached.media_type]
             event.media_text_inlined = [False]  # flipped below once the text is actually injected
             if cached.kind == "audio":
                 event.message_type = MessageType.AUDIO
