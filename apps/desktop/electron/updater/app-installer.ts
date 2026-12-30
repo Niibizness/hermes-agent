@@ -450,6 +450,15 @@ export class AppInstallerStrategy {
           return refusal
         }
 
+        const stopRefusal = await stop()
+
+        if (stopRefusal) {
+          return stopRefusal
+        }
+
+        // Emitted only after confirmation and teardown: broadcasting `restart`
+        // earlier seals every peer window behind the applying overlay before the
+        // unsaved-draft re-check can still cancel the handoff.
         this.deps.emitUpdateProgress({
           stage: 'restart',
           message: stagedHandoff
@@ -457,11 +466,6 @@ export class AppInstallerStrategy {
             : 'Applying the Hermes update — the window will close and the App Installer will finish.',
           percent: 100
         })
-        const stopRefusal = await stop()
-
-        if (stopRefusal) {
-          return stopRefusal
-        }
 
         // The relaunch waiter registers a staged package. Otherwise App Installer opens the local
         // descriptor (the ms-appinstaller protocol is disabled by default).

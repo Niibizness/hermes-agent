@@ -1248,4 +1248,71 @@ describe('intentional startup exits do not count as sandbox/GPU crashes', () => 
     expect(sticky.gpu.enable).toBe(true)
     expect(sticky.sandbox.enable).toBe(true)
   })
+
+  it('an in-place upgrade relaunch settles both boot markers before exiting', async () => {
+    const userData = makeTempDir()
+    const appVersion = '0.25.0'
+    const { deps, homeDir, appImagePath } = makeDeps({
+      onIntentionalExit: () => {
+        clearLinuxGpuBootMarker(userData, false, 'linux')
+        clearWindowsSandboxBootMarker(userData, false, 'linux')
+      }
+    })
+    const installedAppImage = path.join(homeDir, 'Apps', 'Hermes.AppImage')
+
+    fs.mkdirSync(path.dirname(appImagePath), { recursive: true })
+    fs.mkdirSync(path.dirname(installedAppImage), { recursive: true })
+    fs.writeFileSync(appImagePath, 'new-binary-0.25.0', { mode: 0o755 })
+    fs.writeFileSync(installedAppImage, 'old-binary-0.24.0', { mode: 0o755 })
+
+    const existing: ExistingLinuxBundleInfo = {
+      version: '0.24.0',
+      buildKey: '0.24.0-oldbuild',
+      payloadDir: path.join(homeDir, '.local', 'share', 'hermes', 'bundles', '0.24.0-oldbuild', 'agent-payload'),
+      appImagePath: installedAppImage,
+      source: 'cli-link'
+    }
+
+    deps.detectInstalledBundle = async () => existing
+    deps.stopInstalledApp = async () => ({ stopped: true })
+    deps.prepareNewPayload = async () => {
+      const buildDir = path.join(homeDir, '.local', 'share', 'hermes', 'bundles', '0.25.0-newbuild')
+      const payloadRoot = path.join(buildDir, 'agent-payload')
+      fs.mkdirSync(payloadRoot, { recursive: true })
+      fs.writeFileSync(path.join(buildDir, 'complete.json'), JSON.stringify({ key: '0.25.0-newbuild', staged: true }))
+
+      return { payloadRoot, buildDir }
+    }
+    deps.relaunchTarget = () => undefined
+
+    const launchedGpu = decideLinuxGpuLaunch({
+      platform: 'linux', argv: [], env: {}, marker: readLinuxGpuMarker(userData), appVersion
+    })
+    writeLinuxGpuMarker(userData, launchedGpu.nextMarker)
+    const launchedSandbox = decideWindowsSandboxLaunch({
+      platform: 'linux', argv: [], env: {}, marker: readSandboxMarker(userData), appVersion
+    })
+    writeSandboxMarker(userData, launchedSandbox.nextMarker)
+    expect(launchedGpu.enable).toBe(false)
+    expect(launchedSandbox.enable).toBe(false)
+
+    await expect(guardLinuxAppImageLaunch(deps)).resolves.toEqual({
+      action: 'relaunching',
+      target: installedAppImage,
+      upgraded: true
+    })
+
+    expect(readLinuxGpuMarker(userData)).toEqual({ state: 'ok' })
+    expect(readSandboxMarker(userData)).toEqual({ state: 'ok' })
+    const nextGpu = decideLinuxGpuLaunch({
+      platform: 'linux', argv: [], env: {}, marker: readLinuxGpuMarker(userData), appVersion
+    })
+    const nextSandbox = decideWindowsSandboxLaunch({
+      platform: 'linux', argv: [], env: {}, marker: readSandboxMarker(userData), appVersion
+    })
+    expect(nextGpu.nextMarker.bootAborts ?? 0).toBe(0)
+    expect(nextSandbox.nextMarker.bootAborts ?? 0).toBe(0)
+    expect(nextGpu.enable).toBe(false)
+    expect(nextSandbox.enable).toBe(false)
+  })
 })

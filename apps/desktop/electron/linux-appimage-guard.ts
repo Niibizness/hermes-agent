@@ -961,6 +961,9 @@ async function performLinuxUpgrade(
     // This process exits now, which would cut the deletion short.
     await pruned
     deps.relaunchTarget(activeAppImage)
+    // A deliberate upgrade relaunch is not a crashed boot: settle the launch markers
+    // before returning `relaunching`, whose caller exits directly without before-quit.
+    deps.onIntentionalExit?.()
 
     return { action: 'relaunching', target: activeAppImage, upgraded: true }
   }

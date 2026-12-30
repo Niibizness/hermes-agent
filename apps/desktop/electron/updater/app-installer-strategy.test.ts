@@ -90,8 +90,31 @@ describe('AppInstallerStrategy.apply', () => {
 
     await new AppInstallerStrategy(deps).apply({ onStep: step => calls.push(`step:${step}`) })
 
-    const order = ['step:fetch', 'prepare', 'verify', 'ui:restart', 'teardown', 'step:install', 'open']
+    const order = ['step:fetch', 'prepare', 'verify', 'teardown', 'step:install', 'ui:restart', 'open']
     expect(calls.filter(call => order.includes(call))).toEqual(order)
+  })
+
+  it('does not broadcast restart or touch the installer when the teardown re-check cancels', async () => {
+    const stages: string[] = []
+    const { deps, calls } = makeDeps({
+      confirmTeardown: async () => ({
+        ok: false,
+        mechanism: 'app-installer',
+        error: 'unsaved-edits',
+        message: 'Cancelled so your unsaved changes are kept.'
+      }),
+      emitUpdateProgress: event => {
+        stages.push(event.stage)
+      }
+    })
+
+    const result = await new AppInstallerStrategy(deps).apply()
+
+    expect(result).toMatchObject({ ok: false, error: 'unsaved-edits' })
+    expect(stages).not.toContain('restart')
+    expect(calls).not.toContain('teardown')
+    expect(calls).not.toContain('open')
+    expect(calls).not.toContain('quit')
   })
 
   it.each([
