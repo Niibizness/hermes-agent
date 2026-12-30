@@ -6025,6 +6025,7 @@ export const frOverrides = {
         },
         image_generate: {
           done: 'Image générée',
+          failed: "Impossible de générer l'image",
           pending: "Génération de l'image en cours",
           pendingAction: 'Génération en cours'
         },
