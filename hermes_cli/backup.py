@@ -27,6 +27,7 @@ from agent.provider_media import GENERATED_SUBDIR
 from hermes_cli.archive_safe import archive_parts_or_empty, normalize_archive_parts
 from hermes_cli.backup_atomic import _atomic_output_path, publish_private_tree
 from hermes_cli.backup_integrity import verify_sqlite_integrity
+from hermes_cli.backup_retention import _INCOMPLETE_ZIP_SUFFIX, _newest_first, _prune_incomplete_zips, _prune_oldest, _prune_prefixed_zips
 from hermes_cli.backup_members import _write_zip_file, restore_sandbox_member, sandbox_db_copy, sandbox_location
 from hermes_cli.backup_sqlite import _safe_copy_db
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
@@ -547,14 +548,11 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     print(f"Backing up {file_count} files ...")
     errors: list[str] = list(walk_errors)
     t0 = time.monotonic()
-
     def _progress(i: int) -> None:
         print(f"  {i}/{file_count} files ...")
         logger.info("backup phase=archive status=progress completed=%d total=%d", i, file_count)
-
     salvage_path = out_path.with_name(out_path.stem + _INCOMPLETE_ZIP_SUFFIX)
     published: Optional[Path] = None
-
     def _publish_path() -> Optional[Path]:
         # Same publication rule as the automatic writer: never replace an existing complete
         # archive with an incomplete run. When the destination is free, keep the old manual
@@ -618,7 +616,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     if keep and not errors and out_path.name.startswith(_RUN_BACKUP_PREFIX):
         pruned = _prune_prefixed_zips(
             out_path.parent, _RUN_BACKUP_PREFIX, keep, "backup",
-            name_matches=_RUN_BACKUP_TIMESTAMP_RE.fullmatch, preserve=out_path)
+            name_matches=lambda name: _RUN_BACKUP_TIMESTAMP_RE.fullmatch(name) is not None, preserve=out_path)
         if pruned:
             print(f"  Pruned {pruned} older {_RUN_BACKUP_PREFIX}*.zip (keeping {keep}).")
     if getattr(args, "routines_paused", False):  # last, so a status tail of the action carries it
@@ -1063,27 +1061,8 @@ def _quick_snapshot_root(hermes_home: Optional[Path] = None) -> Path:
     return home / _QUICK_SNAPSHOTS_DIR
 
 
-def _newest_first(root: Path, keep_entry) -> list[Path]:
-    """Entries of *root* passing ``keep_entry``, newest (by name) first; ``[]`` if *root* is missing."""
-    if not root.exists():
-        return []
-    return sorted(filter(keep_entry, root.iterdir()), key=lambda p: p.name, reverse=True)
-
-
 # Kept in sync with ``_QUICK_STATE_FILES`` and ``cron/jobs.py``'s ``JOBS_FILE``.
 _CRON_JOBS_REL = "cron/jobs.json"
-
-
-def _prune_oldest(newest_first: list[Path], keep: int, remove, what: str) -> int:
-    """``remove(path)`` every entry past the first *keep*; return how many succeeded."""
-    deleted = 0
-    for p in newest_first[keep:]:
-        try:
-            remove(p)
-            deleted += 1
-        except OSError as exc:
-            logger.warning("Failed to prune %s %s: %s", what, p.name, exc)
-    return deleted
 
 
 # --- Pre-update / pre-migration auto-backups ---
@@ -1093,43 +1072,6 @@ _PRE_UPDATE_PREFIX = "pre-update-"
 _PRE_UPDATE_DEFAULT_KEEP = 5
 _PRE_MIGRATION_PREFIX = "pre-migration-"
 _PRE_MIGRATION_DEFAULT_KEEP = 5
-_INCOMPLETE_ZIP_SUFFIX = ".incomplete.zip"
-
-
-def _prune_prefixed_zips(
-    backup_dir: Path, prefix: str, keep: int, what: str, *,
-    name_matches: Optional[Callable[[str], bool]] = None,
-    preserve: Optional[Path] = None,
-) -> int:
-    """Remove oldest ``<prefix>*.zip`` in *backup_dir* beyond *keep*; return count deleted.
-
-    Only prefix-matched files are touched, so hand-made zips or other backup kinds survive.
-    ``name_matches`` further narrows which same-prefix names count as retention candidates;
-    ``preserve`` is never deleted and counts toward *keep* when it is a candidate.
-    """
-    def _is_candidate(p: Path) -> bool:
-        return (p.is_file() and p.name.startswith(prefix) and p.suffix.lower() == ".zip"
-                and not p.name.lower().endswith(_INCOMPLETE_ZIP_SUFFIX)
-                and (name_matches is None or name_matches(p.name)))
-
-    backups = _newest_first(backup_dir, _is_candidate)
-    if preserve is not None:
-        preserved = next((p for p in backups if p.name == preserve.name), None)
-        if preserved is not None:
-            backups = [p for p in backups if p != preserved]
-            keep = max(keep - 1, 0)
-    return _prune_oldest(backups, keep, Path.unlink, what)
-
-
-def _prune_incomplete_zips(backup_dir: Path, prefix: str, what: str) -> int:
-    """Keep only the newest ``<prefix>*.incomplete.zip`` salvage archive; return count deleted.
-
-    Salvage archives never count toward normal retention, so repeated failing runs would
-    otherwise pile up without bound.
-    """
-    salvage = _newest_first(backup_dir, lambda p: p.is_file() and p.name.startswith(prefix)
-                            and p.name.lower().endswith(_INCOMPLETE_ZIP_SUFFIX))
-    return _prune_oldest(salvage, 1, Path.unlink, f"incomplete {what}")
 
 
 def _create_prefixed_full_backup(
