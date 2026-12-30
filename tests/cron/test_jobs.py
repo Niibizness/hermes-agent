@@ -668,7 +668,7 @@ class TestPauseResumeJob:
 
     def test_paused_overdue_interval_edit_clears_the_obsolete_slot(self, hermes_home, fake_clock):
         hermes_home.set_timezone("UTC")
-        now = fake_clock.freeze(datetime(2026, 9, 16, 17, 0, 0, tzinfo=UTC))
+        fake_clock.freeze(datetime(2026, 9, 16, 17, 0, 0, tzinfo=UTC))
         job = create_job(prompt="poll", schedule="every 1h", deliver="local")
         old_slot = datetime.fromisoformat(job["next_run_at"])
         pause_job(job["id"], reason="hold")

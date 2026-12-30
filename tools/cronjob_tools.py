@@ -1084,7 +1084,7 @@ def _update_run_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[str
     if a["jitter_seconds"] is not None:
         # 0 / '' clears it; update_job validates the value.
         updates["jitter_seconds"] = a["jitter_seconds"]
-    if a["schedule"] is not None:
+    if parsed_schedule is not None:
         if not schedule_changed:
             # A model re-sending the schedule a job already has ("every 1d" for "every 24h") changes nothing,
             # so it must not re-anchor the next run unasked: the stored schedule and run stay.
