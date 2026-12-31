@@ -542,6 +542,7 @@ export const frOverrides = {
       microphoneStartFailed: "Impossible de démarrer l'enregistrement du microphone.",
       microphoneUnsupported: "Ce runtime ne prend pas en charge l'enregistrement micro.",
       noMicrophone: "Aucun microphone n'a été trouvé.",
+      chosenMicrophoneMissing: name => `« ${name} » n'est pas connecté. Votre micro par défaut est utilisé.`,
       noSpeechDetected: 'Aucune parole détectée',
       playbackFailed: 'Échec de la lecture vocale',
       ackCode: 'Je m\'en occupe.',
@@ -550,6 +551,7 @@ export const frOverrides = {
       ackWeb: 'Je vérifie tout de suite.',
       promptApproval: what => `Hermes veut ${what}. Il continue ? Dites oui ou non.`,
       promptChoices: list => `Vos options : ${list}.`,
+      promptNotChosen: 'Je n’ai rien choisi.',
       fullAnswerInChat: 'La réponse complète est dans le chat.',
       progressCode: 'Je suis toujours dessus, je regarde les détails.',
       progressCodeLater: 'Je continue, je rassemble le tout.',
@@ -5320,6 +5322,8 @@ export const frOverrides = {
     terminalGatewayUnresolvedBody: 'Desktop n’a pas pu charger ses gateways enregistrées ; ce terminal ne peut pas encore s’ouvrir. Il s’ouvrira dès leur chargement.',
     terminalDisconnectedBody:
       'Terminal déconnecté. Appuyez sur Entrée pour démarrer un nouveau shell ; l’historique est conservé.',
+    terminalExitedBody: (code: null | number, signal: null | string) =>
+      `Le shell s’est arrêté (${code ? `code de sortie ${code}` : `signal ${signal}`}). Appuyez sur Entrée pour démarrer un nouveau shell ; l’historique est conservé.`,
     addToChat: 'Ajouter à la conversation'
   },
   preview: {
@@ -5497,6 +5501,8 @@ export const frOverrides = {
       processingPrompt: "Traitement de l'invite",
       waitingForModel: model => `En attente de ${model}`,
       waitingForResponse: 'En attente de réponse',
+      waitingForNetwork: host =>
+        `En attente du réseau : ${host} est injoignable. Hermes reprendra tout seul dès son retour. Appuyez sur Arrêter pour mettre fin.`,
       waitingSlowModel: model => `En attente de ${model} · plus long que d’habitude`,
       waitingSlowResponse: 'Plus long que d’habitude',
       stillThinking: 'Toujours en réflexion',

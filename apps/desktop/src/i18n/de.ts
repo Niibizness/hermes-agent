@@ -542,6 +542,7 @@ export const deOverrides = {
       microphoneStartFailed: 'Mikrofonaufnahme konnte nicht gestartet werden.',
       microphoneUnsupported: 'Diese Laufzeitumgebung unterstützt keine Mikrofonaufnahme.',
       noMicrophone: 'Es wurde kein Mikrofon gefunden.',
+      chosenMicrophoneMissing: name => `„${name}“ ist nicht angeschlossen. Dein Standardmikrofon wird verwendet.`,
       noSpeechDetected: 'Keine Sprache erkannt',
       playbackFailed: 'Sprachwiedergabe fehlgeschlagen',
       ackCode: 'Ich bin dran.',
@@ -550,6 +551,7 @@ export const deOverrides = {
       ackWeb: 'Ich sehe gleich nach.',
       promptApproval: what => `Hermes möchte ${what}. Soll es weitermachen? Sag ja oder nein.`,
       promptChoices: list => `Deine Optionen: ${list}.`,
+      promptNotChosen: 'Ich habe nichts ausgewählt.',
       fullAnswerInChat: 'Die vollständige Antwort steht im Chat.',
       progressCode: 'Ich bin noch dran und gehe die Details durch.',
       progressCodeLater: 'Ich arbeite noch und setze alles zusammen.',
@@ -5311,6 +5313,8 @@ export const deOverrides = {
     terminalGatewayUnresolvedBody: 'Desktop konnte seine gespeicherten Gateways nicht laden, daher kann dieses Terminal noch nicht öffnen. Es öffnet sich, sobald sie geladen sind.',
     terminalDisconnectedBody:
       'Terminal getrennt. Drücke Enter, um eine neue Shell zu starten; der Verlauf bleibt erhalten.',
+    terminalExitedBody: (code: null | number, signal: null | string) =>
+      `Shell beendet (${code ? `Exit-Code ${code}` : `Signal ${signal}`}). Drücke Enter, um eine neue Shell zu starten; der Verlauf bleibt erhalten.`,
     addToChat: 'Zum Chat hinzufügen'
   },
   preview: {
@@ -5486,6 +5490,8 @@ export const deOverrides = {
       processingPrompt: 'Verarbeite Prompt',
       waitingForModel: model => `Warte auf ${model}`,
       waitingForResponse: 'Warte auf Antwort',
+      waitingForNetwork: host =>
+        `Warte auf Netzwerk: ${host} ist nicht erreichbar. Hermes macht von selbst weiter, sobald es wieder da ist. Zum Beenden auf Stopp klicken.`,
       waitingSlowModel: model => `Warte auf ${model} · dauert länger als üblich`,
       waitingSlowResponse: 'Dauert länger als üblich',
       stillThinking: 'Denkt weiter nach',

@@ -32,6 +32,7 @@ import { normalize } from '@/lib/text'
 import { $browserPages, addressToSave, forgetBrowserPage, forgetReplacedPage, noteBrowserPage } from './browser-pages'
 import { recordFeatureUse } from './desktop-metrics'
 import { $rightRailActiveTabId, fileBrowserSide, type RightRailTabId, selectRightRailTab } from './layout'
+import { previewCommentOwner, roomInFront, roomOfOpen } from './preview-comment-owner'
 import { $dirtyPreviewUrls, holdDraftedTabs, prunePreviewDrafts, setPreviewDraft } from './preview-edit'
 import { clearExplicitPreviewOpen, noteExplicitPreviewOpen, PREVIEW_TILE_PREFIX } from './preview-explicit'
 import {
@@ -108,6 +109,9 @@ export interface PreviewTarget {
    *  open for the session showing an explicit "file no longer exists" state,
    *  but is dropped at the next restore so day-2 boots stop re-probing it. */
   missing?: boolean
+  /** The gateway whose localhost `url` means, when that is not the tab's own chat's: a link from a
+   *  terminal tab or a pinned note. */
+  machine?: { connectionId: string; profile?: string }
   source: string
   /** Runtime-only target that cannot be restored from persisted state. */
   transient?: boolean
@@ -138,6 +142,8 @@ export interface PreviewTab {
   pinned?: boolean
   /** The group chat whose bot opened the tab (`roomPageOwner`): no other chat's agent may use it. */
   room?: string
+  /** The group room the user was in when opening it, by its composer's key. */
+  openedInRoom?: string
 }
 
 /** Superseded by the tab list above; cleared so it can't leak forever. */
@@ -831,7 +837,7 @@ export function popOutBrowserTab(tabId: string) {
   const anchor =
     typeof document !== 'undefined' && document.activeElement instanceof Element ? document.activeElement : null
 
-  rememberPreviewAnnotateDestination(tabId, capturePreviewAnnotateDestination(anchor))
+  rememberPreviewAnnotateDestination(tabId, capturePreviewAnnotateDestination(anchor, previewCommentOwner(tab)))
   markBrowserTabPopped(tabId, true)
   commitBrowserTabLocation(tabId, page?.url || tab.target.url, page?.title)
   savePoppedTab(viewKey, tab)
@@ -1491,6 +1497,8 @@ export function openPreview(
     id,
     pinned: pin || Boolean(existing?.pinned),
     ...(who.room && { room: who.room }),
+    // Showing a tab again, with the page it has, opens nothing new.
+    openedInRoom: roomOfOpen(agentRuntimeId == null && existing?.target !== target, existing),
     // An artifact is one tab per artifact; opening it from another session
     // re-owns it, or the session that just asked for it would not see it.
     sessionId: (existing?.pinned ? existing.sessionId : owner) ?? undefined,
@@ -1616,7 +1624,7 @@ export function newBrowserTab() {
   recordFeatureUse('browser_pane')
   $previewTabs.set([
     ...$previewTabs.get(),
-    { ...(connectionId ? { connectionId } : {}), id, pinned: false, sessionId, target: blankPage() }
+    { ...(connectionId ? { connectionId } : {}), id, openedInRoom: roomInFront(), pinned: false, sessionId, target: blankPage() }
   ])
   noteExplicitPreviewOpen(id)
   selectRightRailTab(id)
@@ -1628,9 +1636,9 @@ export function newBrowserTab() {
  *  tabs, but picking the menu row is asking for another one: it used to
  *  replace the page already open. The fresh tab is the active Browser, so the
  *  open lands in it. */
-export function openUrlInNewBrowserTab(url: string, label: string) {
+export function openUrlInNewBrowserTab(url: string, label: string, target?: PreviewTarget) {
   newBrowserTab()
-  openPreview({ kind: 'url', label, source: url, url })
+  openPreview({ kind: 'url', source: url, ...target, label, url })
 }
 
 /** Pin or unpin a preview tab. Pinned tabs render in EVERY session — the
