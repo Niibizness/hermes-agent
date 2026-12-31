@@ -125,6 +125,7 @@ gateway:
     always_plural: "✅ Orduithe ceadaithe (patrún ceadaithe go buan) ({count} ordú). Tá an gníomhaire ag atosú..."
   background:
     usage: "Úsáid: /bg <leid>\nSampla: /bg Déan achoimre ar phríomhscéalta HN inniu\n\nRitheann an leid i seisiún ar leith. Is féidir leat leanúint leis an gcomhrá — taispeánfar an toradh anseo nuair a bheidh sé críochnaithe."
+    voice_prompt: "🎙️ teachtaireacht ghutha"
     started: "🔄 Tasc cúlra tosaithe: \"{preview}\"\nAitheantas an tasc: {task_id}\nIs féidir leat leanúint leis an gcomhrá — taispeánfar na torthaí nuair a bheidh sé críochnaithe."
     task_finished: "✅ Tasc cúlra críochnaithe"
     task_failed: "❌ Theip ar an tasc cúlra"
@@ -1591,9 +1592,6 @@ platform:
   email:
     image_line: "Íomhá: {url}"
     standalone_subject: "Hermes Agent"
-  irc:
-    quit_message: "Hermes Agent ag múchadh"
-    standalone_quit: "seachadta"
   relay:
     confirm_approve_once: "Ceadaigh uair amháin"
     confirm_always_approve: "Ceadaigh i gcónaí"
