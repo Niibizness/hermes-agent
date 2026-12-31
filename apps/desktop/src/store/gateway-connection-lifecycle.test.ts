@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { JsonRpcGatewayError, LIVENESS_REPROBE_DELAY_MS } from '@hermes/shared'
+import { JsonRpcGatewayError, LIVENESS_PROBE_FAILURE_STREAK, LIVENESS_REPROBE_DELAY_MS } from '@hermes/shared'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // Connection lifecycle for registry-scoped secondary gateways:
@@ -565,10 +565,10 @@ describe('reconnectSecondaryGateways', () => {
     expect(socket.connectionState).toBe('open')
 
     // Mid-turn, the backend — alive, but starved past the probe budget by a
-    // long tool call — cannot answer the ping. ONE unanswered probe must NOT
-    // close it: force-closing feeds the backend's ws_orphan_reap and
-    // interrupts the valid turn (#94769 review). The first failure defers
-    // behind a bounded re-probe.
+    // long tool call — cannot answer the ping. Unanswered probes before the
+    // streak limit must NOT close it: force-closing feeds the backend's
+    // ws_orphan_reap and interrupts the valid turn (#94769 review). Each
+    // failure before the limit defers behind a bounded re-probe.
     vi.useFakeTimers()
     socket.request = vi.fn(async () => {
       throw new Error('probe timeout')
@@ -580,7 +580,13 @@ describe('reconnectSecondaryGateways', () => {
     expect(socket.close).not.toHaveBeenCalled()
     expect(socket.connectionState).toBe('open')
 
-    // The bounded re-probe also goes unanswered: the failure streak is
+    for (let failure = 1; failure < LIVENESS_PROBE_FAILURE_STREAK - 1; failure += 1) {
+      await vi.advanceTimersByTimeAsync(LIVENESS_REPROBE_DELAY_MS)
+      expect(socket.close).not.toHaveBeenCalled()
+      expect(socket.connectionState).toBe('open')
+    }
+
+    // The final bounded re-probe also goes unanswered: the failure streak is
     // exhausted and the socket is torn down so its reconnect backoff can
     // heal it — a persistently unresponsive backend is never trusted forever.
     await vi.advanceTimersByTimeAsync(LIVENESS_REPROBE_DELAY_MS)

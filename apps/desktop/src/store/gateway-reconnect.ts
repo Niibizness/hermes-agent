@@ -57,6 +57,26 @@ type GatewayReconnectHandler = (options?: GatewayReconnectOptions) => Promise<vo
 let activeHandler: GatewayReconnectHandler | null = null
 let inFlight: Promise<void> | null = null
 let inFlightForceRevalidate = false
+let recoveryRuns = 0
+
+/** Mark a recovery attempt (boot reconnect loop, wake dial, or reconnectGateway) as running. */
+export function beginGatewayRecovery(): () => void {
+  recoveryRuns += 1
+  let ended = false
+
+  return () => {
+    if (ended) {
+      return
+    }
+
+    ended = true
+    recoveryRuns = Math.max(0, recoveryRuns - 1)
+  }
+}
+
+export function isGatewayRecoveryRunning(): boolean {
+  return recoveryRuns > 0 || inFlight !== null
+}
 
 export function registerGatewayReconnect(handler: GatewayReconnectHandler): () => void {
   activeHandler = handler

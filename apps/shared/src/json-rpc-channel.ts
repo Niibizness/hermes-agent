@@ -512,6 +512,17 @@ export class JsonRpcRequestChannel {
     return this.backendReplayPaging
   }
 
+  /** True while the bound generation (or any previous one still settling) has a prompt-submit ACK pending. */
+  hasPendingPromptSubmit(): boolean {
+    for (const call of this.pending.values()) {
+      if (call.method === 'prompt.submit' || call.method === 'prompt.replace_queued') {
+        return true
+      }
+    }
+
+    return false
+  }
+
   /** True while `transport` is the bound generation (owners gate stale socket callbacks on this). */
   owns(transport: JsonRpcTransport): boolean {
     return this.transport === transport
@@ -1189,6 +1200,7 @@ export class JsonRpcRequestChannel {
 
         const decision = decideLivenessForceClose({
           consecutiveFailures: this.stallProbeFailures,
+          promptSubmitPending: this.hasPendingPromptSubmit(),
           workingSessionCount: this.options.workingSessionCount?.() ?? 0
         })
 

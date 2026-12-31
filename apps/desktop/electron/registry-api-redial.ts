@@ -1,4 +1,4 @@
-import { isStaleLocalGatewayError } from './local-gateway'
+import { isStaleLocalGatewayError, isStructuralLocalGatewayError } from './local-gateway'
 import { checkTransferDestination, checkTransferSource } from './transfer-destination'
 
 /** One registry REST send: the descriptor that answered, the path scoped to it, and the reply. */
@@ -24,7 +24,7 @@ export async function sendRegistryApiRequest<
   expectedTransferUrl?: string
   fetch: (connection: TDescriptor, requestPath: string) => Promise<TResponse>
   /** Retires `failed`, the descriptor whose owner is gone, and nothing else. */
-  forget: (failed: TDescriptor) => Promise<void> | void
+  forget: (failed: TDescriptor, structural?: boolean) => Promise<void> | void
   pathFor: (connection: TDescriptor) => string
   /** The saved row the ensure dialed; only read for an SSH source pin. */
   savedRow?: () => Parameters<typeof checkTransferSource>[1]
@@ -51,7 +51,7 @@ export async function sendRegistryApiRequest<
       throw error
     }
 
-    await deps.forget(first)
+    await deps.forget(first, isStructuralLocalGatewayError(error))
 
     return send(await deps.ensure())
   }

@@ -1,3 +1,4 @@
+// health: allow FILE_LINES -- incident hardening: shared local-gateway forget guard and structural-forget wiring span existing profile/registry route closures; splitting main.ts route plumbing is separate work
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
@@ -507,7 +508,7 @@ import { rehomePrimaryConnection } from './primary-connection-rehome'
 import { PrimaryProfilePin, resolveLaunchProfile } from './primary-profile-pin'
 import { connectPrimaryRemote } from './primary-remote-startup'
 import { applyDesktopIdentity, PRODUCT_IDENTITY } from './product-identity'
-import { backupSource, checkTransferBackend, invalidateLocalGatewayRoute, profileRequestSource, sendProfileApiRequest } from './profile-api-redial'
+import { backupSource, checkTransferBackend, createLocalGatewayForgetGuard, invalidateLocalGatewayRoute, profileRequestSource, sendProfileApiRequest } from './profile-api-redial'
 import { createProfileArchiveDownloader } from './profile-archive-download'
 import { registerProfileBackendIpc } from './profile-backend-ipc'
 import {
@@ -6983,7 +6984,7 @@ async function freshGatewayWsUrl(profile: string, sender: Electron.WebContents) 
   const connection = await ensureBackend(profile)
 
   if (connection.gatewayEndpoint) {
-    return localGatewayDial({ ensure: () => ensureBackend(profile), forget: failed => forgetLocalGatewayDescriptor(profile, undefined, failed), launchHome: HERMES_HOME,
+    return localGatewayDial({ ensure: () => ensureBackend(profile), forget: (failed, structural) => forgetLocalGatewayDescriptor(profile, undefined, failed, structural), launchHome: HERMES_HOME,
       prepare: (baseUrl, ticket) => localGatewayDials.prepare(baseUrl, ticket, sender.id), profile: String(profile ?? '') })
   }
 
@@ -9237,10 +9238,15 @@ function profileRouteOptions(
 // of minting tickets against a dead control socket. Nothing is killed: the
 // descriptor never owned the runtime. `failed` is the one whose ticket failed: panels notice a gone owner
 // together, and the replacement the first of them is already starting must not be dropped by the rest (#170866).
-async function forgetLocalGatewayDescriptor(profile, request: undefined | { method?: string; path?: string }, failed: unknown) {
+// Shared across every local profile route: concurrent failures of the same cached owner share ONE
+// forget/re-ensure, and a repeat non-structural clear inside the cooldown is ignored (incident
+// 2026-12-31: an 18 s main-loop lag produced 14 forget -> boot pairs in 77 ms).
+const localGatewayForgetGuard = createLocalGatewayForgetGuard()
+
+async function forgetLocalGatewayDescriptor(profile, request: undefined | { method?: string; path?: string }, failed: unknown, structural = false) {
   const key = profile && String(profile).trim() ? String(profile).trim() : primaryProfileKey()
   // Resolve the route the failed call used (B2-15): an unscopable mutation's stale entry is pooled.
-  await invalidateLocalGatewayRoute({
+  await localGatewayForgetGuard.forget(key, structural, () => invalidateLocalGatewayRoute({
     clearPool: async poolKey => {
       if (await forgetStaleDescriptor(backendPool, poolKey, failed)) {
         rememberLog(`[gateway] forgot stale canonical endpoint for profile "${poolKey}"; re-ensuring`)
@@ -9254,7 +9260,7 @@ async function forgetLocalGatewayDescriptor(profile, request: undefined | { meth
     key,
     request,
     routeOptions: profileRouteOptions
-  })
+  }).then(() => true))
 }
 
 // The stale descriptor of another host's gateway: its pool entry when it is cached there, else the
@@ -9285,7 +9291,7 @@ async function forgetRemoteGatewayDescriptor(connectionId, profile, failed?: unk
 // put it. That is found by identity: the route re-resolved here lacks the
 // request's scope (This device, auth host) and may name a different entry than
 // the one that failed, such as the primary.
-async function forgetRegistryLocalGatewayDescriptor(connectionId, profile, failed: unknown) {
+async function forgetRegistryLocalGatewayDescriptor(connectionId, profile, failed: unknown, structural = false) {
   const profileKey = String(profile ?? '').trim() || 'default'
 
   // Any other connection (an SSH host attached to its own gateway) caches its descriptor under its
@@ -9294,11 +9300,15 @@ async function forgetRegistryLocalGatewayDescriptor(connectionId, profile, faile
     return forgetRemoteGatewayDescriptor(connectionId, profile, failed)
   }
 
-  const retired = await retireFailedDescriptor(backendPool, registryLocalDescriptorKeys(profileKey, primaryProfileKey()), failed, backendConnectionState)
+  await localGatewayForgetGuard.forget(`registry:${String(connectionId ?? '').trim() || 'primary'}:${profileKey}`, structural, async () => {
+    const retired = await retireFailedDescriptor(backendPool, registryLocalDescriptorKeys(profileKey, primaryProfileKey()), failed, backendConnectionState)
 
-  if (retired) {
-    rememberLog(`[gateway] forgot stale canonical endpoint "${retired}" for connection "${String(connectionId || '').trim() || 'primary'}"; re-ensuring`)
-  }
+    if (retired) {
+      rememberLog(`[gateway] forgot stale canonical endpoint "${retired}" for connection "${String(connectionId || '').trim() || 'primary'}"; re-ensuring`)
+    }
+
+    return Boolean(retired)
+  })
 }
 
 async function ensureBackend(
@@ -13441,7 +13451,7 @@ const sshProfileInventory = createSshProfileInventory({
       state.registryConnectionId === id || String(scope).startsWith(backendScopePrefix(id)))
 
     return connected
-      ? ensureRegistryBackend(id, null, '', { passive: true }).then(backend => fetchJsonForBackend(backend, '/api/profiles', { timeoutMs: 8_000 }))
+      ? ensureRegistryBackend(id, null, '', { passive: true }).then(backend => fetchJsonForBackend(backend, '/api/profiles', { timeoutMs: 20_000 }))
       : null
   },
   notes: machineNotes,
@@ -13535,7 +13545,7 @@ async function enumerateRegistryAgentSources(registry = readAvailableConnections
             )
 
             const { body, installId } = await fetchRosterSourceData(
-              () => fetchJsonForBackend(descriptor, '/api/profiles', { timeoutMs: 8_000 }),
+              () => fetchJsonForBackend(descriptor, '/api/profiles', { timeoutMs: 20_000 }),
               () => probeConnectionInstallId(connection.id, descriptor)
             )
 
@@ -13626,7 +13636,7 @@ ipcMain.handle('hermes:gateway:ws-url-for', async (_event, payload) => {
 
     if (connection.gatewayEndpoint) {
       return localGatewayDial({ ensure: () => ensureRegistryBackend(payload?.connectionId, payload?.profile), launchHome: HERMES_HOME,
-        forget: failed => forgetRegistryLocalGatewayDescriptor(payload?.connectionId, payload?.profile, failed), profile: String(payload?.profile ?? ''),
+        forget: (failed, structural) => forgetRegistryLocalGatewayDescriptor(payload?.connectionId, payload?.profile, failed, structural), profile: String(payload?.profile ?? ''),
         prepare: (baseUrl, ticket) => localGatewayDials.prepare(baseUrl, ticket, _event.sender.id) })
     }
 
@@ -14500,7 +14510,7 @@ async function fetchRegistryApiRequest(
       : backendDialClaims.run(`${backendDialKey(registryConnectionId, routeProfile)}${authHost ? '#auth-host' : ''}${thisDeviceOnly ? '#this-device' : ''}`, () => ensureRegistryBackend(registryConnectionId, routeProfile, '', { authHost, thisDeviceOnly })),
     fetch: (current, currentPath) => request?.save ? request.save(current, currentPath) : fetchJsonForBackend(current, currentPath, { method: request?.method, body: request?.body,
       upload: request?.upload, timeoutMs: resolveTimeoutMs(request?.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS) }),
-    forget: failed => forgetRegistryLocalGatewayDescriptor(registryConnectionId, routeProfile, failed),
+    forget: (failed, structural) => forgetRegistryLocalGatewayDescriptor(registryConnectionId, routeProfile, failed, structural),
     pathFor: current => pathForRegistryBackendRequest(request.path, requestProfile, current, request?.method || 'GET', request?.body)
   })
 
@@ -14629,7 +14639,7 @@ async function forwardHermesApiRequest(request, registryConnectionId) {
         checkTransferBackend(request?.expectedTransferSource, current)
         return request?.save ? request.save(current, reqPath) : fetchJsonForBackend(current, reqPath, fetchOpts)
       },
-      forget: (targetProfile, routeReq, failed) => forgetLocalGatewayDescriptor(targetProfile, routeReq, failed),
+      forget: (targetProfile, routeReq, failed, structural) => forgetLocalGatewayDescriptor(targetProfile, routeReq, failed, structural),
       method: request?.method,
       passive: request?.passive,
       rawPath: request?.path,

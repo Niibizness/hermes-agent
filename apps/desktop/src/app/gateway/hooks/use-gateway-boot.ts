@@ -453,6 +453,7 @@ export function useGatewayBoot({
       canProbe: () => !cancelled && bootCompleted && gatewayOpen() && !$gatewaySwitching.get(),
       canReconnect: source => !cancelled && (source === 'manual' || !gateway.signedOut) && !primaryReauth.getError() && !gatewayOpen() && !$gatewaySwitching.get(),
       getWorkingSessionCount: () => $workingSessionIds.get().length,
+      hasPendingPromptSubmit: () => gateway.hasPendingPromptSubmit(),
       onReprobeForceClose: () => {
         ownCloseReason = 'timeout'
         gateway.close('wake re-probe: liveness force-close')

@@ -1,9 +1,9 @@
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 
 import { normalizeRemoteBaseUrl, type ProfileRouteOptions } from './connection-config'
 import type { ResolvedConnectionDescriptor } from './connection-registry'
 import type { DesktopRemoteRoute } from './desktop-remote-route'
-import { backupSource, checkTransferBackend } from './profile-api-redial'
+import { backupSource, checkTransferBackend, createLocalGatewayForgetGuard, LOCAL_GATEWAY_FORGET_COOLDOWN_MS, sendProfileApiRequest } from './profile-api-redial'
 import { TransferDestinationMismatch } from './transfer-destination'
 
 const remote = (url: string) => ({ authMode: 'token', kind: 'remote', source: 'profile', url }) as DesktopRemoteRoute
@@ -30,4 +30,59 @@ test('each fetch is checked against the backend descriptor it actually uses', ()
   expect(() => checkTransferBackend(pin, at('https://two.example'))).toThrow(TransferDestinationMismatch)
   expect(() => checkTransferBackend(pin, { mode: 'local' } as ResolvedConnectionDescriptor)).toThrow(TransferDestinationMismatch)
   expect(() => checkTransferBackend(undefined, at('https://two.example'))).not.toThrow()
+})
+
+test('the forget guard single-flights concurrent clears and ignores repeat non-structural clears', async () => {
+  let now = 1_000
+  const guard = createLocalGatewayForgetGuard({ cooldownMs: 1_000, now: () => now })
+  let clears = 0
+  let release!: () => void
+
+  const work = () => new Promise<boolean>(resolve => {
+    clears += 1
+    release = () => resolve(true)
+  })
+
+  const first = guard.forget('work', false, work)
+  const second = guard.forget('work', false, work)
+  expect(clears).toBe(1)
+  release()
+  await expect(Promise.all([first, second])).resolves.toEqual([true, true])
+
+  // Inside the cooldown a repeat non-structural clear is ignored.
+  await expect(guard.forget('work', false, () => { clears += 1; return true })).resolves.toBe(false)
+  expect(clears).toBe(1)
+
+  // A structural stale error still clears inside the cooldown.
+  await expect(guard.forget('work', true, () => { clears += 1; return true })).resolves.toBe(true)
+  expect(clears).toBe(2)
+
+  now += LOCAL_GATEWAY_FORGET_COOLDOWN_MS
+  await expect(guard.forget('work', false, () => { clears += 1; return true })).resolves.toBe(true)
+  expect(clears).toBe(3)
+})
+
+test('a transient ticket failure surfaces without forgetting or retrying; a structural stale error forgets once', async () => {
+  const descriptor = { baseUrl: 'http://127.0.0.1:1', gatewayEndpoint: { instance_id: 'one' } }
+  const ensure = vi.fn(async () => descriptor)
+  const forget = vi.fn()
+  const transient = vi.fn(async () => { throw new Error('Gateway ticket bootstrap failed') })
+
+  await expect(sendProfileApiRequest({ ensure, fetch: transient, forget, requestPath: '/api/config', routeProfile: 'default', timeoutMs: 1_000 }))
+    .rejects.toThrow('Gateway ticket bootstrap failed')
+  expect(forget).not.toHaveBeenCalled()
+  expect(ensure).toHaveBeenCalledTimes(1)
+  expect(transient).toHaveBeenCalledTimes(1)
+
+  const fresh = { baseUrl: 'http://127.0.0.1:2', gatewayEndpoint: { instance_id: 'two' } }
+  ensure.mockResolvedValueOnce(descriptor).mockResolvedValueOnce(fresh)
+  const fetch = vi.fn()
+    .mockRejectedValueOnce(new Error('Gateway ticket owner mismatch'))
+    .mockResolvedValueOnce({ ok: true })
+  forget.mockResolvedValue(undefined)
+
+  await expect(sendProfileApiRequest({ ensure, fetch, forget, requestPath: '/api/config', routeProfile: 'default', timeoutMs: 1_000 }))
+    .resolves.toMatchObject({ connection: fresh, response: { ok: true } })
+  expect(forget).toHaveBeenCalledWith('default', { method: undefined, path: undefined }, descriptor, true)
+  expect(fetch).toHaveBeenCalledTimes(2)
 })

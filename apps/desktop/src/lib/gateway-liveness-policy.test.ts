@@ -20,31 +20,55 @@ describe('decideLivenessForceClose', () => {
     expect(decision.reason).toBe('failure-streak-exhausted')
   })
 
-  it('closes immediately with no work in flight (legacy shape unchanged)', () => {
-    const decision = decideLivenessForceClose({ workingSessionCount: 0, consecutiveFailures: 1 })
+  it('defers an idle socket until the failure streak is exhausted', () => {
+    for (let failures = 1; failures < LIVENESS_PROBE_FAILURE_STREAK; failures += 1) {
+      expect(decideLivenessForceClose({ workingSessionCount: 0, consecutiveFailures: failures })).toEqual({
+        close: false,
+        reason: 'failure-streak-deferred'
+      })
+    }
 
-    expect(decision.close).toBe(true)
-    expect(decision.reason).toBe('no-in-flight-work')
+    expect(decideLivenessForceClose({ workingSessionCount: 0, consecutiveFailures: LIVENESS_PROBE_FAILURE_STREAK })).toEqual({
+      close: true,
+      reason: 'no-in-flight-work'
+    })
+  })
+
+  it('never force-closes while a prompt.submit ACK is pending, however long the silence', () => {
+    for (const consecutiveFailures of [1, 2, LIVENESS_PROBE_FAILURE_STREAK, LIVENESS_PROBE_FAILURE_STREAK + 5]) {
+      expect(decideLivenessForceClose({ workingSessionCount: 1, consecutiveFailures, promptSubmitPending: true })).toEqual({
+        close: false,
+        reason: 'prompt-submit-pending'
+      })
+    }
+
+    // Once the ACK settles the ordinary streak rule applies: third failure closes the stale socket.
+    expect(decideLivenessForceClose({ workingSessionCount: 1, consecutiveFailures: LIVENESS_PROBE_FAILURE_STREAK, promptSubmitPending: false })).toEqual({
+      close: true,
+      reason: 'failure-streak-exhausted'
+    })
   })
 
   it('never lets a deferred defer outlive the streak boundary', () => {
-    // Walk the whole streak: every failure below the limit defers; the limit
+    // Walk the whole streak: every failure below the limit defers (busy or idle); the limit
     // itself and anything beyond close.
     for (let failures = 1; failures <= LIVENESS_PROBE_FAILURE_STREAK + 2; failures += 1) {
-      const decision = decideLivenessForceClose({ workingSessionCount: 1, consecutiveFailures: failures })
+      for (const workingSessionCount of [0, 1]) {
+        const decision = decideLivenessForceClose({ workingSessionCount, consecutiveFailures: failures })
 
-      expect(decision.close).toBe(failures >= LIVENESS_PROBE_FAILURE_STREAK)
+        expect(decision.close).toBe(failures >= LIVENESS_PROBE_FAILURE_STREAK)
+      }
     }
   })
 
   it('coerces malformed counters defensively instead of throwing', () => {
     expect(decideLivenessForceClose({ workingSessionCount: Number.NaN, consecutiveFailures: 0 })).toEqual({
-      close: true,
-      reason: 'no-in-flight-work'
+      close: false,
+      reason: 'failure-streak-deferred'
     })
     expect(decideLivenessForceClose({ workingSessionCount: -3, consecutiveFailures: -10 })).toEqual({
-      close: true,
-      reason: 'no-in-flight-work'
+      close: false,
+      reason: 'failure-streak-deferred'
     })
   })
 })

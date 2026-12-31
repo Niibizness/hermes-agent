@@ -1,5 +1,7 @@
 import { decideLivenessForceClose, JsonRpcGatewayError, LIVENESS_REPROBE_DELAY_MS } from '@hermes/shared'
 
+import { beginGatewayRecovery } from '@/store/gateway-reconnect'
+
 // Paired browser tab-wake events (visibilitychange followed by focus) fire within the same wake
 // gesture; coalescing prevents a freshly launched wake dial from queueing an immediate back-to-back retry.
 const PAIRED_WAKE_COALESCE_MS = 250
@@ -43,6 +45,8 @@ export interface WakeRecoveryOptions {
   canProbe: () => boolean
   canReconnect: (source?: ReconnectAttemptSource) => boolean
   getWorkingSessionCount: () => number
+  /** A prompt.submit ACK is still pending: never force-close it out from under the user. */
+  hasPendingPromptSubmit?: () => boolean
   onReprobeForceClose: () => void
   probe: () => Promise<unknown>
 }
@@ -189,6 +193,7 @@ export function createWakeRecovery(options: WakeRecoveryOptions): WakeRecoveryCo
   let consumedForceCloseToken: LivenessProbeToken | null = null
 
   let activeAttempt: null | ReconnectAttemptToken = null
+  let endRecovery: null | (() => void) = null
   let activeDial: {
     attemptId: number
     promise: Promise<PrimaryDialOutcome>
@@ -299,6 +304,7 @@ export function createWakeRecovery(options: WakeRecoveryOptions): WakeRecoveryCo
 
     const decision = decideLivenessForceClose({
       consecutiveFailures,
+      promptSubmitPending: options.hasPendingPromptSubmit?.() ?? false,
       workingSessionCount: strongEvidence ? workingSessionCount : Math.max(1, workingSessionCount)
     })
 
@@ -401,6 +407,7 @@ export function createWakeRecovery(options: WakeRecoveryOptions): WakeRecoveryCo
       source,
       startedAt: Date.now()
     }
+    endRecovery = beginGatewayRecovery()
 
     let resolveDial!: (outcome: PrimaryDialOutcome) => void
 
@@ -449,6 +456,8 @@ export function createWakeRecovery(options: WakeRecoveryOptions): WakeRecoveryCo
 
     if (activeAttempt?.id === token.id) {
       activeAttempt = null
+      endRecovery?.()
+      endRecovery = null
     }
 
     if (!options.canReconnect()) {
@@ -482,6 +491,9 @@ export function createWakeRecovery(options: WakeRecoveryOptions): WakeRecoveryCo
     routeEpoch += 1
     pendingWakeNudgeRouteEpoch = null
     clearActiveDial({ connected: false, reauthError: null })
+    activeAttempt = null
+    endRecovery?.()
+    endRecovery = null
     resetLivenessState()
   }
 
@@ -490,6 +502,8 @@ export function createWakeRecovery(options: WakeRecoveryOptions): WakeRecoveryCo
     routeEpoch += 1
     pendingWakeNudgeRouteEpoch = null
     activeAttempt = null
+    endRecovery?.()
+    endRecovery = null
     clearActiveDial({ connected: false, reauthError: null })
     resetLivenessState()
   }

@@ -1,3 +1,4 @@
+// health: allow FILE_LINES -- incident hardening: requestOnPrimaryGateway joins in-flight recovery to avoid false gateway-unavailable toasts; extracting the primary-request state machine is separate work
 import {
   type ConnectionState,
   type GatewayEvent,
@@ -37,6 +38,7 @@ import {
   SECONDARY_STALLED_DIAL_BUDGET
 } from '@/store/gateway-dial-failures'
 import { $primaryGatewayRoute, notePrimaryGatewaySwap } from '@/store/gateway-primary-route'
+import { isGatewayRecoveryRunning, recoverRegisteredPrimaryGateway } from '@/store/gateway-reconnect'
 import type { RegistryConfig } from '@/store/gateway-registry-config'
 import { gatewayState } from '@/store/gateway-registry-state'
 import { publishRequestConnection } from '@/store/gateway-request-scope'
@@ -295,7 +297,41 @@ async function requestOnPrimaryGateway<T>(
   timeoutMs?: number,
   signal?: AbortSignal
 ): Promise<{ gateway: HermesGateway; result: T }> {
-  const gateway = g.primaryGateway
+  let gateway = g.primaryGateway
+
+  if (!gateway || !isOpen(gateway)) {
+    // The primary socket may be mid-reconnect: join that recovery before declaring it gone.
+    if (gateway) {
+      const recovery = recoverRegisteredPrimaryGateway(gateway)
+
+      if (recovery) {
+        const outcome = await recovery.catch(() => ({ gateway: null, reauthError: null }))
+
+        if (outcome.reauthError) {
+          throw outcome.reauthError
+        }
+
+        gateway = outcome.gateway ?? g.primaryGateway
+      }
+    }
+
+    if ((!gateway || !isOpen(gateway)) && isGatewayRecoveryRunning()) {
+      const deadline = Date.now() + ACTIVE_GATEWAY_OPEN_WAIT_MS
+
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 50))
+
+        if (isOpen(g.primaryGateway)) {
+          gateway = g.primaryGateway
+          break
+        }
+
+        if (!isGatewayRecoveryRunning()) {
+          break
+        }
+      }
+    }
+  }
 
   if (!gateway || !isOpen(gateway)) {
     throw new Error('Hermes gateway unavailable')

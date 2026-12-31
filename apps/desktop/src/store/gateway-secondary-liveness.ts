@@ -57,6 +57,7 @@ export function probeSecondaryLiveness(entry: Secondary): void {
       entry.livenessProbeFailures += 1
 
       const decision = decideLivenessForceClose({
+        promptSubmitPending: entry.gateway.hasPendingPromptSubmit?.() ?? false,
         workingSessionCount: secondaryWorkCount(entry),
         consecutiveFailures: entry.livenessProbeFailures
       })

@@ -6,7 +6,7 @@ import {
 } from './connection-config'
 import type { ResolvedConnectionDescriptor } from './connection-registry'
 import type { DesktopRemoteRoute } from './desktop-remote-route'
-import { isStaleLocalGatewayError } from './local-gateway'
+import { isStaleLocalGatewayError, isStructuralLocalGatewayError } from './local-gateway'
 import { checkRouteTransferSource, routeTransferSource } from './transfer-destination'
 
 type RouteOptionsFor = (profile: string | null, request: ProfileApiRouteRequest) => ProfileRouteOptions
@@ -46,6 +46,61 @@ export interface ProfileApiRouteRequest {
 export interface ProfileEnsureOptions {
   passive?: boolean
   request: ProfileApiRouteRequest
+}
+
+/** A repeated non-structural forget inside this window is ignored: one stall must not clear the
+ *  descriptor/boot it just started. Structural stale errors still clear. */
+export const LOCAL_GATEWAY_FORGET_COOLDOWN_MS = 30_000
+
+export interface LocalGatewayForgetGuard {
+  forget: (key: string, structural: boolean, forget: () => Promise<boolean> | boolean) => Promise<boolean>
+  reset: () => void
+}
+
+/** Single-flight + cooldown around forget/re-ensure: concurrent failures share one clear, and a
+ *  repeat non-structural clear inside the cooldown is ignored (N failures -> one boot, not N). */
+export function createLocalGatewayForgetGuard({
+  cooldownMs = LOCAL_GATEWAY_FORGET_COOLDOWN_MS,
+  now = () => Date.now()
+}: { cooldownMs?: number; now?: () => number } = {}): LocalGatewayForgetGuard {
+  const inFlight = new Map<string, Promise<boolean>>()
+  const lastForgetAt = new Map<string, number>()
+
+  return {
+    forget(key, structural, forget) {
+      const pending = inFlight.get(key)
+
+      if (pending) {return pending}
+
+      if (!structural) {
+        const last = lastForgetAt.get(key)
+
+        if (last !== undefined && now() - last < cooldownMs) {return Promise.resolve(false)}
+      }
+
+      let work: Promise<boolean>
+
+      try {
+        work = Promise.resolve(forget()).then(cleared => {
+          lastForgetAt.set(key, now())
+
+          return cleared
+        }).finally(() => {
+          if (inFlight.get(key) === work) {inFlight.delete(key)}
+        })
+      } catch (error) {
+        return Promise.reject(error)
+      }
+
+      inFlight.set(key, work)
+
+      return work
+    },
+    reset() {
+      inFlight.clear()
+      lastForgetAt.clear()
+    }
+  }
 }
 
 /**
@@ -88,7 +143,7 @@ export async function sendProfileApiRequest<
   ensure: (profile: TProfile, opts: ProfileEnsureOptions) => Promise<TDescriptor>
   fetch: (connection: TDescriptor, requestPath: string, opts: ProfileApiFetchOptions) => Promise<TResponse>
   /** Retires `failed`, the descriptor whose owner is gone, and nothing else. */
-  forget: (profile: TProfile, request: ProfileApiRouteRequest, failed: TDescriptor) => Promise<void> | void
+  forget: (profile: TProfile, request: ProfileApiRouteRequest, failed: TDescriptor, structural?: boolean) => Promise<void> | void
   method?: string
   passive?: boolean
   rawPath?: string
@@ -120,7 +175,7 @@ export async function sendProfileApiRequest<
       throw error
     }
 
-    await deps.forget(deps.routeProfile, routeRequest, first)
+    await deps.forget(deps.routeProfile, routeRequest, first, isStructuralLocalGatewayError(error))
 
     const next = await deps.ensure(deps.routeProfile, ensureOpts)
 

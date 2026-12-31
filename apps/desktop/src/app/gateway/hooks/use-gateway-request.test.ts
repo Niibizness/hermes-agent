@@ -73,6 +73,7 @@ import {
   ensureGatewayForAgent,
   setPrimaryGateway
 } from '@/store/gateway'
+import { beginGatewayRecovery } from '@/store/gateway-reconnect'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $profileRemoteOverrides } from '@/store/profile-remote-override'
 import { $connection, $gatewayState } from '@/store/session'
@@ -695,6 +696,68 @@ describe('useGatewayRequest', () => {
     expect(desktop.getConnection).toHaveBeenCalledTimes(1)
     expect(desktop.getGatewayWsUrl).toHaveBeenCalledTimes(1)
     expect(primary.connect).toHaveBeenCalledTimes(1)
+  })
+
+  it('reconnects and resends prompt.submit with the same submission_id when a force-close races the ACK', async () => {
+    installPrimaryDesktop('token')
+    const primary = makePrimaryGateway()
+    const params = { submission_id: 'sub-1', text: 'hello' }
+
+    primary.request
+      .mockImplementationOnce(async () => {
+        primary.connectionState = 'closed'
+
+        throw new Error('Hermes gateway connection closed')
+      })
+      .mockResolvedValueOnce({ status: 'started' })
+    primary.connect.mockImplementation(async () => {
+      primary.connectionState = 'open'
+    })
+
+    setPrimaryGateway(primary as unknown as HermesGateway, 'default')
+    $gateway.set(primary as unknown as HermesGateway)
+    $gatewayState.set('closed')
+
+    const { result } = renderHook(() => useGatewayRequest())
+
+    await act(async () => {
+      await expect(result.current.requestGateway('prompt.submit', params)).resolves.toEqual({ status: 'started' })
+    })
+
+    expect(primary.connect).toHaveBeenCalledTimes(1)
+    expect(primary.request).toHaveBeenCalledTimes(2)
+    expect(primary.request.mock.calls[1][1]).toBe(params)
+    expect(primary.request.mock.calls[1][1].submission_id).toBe('sub-1')
+  })
+
+  it('awaits an in-flight recovery for a gateway to appear instead of throwing unavailable', async () => {
+    vi.useFakeTimers()
+    installPrimaryDesktop('token')
+    setPrimaryGateway(null)
+    $gateway.set(null)
+    $gatewayState.set('closed')
+
+    const { result } = renderHook(() => useGatewayRequest())
+    const endRecovery = beginGatewayRecovery()
+    const pending = result.current.requestGateway('session.resume', { session_id: 's1' })
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const primary = makePrimaryGateway()
+    primary.request.mockResolvedValueOnce({ ok: true })
+    setPrimaryGateway(primary as unknown as HermesGateway, 'default')
+    $gateway.set(primary as unknown as HermesGateway)
+    $gatewayState.set('open')
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+      endRecovery()
+    })
+
+    await expect(pending).resolves.toEqual({ ok: true })
+    expect(primary.request).toHaveBeenCalledWith('session.resume', { session_id: 's1' }, undefined, undefined)
   })
 })
 

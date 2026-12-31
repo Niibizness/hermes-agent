@@ -435,6 +435,11 @@ export class JsonRpcGatewayClient {
     return this.channel.waitForCapabilities()
   }
 
+  /** True while a prompt.submit / replace_queued ACK is still pending on this socket. */
+  hasPendingPromptSubmit(): boolean {
+    return this.channel.hasPendingPromptSubmit()
+  }
+
   /** Re-send the user device declaration (the setting changed); a no-op off a `device_bridge` backend. */
   redeclareDevice(): void {
     this.channel.redeclareDevice()

@@ -19,7 +19,7 @@ import {
   gatewayActivationEpoch,
   isActivePrimary
 } from '@/store/gateway'
-import { type PrimaryGatewayRecoveryResult, recoverRegisteredPrimaryGateway } from '@/store/gateway-reconnect'
+import { isGatewayRecoveryRunning, type PrimaryGatewayRecoveryResult, recoverRegisteredPrimaryGateway } from '@/store/gateway-reconnect'
 import { probeLauncherTransition } from '@/store/launcher-transition'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $gatewayState, setConnection } from '@/store/session'
@@ -27,6 +27,35 @@ import { $gatewayState, setConnection } from '@/store/session'
 type DesktopConnection = Awaited<ReturnType<NonNullable<typeof window.hermesDesktop>['getConnection']>>
 
 const fallbackRecoveries = new WeakMap<HermesGateway, Promise<PrimaryGatewayRecoveryResult>>()
+
+/** How long a request waits for a recovery-in-flight to publish a gateway before giving up. */
+const GATEWAY_RECOVERY_WAIT_MS = 8_000
+const GATEWAY_RECOVERY_POLL_MS = 50
+
+/** Wait for the boot/reconnect path to publish a socket while it is reconnecting; a request that
+ *  arrives in the few seconds after a force-close or re-ensure must not throw "unavailable". */
+async function waitForGatewayInstance(): Promise<HermesGateway | null> {
+  if (!isGatewayRecoveryRunning()) {
+    return null
+  }
+
+  const deadline = Date.now() + GATEWAY_RECOVERY_WAIT_MS
+
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, GATEWAY_RECOVERY_POLL_MS))
+    const candidate = activeGateway()
+
+    if (candidate) {
+      return candidate
+    }
+
+    if (!isGatewayRecoveryRunning()) {
+      return activeGateway()
+    }
+  }
+
+  return activeGateway()
+}
 
 async function recoverUnregisteredPrimaryGateway(existing: HermesGateway): Promise<PrimaryGatewayRecoveryResult> {
   const desktop = window.hermesDesktop
@@ -119,7 +148,11 @@ export function useGatewayRequest() {
   const ensureGatewayOpen = useCallback(async (): Promise<PrimaryGatewayRecoveryResult> => {
     // The ref is populated by the subscription effect after first render; the
     // registry is the source of truth when it has not caught up yet.
-    const existing = gatewayRef.current ?? activeGateway()
+    let existing = gatewayRef.current ?? activeGateway()
+
+    if (!existing) {
+      existing = await waitForGatewayInstance()
+    }
 
     if (!existing) {
       return { gateway: null, reauthError: null }
@@ -156,10 +189,20 @@ export function useGatewayRequest() {
 
   const requestGateway = useCallback(
     async <T>(method: string, params: Record<string, unknown> = {}, timeoutMs?: number, signal?: AbortSignal) => {
-      const gateway = gatewayRef.current ?? activeGateway()
+      let gateway = gatewayRef.current ?? activeGateway()
 
       if (!gateway) {
-        throw new Error('Hermes gateway unavailable')
+        // A boot/reconnect may be mid-dial right now: await it before declaring the gateway gone.
+        const recovered = await ensureGatewayOpen()
+        gateway = recovered.gateway
+
+        if (!gateway) {
+          if (recovered.reauthError) {
+            throw recovered.reauthError
+          }
+
+          throw new Error('Hermes gateway unavailable')
+        }
       }
 
       // Bind retries to the dispatch owner, not whichever source is focused

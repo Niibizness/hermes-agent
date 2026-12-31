@@ -201,7 +201,7 @@ it('requests that find the same gateway gone share one replacement start', async
     fetch: async ({ gatewayEndpoint: { instance_id } }) => {
       await new Promise(resolve => { setTimeout(resolve, failsAfter) })
 
-      if (instance_id === 'owner-1') { throw new Error('Gateway ticket bootstrap failed') }
+      if (instance_id === 'owner-1') { throw new Error('Invalid gateway ticket response') }
 
       return instance_id
     },

@@ -11,7 +11,7 @@
  *
  * A ping timeout proves a dead TRANSPORT, but it also fires for a live,
  * BUSY backend: a long silent tool call (a quiet build, an OCR worker, a
- * large download) starves the gateway's event loop past the 5s probe budget
+ * large download) starves the gateway's event loop past the 10s probe budget
  * (#74874's GIL-stall family, amplified on Windows by AV/filter-driver
  * latency). Tearing down the renderer↔backend WebSocket at that moment is a
  * false kill: the gateway sees its client vanish mid-turn, the
@@ -22,13 +22,13 @@
  * ──────
  * While ANY session still reports working (`$workingSessionIds`), backend
  * silence is EXPECTED, so a probe timeout is inconclusive rather than proof
- * of death. The first such timeout is deferred: keep the socket and schedule
- * one bounded re-probe instead. Only when the failure STREAK reaches
- * `LIVENESS_PROBE_FAILURE_STREAK` (the re-probe also went unanswered — or no
- * turn is in flight at all) do we treat the socket as genuinely dead and let
- * the normal close→backoff→redial machinery take over. Worst case this adds
- * one re-probe interval to genuine-dead detection; it removes the mid-turn
- * teardown entirely for busy-but-healthy backends.
+ * of death. Even an idle socket now gets at least `LIVENESS_PROBE_FAILURE_STREAK`
+ * (3) unanswered probes with a bounded re-probe between each (3 × 10 s + 2 × 3 s
+ * = 36 s of silence), matching the 10–20 s stalls this host routinely produces.
+ * While a prompt.submit ACK is still pending the socket is NEVER force-closed
+ * (the 30-minute ack budget rides out the stall). Only when the failure STREAK
+ * reaches the limit do we treat the socket as genuinely dead and let the normal
+ * close→backoff→redial machinery take over.
  *
  * Pure and Electron-free so the streak boundaries are assertable directly
  * (mirroring gateway-liveness usage in use-gateway-boot).
@@ -42,7 +42,7 @@
  */
 
 /** Ping budget for a liveness probe (primary and secondary sockets share it). */
-export const LIVENESS_PROBE_TIMEOUT_MS = 5_000
+export const LIVENESS_PROBE_TIMEOUT_MS = 10_000
 
 /**
  * The probe's RPC. The backend's socket reader answers `gateway.ping` itself, while any other method
@@ -59,8 +59,8 @@ export function probeGatewayLiveness(gateway: {
   return gateway.request(LIVENESS_PROBE_METHOD, {}, LIVENESS_PROBE_TIMEOUT_MS)
 }
 
-/** Consecutive unanswered probes tolerated while work is in flight. */
-export const LIVENESS_PROBE_FAILURE_STREAK = 2
+/** Consecutive unanswered probes required before a force-close (3 × 10 s + 2 × 3 s = 36 s silence). */
+export const LIVENESS_PROBE_FAILURE_STREAK = 3
 
 /** How long after a deferred probe we try again (bounded, coalesced). */
 export const LIVENESS_REPROBE_DELAY_MS = 3_000
@@ -76,9 +76,15 @@ export interface LivenessForceCloseInput {
    * being decided (first failure = 1).
    */
   consecutiveFailures: number
+  /**
+   * A prompt.submit (or replace_queued) ACK is still pending. The backend may be
+   * stalled mid-turn with the user's own message already sent; never force-close
+   * that socket out from under it — let the 30-minute ack budget ride out the stall.
+   */
+  promptSubmitPending?: boolean
 }
 
-export type LivenessForceCloseReason = 'in-flight-work-deferred' | 'failure-streak-exhausted' | 'no-in-flight-work'
+export type LivenessForceCloseReason = 'failure-streak-deferred' | 'failure-streak-exhausted' | 'in-flight-work-deferred' | 'no-in-flight-work' | 'prompt-submit-pending'
 
 export interface LivenessForceCloseDecision {
   close: boolean
@@ -88,20 +94,29 @@ export interface LivenessForceCloseDecision {
 /**
  * Decide whether one liveness-probe failure should force the socket down.
  *
- * - No work in flight            → close immediately (unchanged legacy shape:
- *                                  a dead idle socket buys nothing by waiting).
- * - Work in flight, streak < max → keep the socket; the caller schedules a
- *                                  bounded re-probe ('in-flight-work-deferred').
- * - Work in flight, streak ≥ max → close anyway ('failure-streak-exhausted'):
- *                                  a persistently unresponsive socket must
- *                                  still be rebuilt, never trusted forever.
+ * - Prompt-submit ACK pending      → never close ('prompt-submit-pending'): the
+ *                                    backend may be busy with the user's own turn.
+ * - Streak < max (any work state)  → keep the socket; the caller schedules a
+ *                                    bounded re-probe ('in-flight-work-deferred'
+ *                                    while busy, 'failure-streak-deferred' idle).
+ * - Streak ≥ max                   → close ('failure-streak-exhausted' while
+ *                                    busy, 'no-in-flight-work' idle): a
+ *                                    persistently unresponsive socket must
+ *                                    still be rebuilt, never trusted forever.
  */
 export function decideLivenessForceClose(input: LivenessForceCloseInput): LivenessForceCloseDecision {
   const workingSessionCount = Math.max(0, Math.floor(input.workingSessionCount))
   const consecutiveFailures = Math.max(1, Math.floor(input.consecutiveFailures))
 
-  if (workingSessionCount > 0 && consecutiveFailures < LIVENESS_PROBE_FAILURE_STREAK) {
-    return { close: false, reason: 'in-flight-work-deferred' }
+  if (input.promptSubmitPending) {
+    return { close: false, reason: 'prompt-submit-pending' }
+  }
+
+  if (consecutiveFailures < LIVENESS_PROBE_FAILURE_STREAK) {
+    return {
+      close: false,
+      reason: workingSessionCount > 0 ? 'in-flight-work-deferred' : 'failure-streak-deferred'
+    }
   }
 
   return workingSessionCount > 0

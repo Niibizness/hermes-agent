@@ -115,7 +115,7 @@ test('stale-ticket redial preserves original method/path/body routing inputs and
 
   const fetch = vi.fn(async (connection: FakeDescriptor, requestPath: string, opts: { body?: unknown; method?: string; timeoutMs: number }) => {
     if (connection.gatewayEndpoint?.instance_id === 'pool-work-1') {
-      throw new Error('Gateway ticket bootstrap failed')
+      throw new Error('Gateway ticket owner mismatch')
     }
 
     return { instance: connection.gatewayEndpoint?.instance_id, opts, requestPath }
@@ -157,7 +157,7 @@ test('stale-ticket redial on a primary-routed GET invalidates only the primary d
 
   const fetch = vi.fn(async (connection: FakeDescriptor) => {
     if (connection.gatewayEndpoint?.instance_id === 'primary-1') {
-      throw new Error('Gateway ticket expired')
+      throw new Error('Gateway ticket owner mismatch')
     }
 
     return { instance: connection.gatewayEndpoint?.instance_id }
@@ -189,7 +189,7 @@ test('a remote descriptor is sent once and forgets nothing, even on a stale-look
   const forget = vi.fn()
 
   const fetch = vi.fn(async () => {
-    throw new Error('Gateway ticket bootstrap failed')
+    throw new Error('Gateway ticket owner mismatch')
   })
 
   await expect(

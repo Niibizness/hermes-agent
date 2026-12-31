@@ -199,6 +199,10 @@ interface ResolvedTicketBackend {
 
 const RUNTIME_COMMAND_TIMEOUT_MS = 30_000
 
+/** Backoff between ticket mint retries: a stalled control socket/stall wave is retried, not treated
+ *  as a dead owner (incident 2026-12-31). Three retries after the first attempt. */
+export const GATEWAY_TICKET_RETRY_DELAYS_MS: readonly number[] = [500, 1_000, 2_000]
+
 const runtimeUnavailable = (message: string) => Object.assign(new Error(message), { reason: TICKET_RUNTIME_UNAVAILABLE })
 
 /** Ask an installation launcher for its interpreter; it owns ABI and store selection. */
@@ -328,7 +332,8 @@ export function mintGatewayTicketWithPython(
   backend: { command: string; env?: NodeJS.ProcessEnv },
   cwd: string,
   endpoint: TicketEndpoint,
-  purpose: GatewayTicketPurpose
+  purpose: GatewayTicketPurpose,
+  { retryDelaysMs = GATEWAY_TICKET_RETRY_DELAYS_MS }: { retryDelaysMs?: readonly number[] } = {}
 ): Promise<string> {
   // Identity travels in each request, never in this env: TICKET_SCRIPT resolves `home` from
   // request['endpoint'] and _session_ticket mints from that home, so neither reads HERMES_HOME.
@@ -337,12 +342,44 @@ export function mintGatewayTicketWithPython(
   const env = { ...process.env, ...backend.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
 
   const key = JSON.stringify([backend.command, cwd, Object.entries(env).sort(([a], [b]) => a.localeCompare(b))])
-  let bridge = bridges.get(key)
 
-  if (!bridge) {
-    bridge = new TicketBridge(backend.command, cwd, env, key)
-    bridges.set(key, bridge)
+  const mintOnce = () => {
+    // A transient failure can dispose the helper (exit/EOF); the next attempt starts a fresh one.
+    let bridge = bridges.get(key)
+
+    if (!bridge) {
+      bridge = new TicketBridge(backend.command, cwd, env, key)
+      bridges.set(key, bridge)
+    }
+
+    return bridge.request(endpoint, purpose)
   }
 
-  return bridge.request(endpoint, purpose)
+  return retryGatewayTicketMint(mintOnce, retryDelaysMs)
+}
+
+/** One mint attempt is retried with backoff while the failure is a transient ticket-bridge error;
+ *  a permanent refusal (with a `reason`) or the last attempt surfaces as-is. */
+export async function retryGatewayTicketMint<T>(
+  mint: () => Promise<T>,
+  retryDelaysMs: readonly number[] = GATEWAY_TICKET_RETRY_DELAYS_MS
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await mint()
+    } catch (error) {
+      const delay = retryDelaysMs[attempt]
+
+      if (delay === undefined || !isTransientTicketMintError(error)) {throw error}
+      await new Promise(resolve => setTimeout(resolve, delay))
+    }
+  }
+}
+
+/** Transient ticket-bridge failures a slow main/backend loop produces: retry, never stale-owner. */
+function isTransientTicketMintError(error: unknown): boolean {
+  if ((error as { reason?: string } | null)?.reason) {return false}
+  const message = error instanceof Error ? error.message : String(error ?? '')
+
+  return message === 'Gateway ticket bootstrap failed' || message === 'Gateway ticket request timed out'
 }

@@ -299,7 +299,7 @@ test('a dial against a replaced local gateway forgets the cached endpoint once a
     ensure: async () => endpoints[Math.min(ensures++, 1)],
     forget: async () => { forgotten.push('primary') },
     use: async endpoint => {
-      if (endpoint.instance_id === 'dead') {throw new Error('Gateway ticket bootstrap failed')}
+      if (endpoint.instance_id === 'dead') {throw new Error('Gateway ticket owner mismatch')}
 
       return `ticket-for-${endpoint.instance_id}`
     }
@@ -308,6 +308,29 @@ test('a dial against a replaced local gateway forgets the cached endpoint once a
   expect(result).toBe('ticket-for-alive')
   expect(forgotten).toEqual(['primary'])
   expect(ensures).toBe(2)
+})
+
+test('transient ticket bridge failures are not stale and never forget the descriptor', async () => {
+  const { isStaleLocalGatewayError, redialLocalGateway } = await import('./local-gateway')
+
+  for (const message of ['Gateway ticket bootstrap failed', 'Gateway ticket request timed out']) {
+    expect(isStaleLocalGatewayError(new Error(message))).toBe(false)
+    let ensures = 0
+    let forgets = 0
+
+    await expect(redialLocalGateway({
+      ensure: async () => { ensures++;
+
+
+ return { instance_id: 'alive' } },
+      forget: () => { forgets++ },
+      use: async () => { throw new Error(message) }
+    })).rejects.toThrow(message)
+    expect([ensures, forgets]).toEqual([1, 0])
+  }
+
+  expect(isStaleLocalGatewayError(new Error('Gateway ticket owner mismatch'))).toBe(true)
+  expect(isStaleLocalGatewayError(new Error('Gateway ticket control socket missing'))).toBe(true)
 })
 
 test('a redial whose re-ensure comes back without a gateway endpoint names that, not a TypeError', async () => {

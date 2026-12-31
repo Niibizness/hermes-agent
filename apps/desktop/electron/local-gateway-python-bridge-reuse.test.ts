@@ -61,7 +61,7 @@ function endpoint(home: string) {
   return { profile_id: home, instance_id: 'owner', runtime_protocol: 1, control_home: null }
 }
 
-const mint = (home: string) => mintGatewayTicketWithPython(backend, root, endpoint(home), 'native-http')
+const mint = (home: string, options?: { retryDelaysMs?: readonly number[] }) => mintGatewayTicketWithPython(backend, root, endpoint(home), 'native-http', options)
 
 afterEach(async () => {
   closeGatewayTicketBridges()
@@ -127,11 +127,11 @@ while True:
   await fs.writeFile(wrapper, `#!/bin/sh\nexec "${python}" -u "${helper}"\n`, { mode: 0o755 })
 
   const stub = { command: wrapper, env: { PYTHONPATH: root } }
-  const ask = (name: string) => mintGatewayTicketWithPython(stub, cwd, endpoint(path.join(dir, name)), 'native-http')
+  const ask = (name: string, options?: { retryDelaysMs?: readonly number[] }) => mintGatewayTicketWithPython(stub, cwd, endpoint(path.join(dir, name)), 'native-http', options)
 
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   const before = observed.helpers
-  const stalled = ask('stalled')
+  const stalled = ask('stalled', { retryDelaysMs: [] })
   const verdict = stalled.then(() => undefined, (error: Error) => error)
 
   await vi.advanceTimersByTimeAsync(10_001)
@@ -143,6 +143,40 @@ while True:
   ask('release').catch(() => undefined)
   await expect(ask('alive-two')).resolves.toBe('grant-alive-two')
   expect(observed.helpers - before).toBe(1)
+})
+
+test.skipIf(process.platform === 'win32')('a transient helper failure is retried with backoff and only surfaces after all attempts', async () => {
+  const dir = await shortSocketTmpDir('gw-retry-')
+
+  scratch.push(dir)
+  const count = path.join(dir, 'count')
+  const helper = path.join(dir, 'helper.py')
+  const wrapper = path.join(dir, 'python')
+
+  // First two helper launches exit without answering (bootstrap failed); the third answers.
+  await fs.writeFile(helper, `
+import json, sys
+line = sys.stdin.buffer.readline()
+print(json.dumps({'id': 1, 'ticket': 'grant-after-retry'}), flush=True)
+`)
+  await fs.writeFile(wrapper, `#!/bin/sh
+n=0
+[ -f "${count}" ] && n=$(cat "${count}")
+n=$((n + 1))
+echo "$n" > "${count}"
+if [ "$n" -lt 3 ]; then exit 7; fi
+exec "${python}" -u "${helper}"
+`, { mode: 0o755 })
+  const stub = { command: wrapper, env: { PYTHONPATH: root } }
+  const ask = (retryDelaysMs: readonly number[]) => mintGatewayTicketWithPython(stub, cwd, endpoint(path.join(dir, 'home')), 'native-http', { retryDelaysMs })
+
+  try {
+    await expect(ask([1, 1, 1])).resolves.toBe('grant-after-retry')
+    expect(await fs.readFile(count, 'utf8')).toContain('3')
+  } finally {
+    closeGatewayTicketBridges()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
 })
 
 test.skipIf(process.platform === 'win32')('closeGatewayTicketBridges retires the shared helper', async () => {

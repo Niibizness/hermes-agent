@@ -21,7 +21,7 @@ test.each(['first dial', 'redial', 'same URL'])('checks the transfer destination
   }
   const fetch = vi.fn(async (descriptor: Descriptor) => {
     if (stage === 'redial' && descriptor === original) {
-      throw new Error('Gateway ticket bootstrap failed')
+      throw new Error('Gateway ticket owner mismatch')
     }
     return 'sent'
   })
@@ -53,7 +53,7 @@ test.each(['first dial', 'redial', 'unchanged'])('checks an SSH transfer source 
   const fetch = vi.fn(async () => {
     sentTo.push(row.host)
     if (stage === 'redial' && sentTo.length === 1) {
-      throw new Error('Gateway ticket bootstrap failed')
+      throw new Error('Gateway ticket owner mismatch')
     }
     return 'sent'
   })
@@ -80,7 +80,7 @@ test('a registry request on a retired local gateway re-ensures once and answers 
   const forget = vi.fn(() => { cached = fresh })
 
   const fetch = vi.fn(async (connection: Descriptor, requestPath: string) => {
-    if (connection === stale) {throw new Error('Gateway ticket bootstrap failed')}
+    if (connection === stale) {throw new Error('Gateway ticket owner mismatch')}
 
     return { profiles: [], requestPath }
   })
@@ -98,6 +98,18 @@ test('a registry request on a retired local gateway re-ensures once and answers 
 test('a remote registry request is sent once and never forgets a local descriptor', async () => {
   const remote: Descriptor = { baseUrl: 'https://box.example' }
   const ensure = vi.fn(async () => remote)
+  const forget = vi.fn()
+  const fetch = vi.fn(async () => { throw new Error('Gateway ticket owner mismatch') })
+
+  await expect(sendRegistryApiRequest({ ensure, fetch, forget, pathFor: () => '/api/config' })).rejects.toThrow('Gateway ticket owner mismatch')
+  expect(forget).not.toHaveBeenCalled()
+  expect(ensure).toHaveBeenCalledTimes(1)
+  expect(fetch).toHaveBeenCalledTimes(1)
+})
+
+test('a transient ticket bootstrap failure is not a stale owner: no forget and no retry', async () => {
+  const stale: Descriptor = { baseUrl: 'http://127.0.0.1:1', gatewayEndpoint: { instance_id: 'live' } }
+  const ensure = vi.fn(async () => stale)
   const forget = vi.fn()
   const fetch = vi.fn(async () => { throw new Error('Gateway ticket bootstrap failed') })
 
@@ -122,5 +134,5 @@ test('the redial forgets exactly the descriptor that failed', async () => {
 
   const sent = await sendRegistryApiRequest({ ensure, fetch, forget, pathFor: () => '/api/config' })
   expect(sent.response).toBe('ok')
-  expect(forget).toHaveBeenCalledWith(stale)
+  expect(forget).toHaveBeenCalledWith(stale, true)
 })

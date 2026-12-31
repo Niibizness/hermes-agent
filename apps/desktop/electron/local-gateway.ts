@@ -336,7 +336,21 @@ export function localGatewayConnection(endpoint: GatewayEndpoint) {
 // a second failure is a real error and surfaces to the caller. A pointer mid-rewrite
 // or left by an earlier owner, and a profile home moved since caching, may recover.
 // Unsafe path permissions or types require repair, not another ensure of the same home.
-const STALE_CONTROL_ERRORS = new Set(['Invalid gateway ticket response', 'Invalid gateway control pointer', 'Noncanonical gateway profile'])
+//
+// Only STRUCTURAL failures mean the cached owner is gone. Transient ticket-bridge
+// failures ("Gateway ticket bootstrap failed" / "Gateway ticket request timed out")
+// are a slow or stalled main/backend loop, not a different owner: re-ensuring the
+// gateway on them discarded a live descriptor and re-ran the whole boot path in a
+// burst (incident 2026-12-31, 55-63 re-ensures/day). They are retried inside the
+// bridge and surface without forgetting the descriptor.
+const STALE_CONTROL_ERRORS = new Set([
+  'Invalid gateway ticket response',
+  'Invalid gateway control pointer',
+  'Noncanonical gateway profile',
+  'Gateway ticket control socket missing',
+  'Gateway ticket owner mismatch',
+  'Gateway ticket channel is closed'
+])
 
 // The live owner refusing a profile it does not serve (`gateway.standalone: true`, a parked profile)
 // is an answer, not a stale owner: re-ensuring cannot make it serve that profile, and forgetting the
@@ -353,17 +367,31 @@ const unservedProfileError = (home: string) => new Error(`The gateway does not s
  *  says nothing about the gateway, so starting it again cannot help. */
 export const TICKET_RUNTIME_UNAVAILABLE = 'ticket_runtime_unavailable'
 
-export function isStaleLocalGatewayError(error: unknown): boolean {
+/** Whether `error` proves the cached local owner is gone (a structural stale error or a
+ *  ticket reply naming another owner/instance). Transient ticket-bridge failures are not. */
+export function isStructuralLocalGatewayError(error: unknown): boolean {
   if ((error as { reason?: string } | null)?.reason === TICKET_RUNTIME_UNAVAILABLE) {return false}
   const message = error instanceof Error ? error.message : String(error ?? '')
 
-  return message.startsWith('Gateway ticket') || STALE_CONTROL_ERRORS.has(message)
+  return STALE_CONTROL_ERRORS.has(message)
+}
+
+export function isStaleLocalGatewayError(error: unknown): boolean {
+  return isStructuralLocalGatewayError(error)
+}
+
+/** Transient ticket-bridge failure: retried in local-gateway-python, never a stale owner. */
+export function isTransientLocalGatewayError(error: unknown): boolean {
+  const reason = (error as { reason?: string } | null)?.reason
+  const message = error instanceof Error ? error.message : String(error ?? '')
+
+  return !reason && (message === 'Gateway ticket bootstrap failed' || message === 'Gateway ticket request timed out')
 }
 
 export async function redialLocalGateway<TEndpoint, TResult>(deps: {
   ensure: () => Promise<TEndpoint>
   /** Retires `failed`, the descriptor whose owner is gone, and nothing else. */
-  forget: (failed: TEndpoint) => Promise<void> | void
+  forget: (failed: TEndpoint, structural?: boolean) => Promise<void> | void
   use: (endpoint: TEndpoint) => Promise<TResult>
 }): Promise<TResult> {
   const first = await deps.ensure()
@@ -372,7 +400,7 @@ export async function redialLocalGateway<TEndpoint, TResult>(deps: {
     return await deps.use(first)
   } catch (error) {
     if (!isStaleLocalGatewayError(error)) {throw error}
-    await deps.forget(first)
+    await deps.forget(first, isStructuralLocalGatewayError(error))
 
     return deps.use(await deps.ensure())
   }
@@ -382,7 +410,7 @@ export async function redialLocalGateway<TEndpoint, TResult>(deps: {
  *  `prepare`, re-ensuring once when the cached owner is gone (`redialLocalGateway`). */
 export function localGatewayDial<T extends { baseUrl: string; gatewayEndpoint?: GatewayEndpoint }>(opts: {
   ensure: () => Promise<T>
-  forget: (failed: T) => Promise<void> | void
+  forget: (failed: T, structural?: boolean) => Promise<void> | void
   launchHome: string
   mint?: typeof mintLocalGatewayTicket
   prepare: (baseUrl: string, ticket: string) => string
@@ -870,6 +898,9 @@ export async function mintLocalGatewayTicket(endpoint: GatewayEndpoint, purpose:
 
         if (reply.ok === false && reply.error === TICKET_BINDING_REJECTED) {
           reject(unservedProfileError(home))
+        } else if (reply.ok && reply.protocol === 1 && reply.id === 1 && typeof grant?.instance_id === 'string'
+            && grant.instance_id && grant.instance_id !== endpoint.instance_id) {
+          reject(new Error('Gateway ticket owner mismatch'))
         } else if (!reply.ok || reply.protocol !== 1 || reply.id !== 1 || grant?.instance_id !== endpoint.instance_id || grant?.profile_id !== home || typeof grant?.ticket !== 'string') {
           throw new Error('Invalid gateway ticket')
         } else {
