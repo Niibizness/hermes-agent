@@ -32,7 +32,6 @@ from hermes_cli.cli_output import line_input
 from hermes_cli.colors import Colors, color
 from hermes_cli import managed_scope
 from hermes_cli.default_soul import DEFAULT_SOUL_MD, is_legacy_template_soul
-from hermes_cli.dotenv_parser import replace_dotenv_assignment
 from hermes_cli.left_core_migration import profile_env_names as _left_core_profile_env
 from hermes_cli.secret_prompt import masked_secret_prompt
 # Managed-mode, container and HERMES_UID/GID policy live in hermes_constants (import-safe);
@@ -48,8 +47,8 @@ from utils.files import read_regular_text
 from hermes_cli.config_set_scalars import _legacy_boolean_word, _looks_structured_value, parse_setting_text
 from hermes_cli.config_issues import ConfigIssue, _issue
 from hermes_cli.config_env_refs import (
-    _ENV_REF_RE, _env_ref_lookup, _env_ref_var_name, _expand_env_vars, env_snapshot_current, expand_config_refs,
-    one_override_scope_per_read, process_env_key, typed_ref_unchanged,
+    _ENV_REF_RE, _env_ref_lookup, _env_ref_var_name, _expand_env_vars, env_ref_scan_text, env_snapshot_current,
+    expand_config_refs, one_override_scope_per_read, process_env_key, typed_ref_unchanged,
 )
 from hermes_cli.config_credential_values import (
     _check_non_ascii_credential, normalize_env_value_for_write, refuse_redacted_config_credentials,
@@ -519,8 +518,8 @@ def _ensure_default_soul_md(home: Path) -> None:
     A SOUL.md the user actually customized is never touched."""
     soul_path = home / "SOUL.md"
     if soul_path.exists():
-        try:
-            existing = soul_path.read_text(encoding="utf-8-sig")
+        try:  # read_regular_text refuses a FIFO SOUL.md; read_text would block in open() (#180417)
+            existing = read_regular_text(soul_path)
         except (OSError, UnicodeDecodeError):
             return
         if not is_legacy_template_soul(existing):
@@ -1346,7 +1345,7 @@ def _env_ref_snapshot(obj, snapshot=None):
     if snapshot is None:
         snapshot = {}
     if isinstance(obj, str):
-        for raw in _ENV_REF_RE.findall(obj):
+        for raw in _ENV_REF_RE.findall(env_ref_scan_text(obj)):
             name = _env_ref_var_name(raw)
             if name is not None:
                 snapshot[name] = _env_ref_lookup(name)
@@ -1379,7 +1378,7 @@ def _preserve_env_ref_templates(current, raw, loaded_expanded=None):
     loaded (expanded) config never writes the plaintext secret back to ``config.yaml``."""
     if typed_ref_unchanged(current, raw, loaded_expanded):  # ``enabled: ${X}`` loaded as a bool/int/list
         return raw
-    if isinstance(current, str) and isinstance(raw, str) and _ENV_REF_RE.search(raw):
+    if isinstance(current, str) and isinstance(raw, str) and _ENV_REF_RE.search(env_ref_scan_text(raw)):
         if current in (raw, loaded_expanded) or _expand_env_vars(raw) == current:
             return raw
         return current
@@ -2227,9 +2226,7 @@ def _env_line_defines_key(line: str, key: str, *, is_windows: Optional[bool] = N
     ``load_env()`` accepts the bash-compatible ``export KEY=value`` form (#6659), so the writers must
     recognise the same shape.
     """
-    stripped = line.strip()
-    if stripped.startswith("export "):
-        stripped = stripped[7:].lstrip()
+    stripped = re.sub(r"^export\s+", "", line.strip())  # a tab counts, as in python-dotenv
     assigned_key, separator, _value = stripped.partition("=")
     if not separator:
         return False
@@ -2314,10 +2311,16 @@ def save_env_value(key: str, value: str, env_path: Optional[Path] = None):
     value = normalize_env_value_for_write(key, value)
     ensure_hermes_home()
     env_path = Path(env_path) if env_path is not None else get_env_path()
+    from hermes_cli.env_loader import save_whole_dotenv_assignment
     with _env_write_lock(env_path):
-        lines = _read_env_lines(env_path) if env_path.exists() else []
-        lines = replace_dotenv_assignment("".join(lines), key, _quote_env_value(value), _env_var_policy_name)
-        _write_env_lines(env_path, lines, preserve_mode=env_path.exists(), newline="")
+        exists, new_line = env_path.exists(), f"{key}={_quote_env_value(value)}\n"
+        if not (exists and save_whole_dotenv_assignment(env_path, key, new_line, _write_env_lines)):
+            lines = _read_env_lines(env_path) if exists else []
+            # The loader is last-wins: keep the first line of the key, drop its later ones (#8270).
+            hits = [i for i, line in enumerate(lines) if _env_line_defines_key(line, key)]
+            lines = [line for i, line in enumerate(lines) if i not in hits]
+            lines.insert(hits[0] if hits else len(lines), new_line)
+            _write_env_lines(env_path, lines, preserve_mode=exists)
     _publish_env_value(key, value)
     invalidate_env_cache()
 
