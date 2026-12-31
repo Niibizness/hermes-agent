@@ -5,7 +5,8 @@ from unittest.mock import patch
 
 from agent.codex_responses_adapter import estimate_native_responses_preflight_tokens
 from agent.compaction.context_accounting import capture_usage_anchor
-from agent.compaction.turn.preflight_flow import TurnCompactionGuard, compress_after_tool_results
+from agent.compaction.turn.post_tool import compress_after_tool_results
+from agent.compaction.turn.preflight_flow import TurnCompactionGuard
 from agent.compaction.ui.display import compute_session_context_breakdown
 from agent.model_metadata import estimate_request_tokens_rough
 from agent.turn_context import _preflight_request_tokens
@@ -73,7 +74,7 @@ def _history_with_checkpoint():
 
 def test_post_tool_generic_pressure_counts_system_and_tools_once(monkeypatch):
     observed = []
-    compressor = SimpleNamespace(last_prompt_tokens=0, should_compress=lambda n: observed.append(n))
+    compressor = SimpleNamespace(context_length=128_000, last_prompt_tokens=0, should_compress=lambda n: observed.append(n))
     agent = _codex_agent(api_mode="chat_completions", context_compressor=compressor,
                          tools=[{"type": "function", "function": {"name": "lookup", "description": "tool" * 50}}])
     monkeypatch.setattr("agent.compaction._feasibility.ensure_compression_feasibility_checked", lambda *_: None)
