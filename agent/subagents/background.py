@@ -9,6 +9,7 @@ crash-recovery wiring. Only the async lifecycle lives here; the child run is an 
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import contextvars
 import logging
@@ -431,6 +432,12 @@ def restore_undelivered_completions(target_queue) -> int:
             return 0
     with _DB_LOCK, _ledger() as store:
         return _offer_pending(store.coordination.take_replayable_completions(), target_queue, startup=True)
+
+
+async def restore_undelivered_completions_async(target_queue) -> int:
+    """``restore_undelivered_completions`` for the event loop: its ledger reads and recovery write are
+    synchronous SessionDB storage calls, so they run on a worker thread instead of parking the loop."""
+    return await asyncio.to_thread(restore_undelivered_completions, target_queue)
 
 
 def _offer_pending(completions, target_queue, *, startup: bool = False) -> int:

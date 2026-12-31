@@ -199,3 +199,88 @@ async def test_restart_finalizes_valid_webhook_past_a_corrupt_admission_row():
         assert authority.persistence.admissions.unfinalized_webhook_admissions() == [row["admission_id"]]
         assert await recover_webhook_finalizations(restarted) == {sid: "finalized"}
         assert authority.persistence.sessions.get(sid).end_reason == "webhook_complete"
+
+
+@pytest.mark.asyncio
+async def test_restart_webhook_finalization_reads_run_off_the_event_loop():
+    """The admission scan, row read, route lookup and finalizing write all run on workers."""
+    import hermes_state_loop_guard as guard
+    async with settled_before_finalizer() as (_client, _body, _headers, runner, authority, row):
+        from gateway.platforms.webhook_ingress import recover_webhook_finalizations
+        from gateway.session_authority import initialize_session_authority
+
+        restarted = await initialize_session_authority(
+            runner,
+            profile_id=authority.profile_id,
+            instance_id="replacement-owner",
+            persistence=authority.persistence,
+        )
+        restarted._schedule = lambda *_args: None
+        guard.install("record")
+        guard.clear()
+        try:
+            results = await recover_webhook_finalizations(restarted)
+            recorded = guard.recorded()
+        finally:
+            guard.uninstall()
+        assert results == {row["target_session_id"]: "finalized"}
+        assert recorded == []
+
+
+@pytest.mark.asyncio
+async def test_restart_webhook_finalization_does_not_block_the_event_loop(monkeypatch):
+    """A stalled admission scan must not stop the owner loop's heartbeat."""
+    import threading
+    async with settled_before_finalizer() as (_client, _body, _headers, runner, authority, row):
+        from gateway.platforms.webhook_ingress import recover_webhook_finalizations
+        from gateway.session_authority import initialize_session_authority
+
+        restarted = await initialize_session_authority(
+            runner,
+            profile_id=authority.profile_id,
+            instance_id="replacement-owner",
+            persistence=authority.persistence,
+        )
+        restarted._schedule = lambda *_args: None
+        admissions = restarted.persistence.admissions
+        entered, release = threading.Event(), threading.Event()
+        beats = 0
+        beats_while_stalled = []
+        stop = False
+        real_scan = admissions.unfinalized_webhook_admissions
+
+        def stalled_scan():
+            entered.set()
+            release.wait(3)
+            beats_while_stalled.append(beats)
+            return real_scan()
+
+        monkeypatch.setattr(admissions, "unfinalized_webhook_admissions", stalled_scan)
+
+        async def heartbeat():
+            nonlocal beats
+            while not stop:
+                beats += 1
+                await asyncio.sleep(0.01)  # health: allow HX013 -- the heartbeat tick is what proves the loop stayed responsive
+
+        async def control():
+            await asyncio.to_thread(entered.wait, 5)
+            await asyncio.sleep(0.12)  # health: allow HX013 -- lets the heartbeat tick while the worker is deliberately stalled
+            release.set()
+
+        heartbeat_task = asyncio.create_task(heartbeat())
+        await asyncio.sleep(0)
+        beats_before = beats
+        work = asyncio.create_task(recover_webhook_finalizations(restarted))
+        control_task = asyncio.create_task(control())
+        try:
+            results = await asyncio.wait_for(work, 10)
+            await control_task
+        finally:
+            release.set()
+            stop = True
+            await heartbeat_task
+        assert results == {row["target_session_id"]: "finalized"}
+        assert beats_while_stalled and beats_while_stalled[0] > beats_before + 2, (
+            "the event loop stopped ticking while the webhook admission scan was stalled"
+        )

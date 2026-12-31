@@ -584,6 +584,10 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         from gateway.run_restored_delivery import resume_pending_candidates
         return resume_pending_candidates(self, platform)
 
+    async def _resume_pending_candidates_async(self, platform=None) -> Optional[list]:
+        from gateway.run_restored_delivery import resume_pending_candidates_async
+        return await resume_pending_candidates_async(self, platform)
+
     def _resume_owner_authorized(self, session_key: str, source) -> bool:
         """Validate the session owner against the CURRENT allowlist: a session created before the
         allowlist existed (or whose owner was since removed) must not silently receive a full agent
@@ -656,6 +660,17 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         if scheduled:
             logger.info("Scheduled auto-resume for %d restart-interrupted session(s)", scheduled)
         return scheduled
+
+    async def _schedule_resume_pending_sessions_async(self, platform=None, *, candidates=None, started=None) -> int:
+        """``_schedule_resume_pending_sessions`` with candidate enumeration off the event loop: the
+        ledger probe and store load are synchronous SessionDB reads, so they run in a worker thread,
+        then the synchronous claim pass schedules the same way."""
+        if candidates is None:
+            candidates = await self._resume_pending_candidates_async(platform)
+            if candidates is None:
+                return 0
+        return self._schedule_resume_pending_sessions(
+            platform=platform, candidates=candidates, started=started)
 
     def _startup_should_abort(self) -> bool:
         from gateway.run_common import startup_should_abort
@@ -1185,8 +1200,8 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         # The gateway owns delegation state: replay durable completions the previous
         # process never delivered. Explicit here, never at tools import (clients).
         with _log_suppressed(logging.WARNING, "Could not restore async delegation completions: %s"):
-            from agent.subagents.background import restore_undelivered_completions
-            restore_undelivered_completions(process_registry.completion_queue)
+            from agent.subagents.background import restore_undelivered_completions_async
+            await restore_undelivered_completions_async(process_registry.completion_queue)
         # Recover the turns the last process left marked (in flight, or reply not yet ledgered).
         # SKIP after a clean exit — the previous process already drained.
         _clean_marker = _hermes_home / ".clean_shutdown"
@@ -1560,7 +1575,7 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
             recover_gateway_pending(self)
         # Auto-resume restart-interrupted sessions (ledger-answered ones were cleared above); a failed
         # auto-resume stays visible on the next user message.
-        self._schedule_resume_pending_sessions()
+        await self._schedule_resume_pending_sessions_async()
         await self._finish_startup_restore()
         from gateway.run_runtime import recover_gateway_native_sessions
         await recover_gateway_native_sessions(self)

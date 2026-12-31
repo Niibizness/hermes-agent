@@ -758,7 +758,7 @@ class GatewaySecondaryReconnectMixin:
                             # channels, and sessions boot skipped for this offline adapter wait for this call.
                             self._schedule_restart_notice_replay()
                             try:
-                                self._schedule_resume_pending_sessions(platform=platform)
+                                await self._schedule_resume_pending_sessions_async(platform=platform)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                             except Exception:
                                 logger.debug("resume-pending reschedule after %s reconnect failed (profile: %s)",
                                              platform.value, profile_name, exc_info=True)

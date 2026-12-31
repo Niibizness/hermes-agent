@@ -305,7 +305,7 @@ class TestPlatformReconnectWatcher:
             Platform.TELEGRAM
         )
         runner._schedule_resume_pending_sessions.assert_called_once_with(
-            platform=Platform.TELEGRAM
+            platform=Platform.TELEGRAM, candidates=[], started=None
         )
 
 

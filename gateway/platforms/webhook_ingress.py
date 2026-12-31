@@ -404,22 +404,24 @@ async def recover_webhook_finalizations(authority):
 
     admissions = authority_store(authority).admissions
     results = {}
-    for admission_id in admissions.unfinalized_webhook_admissions():
-        record = admissions.get(admission_id=admission_id)
+    # The scanned id list and each row read are synchronous SessionDB reads; keep them off the loop.
+    for admission_id in await asyncio.to_thread(admissions.unfinalized_webhook_admissions):
+        record = await asyncio.to_thread(admissions.get, admission_id=admission_id)
         if record is None:
             continue
         row = asdict(record)
         sid = row['target_session_id']
         try:
             envelope = row['payload']['native_text_v1']
-            entry = authority.runner.session_store.lookup_by_session_key(envelope['route'])
-            if entry is None or authority.logical_owner(entry.session_id) != sid:
+            entry = await asyncio.to_thread(
+                authority.runner.session_store.lookup_by_session_key, envelope['route'])
+            if entry is None or await asyncio.to_thread(authority.logical_owner, entry.session_id) != sid:
                 raise AuthorityRefusal('admission_conflict')
             adapter = authority.runner._adapter_for_source(entry.origin) if entry.origin is not None else None
-            target = authority.physical_target(SessionRef(authority.profile_id, sid))
+            target = await asyncio.to_thread(authority.physical_target, SessionRef(authority.profile_id, sid))
             await check_native_route(authority.runner, row['payload'], target, entry.origin, adapter)
-            results[sid] = 'finalized' if finalize_webhook(
-                authority, authority._receipt(row)) else 'unchanged'
+            results[sid] = 'finalized' if await asyncio.to_thread(
+                finalize_webhook, authority, authority._receipt(row)) else 'unchanged'
         except (KeyError, AuthorityRefusal):
             results[sid] = 'unavailable'
     return results

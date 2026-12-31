@@ -22,7 +22,7 @@ async def boot_owes_a_message(runner: Any) -> bool:
         if await asyncio.to_thread(lambda: ledger_enabled() and bool(pending_resume_sessions())):
             return True
         store = runner.session_store
-        store._ensure_loaded()
+        await asyncio.to_thread(store._ensure_loaded)
         with store._lock:
             return any(entry.resume_pending and not entry.suspended for entry in store._entries.values())
     except Exception:  # health: allow BLE001 -- the claim and resume_pending_candidates report the same failure next
@@ -37,33 +37,21 @@ def answers_interrupted_turn(store: Any, session_key: str, held_since: Optional[
     return started is None or held_since is None or held_since >= started.timestamp()
 
 
-def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None) -> Optional[list]:
-    """Snapshot pending entries unless enumeration fails or the boot loop breaker trips."""
-    relay = runner._primary_adapters().get(Platform.RELAY) if platform == Platform.RELAY else None
-    fronts = getattr(relay, "fronts_platform", None)
-    try:
-        runner.session_store._ensure_loaded()
-        from gateway.delivery_ledger import ledger_enabled, pending_resume_sessions
-        # A saved reply still owed for a session means its turn was answered: recovery delivers
-        # that reply, and a resume here would generate a second one.
-        with runner.session_store._lock:
-            turn_starts = {key: entry.resume_turn_started_at.timestamp() for key, entry in
-                           runner.session_store._entries.items() if entry.resume_turn_started_at}
-        owed = pending_resume_sessions(turn_starts) if ledger_enabled() else set()
-        with runner.session_store._lock:
-            candidates = [
-                entry for entry in runner.session_store._entries.values()
-                if entry.resume_pending
-                and not entry.suspended
-                and entry.origin is not None
-                and entry.resume_reason in runner._AUTO_RESUME_REASONS
-                and (platform is None or entry.origin.platform == platform
-                     or (callable(fronts) and fronts(entry.origin.platform)))
-                and entry.session_key not in owed
-            ]
-    except Exception as exc:
-        logger.warning("Failed to enumerate resume-pending sessions: %s", exc, exc_info=True)
-        return None
+def _candidate_entries(runner: Any, platform: Optional[Platform], fronts: Any, owed: set) -> list:
+    with runner.session_store._lock:
+        return [
+            entry for entry in runner.session_store._entries.values()
+            if entry.resume_pending
+            and not entry.suspended
+            and entry.origin is not None
+            and entry.resume_reason in runner._AUTO_RESUME_REASONS
+            and (platform is None or entry.origin.platform == platform
+                 or (callable(fronts) and fronts(entry.origin.platform)))
+            and entry.session_key not in owed
+        ]
+
+
+def _record_restart_loop_boot(runner: Any, candidates: list) -> Optional[list]:
     # Only boots with interrupted sessions count; a tripped boot still serves inbound. One process
     # is one boot: adapter reconnects and later platforms reuse its verdict instead of each
     # recording another boot and tripping the breaker on themselves.
@@ -81,6 +69,48 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None) 
         if tripped:
             return None
     return candidates
+
+
+def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None) -> Optional[list]:
+    """Snapshot pending entries unless enumeration fails or the boot loop breaker trips."""
+    relay = runner._primary_adapters().get(Platform.RELAY) if platform == Platform.RELAY else None
+    fronts = getattr(relay, "fronts_platform", None)
+    try:
+        runner.session_store._ensure_loaded()
+        from gateway.delivery_ledger import ledger_enabled, pending_resume_sessions
+        # A saved reply still owed for a session means its turn was answered: recovery delivers
+        # that reply, and a resume here would generate a second one.
+        with runner.session_store._lock:
+            turn_starts = {key: entry.resume_turn_started_at.timestamp() for key, entry in
+                           runner.session_store._entries.items() if entry.resume_turn_started_at}
+        owed = pending_resume_sessions(turn_starts) if ledger_enabled() else set()
+        candidates = _candidate_entries(runner, platform, fronts, owed)
+    except Exception as exc:
+        logger.warning("Failed to enumerate resume-pending sessions: %s", exc, exc_info=True)
+        return None
+    return _record_restart_loop_boot(runner, candidates)
+
+
+async def resume_pending_candidates_async(runner: Any, platform: Optional[Platform] = None) -> Optional[list]:
+    """``resume_pending_candidates`` for the event loop: the store load and the ledger probe (synchronous
+    SessionDB reads) run in a worker thread; entry selection and the loop breaker stay on the loop."""
+    relay = runner._primary_adapters().get(Platform.RELAY) if platform == Platform.RELAY else None
+    fronts = getattr(relay, "fronts_platform", None)
+    try:
+        await asyncio.to_thread(runner.session_store._ensure_loaded)
+        from gateway.delivery_ledger import ledger_enabled, pending_resume_sessions
+        # A saved reply still owed for a session means its turn was answered: recovery delivers
+        # that reply, and a resume here would generate a second one.
+        with runner.session_store._lock:
+            turn_starts = {key: entry.resume_turn_started_at.timestamp() for key, entry in
+                           runner.session_store._entries.items() if entry.resume_turn_started_at}
+        owed = await asyncio.to_thread(
+            lambda: pending_resume_sessions(turn_starts) if ledger_enabled() else set())
+        candidates = _candidate_entries(runner, platform, fronts, owed)
+    except Exception as exc:
+        logger.warning("Failed to enumerate resume-pending sessions: %s", exc, exc_info=True)
+        return None
+    return _record_restart_loop_boot(runner, candidates)
 
 
 def resumable(runner: Any, entry: Any, window: float, *, recheck: bool = False) -> Optional[tuple]:
