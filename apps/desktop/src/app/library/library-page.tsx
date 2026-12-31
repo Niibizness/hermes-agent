@@ -30,11 +30,13 @@ import { useRouteEnumParam } from '../hooks/use-route-enum-param'
 import { PageHeader, PageHeaderSentinel, PageStickyBar, PageTabs, usePageStickyTitle } from '../redesign/page-header'
 import { PageCard, PageSection, PageSectionHeader } from '../redesign/page-section'
 
+import { ItemSourceDialog } from './item-source-dialog'
 import { chatOfItem, downloadItem, openFileItem, openItemChat } from './library-actions'
 import { attachLibraryItemToDraft } from './library-attach'
 import {
   activeFilters,
   browseItems,
+  browseScope,
   bulkBrowse,
   initialBrowse,
   LibraryBrowse,
@@ -44,12 +46,15 @@ import {
 import { ImageGrid, ItemGrid, ItemTable, Pager } from './library-collections'
 import { useLibraryCopy } from './library-copy'
 import { filePreviewKind } from './library-file-kind'
+import { LibraryHistory } from './library-history'
 import { forgetImageReads } from './library-image-reads'
 import { ItemPreview, usePreviewedItem } from './library-item-preview'
 import { useLibraryPreviewCopy } from './library-preview-copy'
 import { usePreviewBeside } from './library-preview-parts'
 import { LibrarySelectionScope, useLibrarySelection } from './library-selection'
+import { LibraryTextResults, textHitKey } from './library-text-results'
 import { useItemIndex } from './use-item-index'
+import { useLibraryTextSearch } from './use-library-text-search'
 
 const IMAGE_PAGE = 24
 const TABLE_PAGE = 100
@@ -58,6 +63,8 @@ const ALL_IMAGES = 4
 const ALL_ROWS = 6
 /** All's table strips, each the head of its own tab. */
 const TABLE_KINDS = ['file', 'link'] as const
+/** The tabs that list a passage found inside a file: elsewhere a hit cannot stand in for "no matches". */
+const INSIDE_TABS: Partial<Record<ArtifactFilter, true>> = { all: true, file: true }
 
 // Filter tabs now render horizontally via Foundations 03.1 PageTabs (HADESK-265 §6).
 
@@ -209,13 +216,15 @@ interface LibraryStateProps {
   loading: boolean
   /** The search that found nothing ('' when none is typed). */
   noMatches: string
+  /** Search inside files found some, so "no matches" would be wrong. */
+  foundInside: boolean
   shown: number
   onRetry: () => void
 }
 
 /** What the stage shows under its header: the error (over whatever was found before), the first
  *  load's skeleton, an empty or no-match state, or the items. */
-function LibraryState({ body, error, filtered, loading, noMatches, onRetry, shown }: LibraryStateProps) {
+function LibraryState({ body, error, filtered, foundInside, loading, noMatches, onRetry, shown }: LibraryStateProps) {
   const { t } = useI18n()
   const copy = useLibraryCopy()
 
@@ -240,6 +249,7 @@ function LibraryState({ body, error, filtered, loading, noMatches, onRetry, show
         body
       ) : (
         !error &&
+        !foundInside &&
         (filtered ? (
           <EmptyState description={t.catalog.tryAnother} title={copy.noMatchesTitle} />
         ) : noMatches ? (
@@ -284,16 +294,27 @@ export function LibraryPage(props: ComponentProps<'section'>) {
   const ordered = useMemo(() => browseItems(items, chats, filters), [items, chats, filters])
   const selection = useLibrarySelection(items, chats)
 
+  // The browse filters decide which files a search may read; its sort is only a display order, so
+  // the newest files are still the ones the 200-file cap keeps.
+  const searchable = useMemo(
+    () => (filters.sort === 'newest' ? ordered : [...ordered].sort((a, b) => b.timestamp - a.timestamp)),
+    [filters.sort, ordered]
+  )
+
+  const typed = useDeferredValue(searchText).trim()
+  const query = normalize(typed)
+  const inside = useLibraryTextSearch(searchable, chats, typed, browseScope(filters))
+
   const refreshItems = useCallback(() => {
+    inside.clear()
     forgetImageReads()
 
     return checkIndex()
-  }, [checkIndex])
+  }, [checkIndex, inside])
 
   useEffect(() => forgetImageReads, [])
   useRefreshHotkey(() => void refreshItems())
 
-  const query = normalize(useDeferredValue(searchText))
   const { images, rows, counts, results } = useMemo(() => {
     const counts = { all: 0, image: 0, file: 0, link: 0 }
     const images: ArtifactRecord[] = []
@@ -320,7 +341,40 @@ export function LibraryPage(props: ComponentProps<'section'>) {
   const pageCount = Math.max(1, Math.ceil(results.length / pageSize(filters.view, tab)))
 
   const page = Math.min(pages[tab], pageCount)
-  const previewed = usePreviewedItem(preview, images, rows)
+
+  // A file found by its text need not match the search by name, so it can be missing from `rows`.
+  const foundFiles = useMemo(() => inside.scan?.hits.map(hit => hit.item) ?? [], [inside.scan])
+
+  // The machine and profile each item came from: a chat copied to another one names the same file,
+  // and id, twice.
+  const machineOf = useMemo(() => {
+    const machine = new Map<ArtifactRecord, string>()
+
+    for (const chat of Object.values(chats)) {
+      for (const item of chat.items) {
+        machine.set(item, `${chat.connectionId ?? ''}\n${chat.profile}`)
+      }
+    }
+
+    return machine
+  }, [chats])
+  // A refresh replaces the records in `chats`, while a hit keeps the one it was found on; the hit's
+  // own owner keeps the two spelling the same file.
+  const hitOwner = useMemo(() => {
+    const machine = new Map<ArtifactRecord, string>()
+
+    for (const hit of inside.scan?.hits ?? []) {
+      machine.set(hit.item, `${hit.machine}\n${hit.profile}`)
+    }
+
+    return machine
+  }, [inside.scan])
+  const itemKey = useCallback(
+    (item: ArtifactRecord) => `${machineOf.get(item) ?? hitOwner.get(item) ?? ''}\n${item.id}`,
+    [hitOwner, machineOf]
+  )
+
+  const previewed = usePreviewedItem(preview, images, rows, foundFiles, itemKey)
   const beside = usePreviewBeside() && previewed !== null
 
   const closePreview = useCallback(() => {
@@ -328,16 +382,20 @@ export function LibraryPage(props: ComponentProps<'section'>) {
   }, [])
 
   const openPreview = useCallback(
-    (item: ArtifactRecord) => {
-      returnTo.current = { id: item.id, top: scrollNode?.scrollTop ?? 0 }
-      setPreview(item.id)
+    (item: ArtifactRecord, returnId = item.id) => {
+      returnTo.current = { id: returnId, top: scrollNode?.scrollTop ?? 0 }
+      setPreview(itemKey(item))
     },
-    [scrollNode]
+    [itemKey, scrollNode]
   )
 
-  // The previewed item left the list (a refresh dropped its chat): close it here, so neither view
-  // reopens by itself should the item come back.
-  if (preview !== null && !previewed) {
+  // The previewed item left the Library (a refresh dropped its chat): close it here, so neither view
+  // reopens by itself should the item come back. Ask the chats, not `items`: that list keeps only the
+  // newest mention of a repeated file, while a filtered source lists its own older mention.
+  const stillIndexed =
+    preview === null || Object.values(chats).some(chat => chat.items.some(item => itemKey(item) === preview))
+
+  if (!stillIndexed) {
     closePreview()
   }
 
@@ -406,9 +464,9 @@ export function LibraryPage(props: ComponentProps<'section'>) {
     [chats]
   )
   const openItem = useCallback(
-    (item: ArtifactRecord) => {
+    (item: ArtifactRecord, returnId?: string) => {
       if (filePreviewKind(item)) {
-        openPreview(item)
+        openPreview(item, returnId)
 
         return
       }
@@ -416,6 +474,25 @@ export function LibraryPage(props: ComponentProps<'section'>) {
       void openFileItem(item, chatOfItem(chats, item))
     },
     [chats, openPreview]
+  )
+
+  // An item picked in another's details: list its own kind unfiltered, so its preview has a place.
+  const openRelated = useCallback(
+    (item: ArtifactRecord) => {
+      const listed = items.find(entry => entry.id === item.id)
+
+      if (!listed || (item.kind !== 'image' && !filePreviewKind(item))) {
+        void openFileItem(item, chatOfItem(chats, item))
+
+        return
+      }
+
+      setSearchText('')
+      setBrowse(current => ({ ...current, chat: '', connection: '', days: '', profile: '' }))
+      selectTab(tab === 'all' ? tab : item.kind)
+      openPreview(listed)
+    },
+    [chats, items, openPreview, selectTab, tab]
   )
 
   const loading = items.length === 0 && (index.checkedAt === null || index.refreshing) && !index.error
@@ -442,6 +519,8 @@ export function LibraryPage(props: ComponentProps<'section'>) {
       escapeClears
       inputRef={searchRef}
       onChange={value => {
+        // A preview this list no longer shows must not come back with the next search.
+        setPreview(null)
         setSearchText(value)
         setPages({ all: 1, image: 1, file: 1, link: 1 })
       }}
@@ -493,7 +572,7 @@ export function LibraryPage(props: ComponentProps<'section'>) {
       onDownload={download}
       onOpenChat={openChat}
       onOpenExternal={openFileExternal}
-      onPreview={setPreview}
+      onPreview={item => setPreview(itemKey(item))}
       previewed={previewed}
     />
   )
@@ -537,25 +616,41 @@ export function LibraryPage(props: ComponentProps<'section'>) {
               chats={chats}
               filters={filters}
               onChange={next => {
+                setPreview(null)
                 setBrowse(next)
                 setPages({ all: 1, image: 1, file: 1, link: 1 })
               }}
             />
           )}
+          <LibraryTextResults
+            chats={chats}
+            onOpen={hit => openItem(hit.item, textHitKey(hit))}
+            search={inside}
+            tab={tab}
+          />
           <LibraryState
             body={body}
             error={index.error}
             filtered={activeFilters(filters) > 0}
+            foundInside={Boolean(INSIDE_TABS[tab] && inside.scan?.hits.length)}
             loading={loading}
             noMatches={query ? searchText : ''}
             onRetry={() => void refreshItems()}
             shown={images.length + rows.length}
+          />
+          <LibraryHistory
+            checkedAt={index.checkedAt}
+            history={index.history}
+            loading={loading}
+            onRetry={refreshItems}
           />
         </div>
       )}
 
       {/* One element in both places: moving the preview would reload its document and restart its clip. */}
       {previewView && <div {...previewContainer(beside, previewCopy.pane)}>{previewView}</div>}
+
+      <ItemSourceDialog chats={chats} onOpen={openRelated} />
     </section>
   )
 }
