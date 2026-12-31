@@ -543,6 +543,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       microphoneStartFailed: string
       microphoneUnsupported: string
       noMicrophone: string
+      chosenMicrophoneMissing: (name: string) => string
       noSpeechDetected: string
       playbackFailed: string
       ackCode: string
@@ -552,6 +553,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       ackWeb: string
       promptApproval: (what: string) => string
       promptChoices: (list: string) => string
+      promptNotChosen: string
       fullAnswerInChat: string
       /** Progress lines: plain words for where the task is, never a tool's name. Each kind has a
        *  second line (`…Later`) for the next one, so the same words never come twice in a row. */
@@ -4467,6 +4469,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       processingPrompt: string
       waitingForModel: (model: string) => string
       waitingForResponse: string
+      waitingForNetwork: (host: string) => string
       waitingSlowModel: (model: string) => string
       waitingSlowResponse: string
       stillThinking: string
