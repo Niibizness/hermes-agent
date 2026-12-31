@@ -30,6 +30,7 @@ def _apply(agent, flag: str | None, restart_count: int, response=None):
         restart_count=restart_count, length_continue_retries=0,
         _preflight_compression_blocked=True, _turn_exit_reason="unknown",
         truncated_response_parts=[],
+        _iteration_start=(0, False), _iteration_budget_charged=True,
     )
 
 
