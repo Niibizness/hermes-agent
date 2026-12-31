@@ -789,7 +789,7 @@ async function handleSubmitError(error: unknown, journaled: Promise<string>, sen
 
     send.dropOptimistic(send.sessionId)
     send.releaseBusy()
-    notify({ kind: 'warning', message: translateNow('promptNotices.legacySendUnconfirmed') })
+    notify({ kind: 'warning', durationMs: 0, message: translateNow('promptNotices.legacySendUnconfirmed') })
 
     return false
   }
@@ -815,7 +815,7 @@ async function handleSubmitError(error: unknown, journaled: Promise<string>, sen
   }
 
   if (send.queueAdmission || send.targetIsCurrentView()) {
-    notify({ kind: 'warning', message })
+    notify({ kind: 'warning', durationMs: 0, message })
   }
 
   return false
@@ -1064,7 +1064,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         if (retained?.legacyAttempted && retainedKey) {
           options?.onResendUnsafe?.()
           await removePreparedSubmission(retainedKey, retained.id).catch(error => console.warn('[prepared-submission-retire]', error))
-          notify({ kind: 'warning', title: copy.promptFailed, message: translateNow('promptNotices.legacySendUnconfirmed') })
+          notify({ kind: 'warning', durationMs: 0, title: copy.promptFailed, message: translateNow('promptNotices.legacySendUnconfirmed') })
 
           return false
         }

@@ -35,7 +35,7 @@ from tools.mcp.docker_containers import ConnectionContainer
 from tools.mcp.elicitation import ElicitationHandler, SamplingHandler
 from tools.mcp.listing_guard import guard_session_streams
 from tools.mcp.structured_output import install_lenient_output_validation
-from tools.mcp.call_failures import _unwrap_exception_group
+from tools.mcp.call_failures import _KEEPALIVE_PROBE, _unwrap_exception_group
 from tools.mcp.config_values import configured_args, configured_headers
 from tools.mcp.errors import (
     _MCP_HTTP_MAX_BODY_BYTES,
@@ -152,7 +152,7 @@ class MCPServerTask:
         self._in_connect_attempt: bool = False
         self._connect_failure_seq: int = 0
         self._woken_by_call: bool = False
-        self._outage_wait_until: Optional[float] = None
+        self._down: bool = False  # not reachable since its last session, unlike one between two sessions
         self._config: dict = {}
         self._error: Optional[BaseException] = None
         self._editor_frozen_manifest: Optional[str] = None
@@ -548,7 +548,8 @@ class MCPServerTask:
                         continue
                     try:
                         async with self._rpc_lock:
-                            await self._keepalive_probe()
+                            with contextvar_set(_KEEPALIVE_PROBE, True):
+                                await self._keepalive_probe()
                     except Exception as exc:
                         root = _unwrap_exception_group(exc)
                         logger.warning(
@@ -903,6 +904,7 @@ class MCPServerTask:
 
     async def _on_transport_error(self, exc: Exception, budget: _RetryBudget) -> bool:
         self._connect_failure_seq += 1
+        self._down = not (self._is_http() and self._ready.is_set())  # a remote session that ends is no outage yet
         if not any(isinstance(node, _errors.McpRateLimitedError) for node in _errors._iter_exception_nodes(exc)):
             self._rate_limit = None  # this attempt failed for another reason: no Retry-After to honour
         root = _unwrap_exception_group(exc)
@@ -1212,7 +1214,7 @@ class MCPServerTask:
         self._in_connect_attempt = False
         self._http_rejection.clear()  # discovery succeeded too: the connect phase is over
         self._reconnect_event.clear()
-        self._outage_wait_until = None
+        self._down = False
         self._ready.set()
         self._ever_connected = True
         _models._reset_server_error(self.name)
@@ -1268,12 +1270,14 @@ class MCPServerTask:
         self._ready.clear()
         return "reconnect"
 
-    def _build_oauth_auth(self, url: str, config: dict):
+    def _build_oauth_auth(self, url: str, config: dict, headers: Optional[dict] = None):
+        """``headers`` are this connect's resolved headers: an auth proxy in front of the server needs them
+        on the OAuth requests too."""
         if self._auth_type != "oauth":
             return None
         try:
             from tools.mcp.auth.coordinator import get_manager  # health: allow PLC0415 -- keep OAuth coordinator lazy
-            return get_manager().get_or_build_provider(self.name, url, config.get("oauth"))
+            return get_manager().get_or_build_provider(self.name, url, config.get("oauth"), headers)
         except Exception as exc:
             logger.warning("MCP OAuth setup failed for '%s': %s", self.name, exc)
             raise
@@ -1482,7 +1486,7 @@ class MCPServerTask:
         read_timeout = _resolve_http_read_timeout(config)
         common = (
             url, headers, connect_timeout, config.get("ssl_verify", True),
-            _resolve_client_cert(self.name, config), self._build_oauth_auth(url, config),
+            _resolve_client_cert(self.name, config), self._build_oauth_auth(url, config, headers),
             bool(config.get("strict_redirect_headers")),
         )
         handshake_before = self.initialize_result

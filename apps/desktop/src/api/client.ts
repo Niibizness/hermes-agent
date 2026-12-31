@@ -1509,6 +1509,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
 export {
   $apiRequestLocalMode,
   $apiRequestScope,
+  _sessionOwnerResolver,
   ambientOwnerConnectionId,
   capabilityScoped,
   connectionScoped,
