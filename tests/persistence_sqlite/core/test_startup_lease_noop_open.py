@@ -31,3 +31,22 @@ def test_migrating_open_releases_its_lease_when_finished(tmp_path, monkeypatch):
     StoreHolder(db_path=path).close()
     assert handle._lease_count > 0
     assert handle._lease_until <= time.monotonic()
+
+
+def test_missing_fts_trigger_open_takes_and_releases_startup_lease(tmp_path, monkeypatch):
+    """Dropping an FTS trigger requires the startup rebuild lease even on a current schema."""
+    path = tmp_path / "state.db"
+    holder = StoreHolder(db_path=path)
+    holder._execute_write(lambda conn: conn.execute("DROP TRIGGER messages_fts_insert"))
+    holder.close()
+    handle = _threadless_handle(monkeypatch)
+    reopened = StoreHolder(db_path=path)
+    try:
+        assert handle._lease_count > 0
+        assert handle._lease_until <= time.monotonic()
+        with reopened._read_ctx() as conn:
+            trigger = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='messages_fts_insert'").fetchone()
+        assert trigger is not None, "the missing FTS trigger was not repaired"
+    finally:
+        reopened.close()

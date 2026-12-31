@@ -130,3 +130,136 @@ async def test_clean_exit_preserves_desktop_unknown_uncertainty(tmp_path, monkey
         assert _statuses(db)[follower_id] == ('queued', None)
     finally:
         store.close_all_db_handles()
+
+
+async def _authority(runner, instance_id):
+    authority = await initialize_session_authority(runner, profile_id='p', instance_id=instance_id)
+    authority._schedule = lambda ref: None
+    return authority
+
+
+def _actor(authority):
+    return AuthorityConnection(authority, Peer(), {'user_id': 'human'}).actor
+
+
+def _local_source(authority, session_id):
+    actor = _actor(authority)
+    return SessionSource(platform=Platform.LOCAL, chat_id=f'chat-{session_id}', user_id=actor.subject), actor
+
+
+async def _desktop_unknown(db, authority, session_id, request_id, text):
+    source, actor = _local_source(authority, session_id)
+    authority.sessions[session_id] = LiveSession(source, session_id)
+    ref = SessionRef('p', session_id)
+    head = await authority.submit(actor, Submission(request_id, ref, {'text': text}, 'queue'))
+    claimed = db.admissions.claim(epoch=authority.epoch, session_id=session_id)
+    assert claimed.admission_id == head.admission_id
+    seed_messages(db, session_id, {'role': 'user', 'content': text})
+    assert db.admissions.mark_unknown(epoch=authority.epoch, admission_id=head.admission_id,
+                                      generation=claimed.generation) == 'unknown'
+    return head.admission_id
+
+
+def _status_of(db, session_id, admission_id):
+    return {r.admission_id: (r.status, r.outcome)
+            for r in db.admissions.list(session_id=session_id, pending_only=False)}[admission_id]
+
+
+@pytest.mark.asyncio
+async def test_older_clean_pause_unknown_stays_unknown_across_a_later_unclean_boot(tmp_path, monkeypatch):
+    """Only unknowns owned by the dead prior life settle; an old cleanly paused unknown does not."""
+    executed = []
+    store, runner = _runner(tmp_path, monkeypatch, executed)
+    try:
+        db = store.persistence
+        seed_session(db, 'old', 'local')
+        seed_session(db, 'dead', 'local')
+        lifecycle_ledger.record_startup(tmp_path)  # life 1 claims the sentinel
+        first = await _authority(runner, 'owner-1')
+        old_head = await _desktop_unknown(db, first, 'old', 'old-head', 'OLD DESKTOP WORK')
+        # Life 1 exits cleanly: the old Desktop unknown must stay paused.
+        lifecycle_ledger.mark_exited(0, reason='graceful_shutdown', home=tmp_path)
+        assert lifecycle_ledger.record_startup(tmp_path) is None  # life 2 clean boot
+        second = await _authority(runner, 'owner-2')
+        assert _status_of(db, 'old', old_head) == ('unknown', None)
+
+        dead_head = await _desktop_unknown(db, second, 'dead', 'dead-head', 'DEAD DESKTOP WORK')
+        # Simulate life 2 dying without an exit path; preserve its claim start in the dead sentinel.
+        sentinel = json.loads(lifecycle_ledger.get_lifecycle_sentinel_path(tmp_path).read_text(encoding='utf-8'))
+        dead_payload = {'phase': 'running', 'pid': 999_999_999, 'start_time': sentinel['start_time'],
+                        'started_at': sentinel['started_at'], 'pidns': sentinel.get('pidns')}
+        path = lifecycle_ledger.get_lifecycle_sentinel_path(tmp_path)
+        path.write_text(json.dumps(dead_payload), encoding='utf-8')
+        assert lifecycle_ledger.record_startup(tmp_path) is not None  # life 3 unclean claim
+        await _authority(runner, 'owner-3')
+
+        assert _status_of(db, 'dead', dead_head) == ('terminal', 'interrupted')
+        assert _status_of(db, 'old', old_head) == ('unknown', None), \
+            'an older cleanly paused unknown was settled by a later unclean boot'
+        assert not [m for m in transcript_rows(db, 'old') if m.get('display_kind') == 'failed_turn']
+        notices = [m for m in transcript_rows(db, 'dead') if m.get('display_kind') == 'failed_turn']
+        assert notices and 'interrupted' in notices[0]['content']
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_in_process_authority_reinit_does_not_settle_current_life_unknown(tmp_path, monkeypatch, caplog):
+    """A second authority in the same process (same sentinel claim) is not a dead prior life."""
+    executed = []
+    with caplog.at_level(logging.WARNING):
+        store, authority, head_id, follower_id, ref = await _lost_desktop_turn(
+            tmp_path, monkeypatch, executed, exited_cleanly=False)
+    try:
+        db = authority.persistence
+        # New unknown owned by the current live process life, after the unclean boot settled its prior head.
+        seed_session(db, 'cur', 'local')
+        current_head = await _desktop_unknown(db, authority, 'cur', 'current-head', 'CURRENT LIFE WORK')
+        reinit = await _authority(authority.runner, 'owner-3')
+        assert reinit.epoch > authority.epoch
+        assert _status_of(db, 'cur', current_head) == ('unknown', None)
+        assert _status_of(db, 's', head_id) == ('terminal', 'interrupted')
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_clean_mark_exited_shutdown_preserves_desktop_unknown(tmp_path, monkeypatch, caplog):
+    """A real mark_exited clean shutdown keeps the Desktop unknown paused even across boot."""
+    executed = []
+    store, runner = _runner(tmp_path, monkeypatch, executed)
+    try:
+        db = store.persistence
+        seed_session(db, 's', 'local')
+        lifecycle_ledger.record_startup(tmp_path)
+        first = await _authority(runner, 'owner-1')
+        head = await _desktop_unknown(db, first, 's', 'head', 'DESKTOP WORK')
+        lifecycle_ledger.mark_exited(0, reason='graceful_shutdown', home=tmp_path)
+        assert lifecycle_ledger.record_startup(tmp_path) is None
+        with caplog.at_level(logging.WARNING):
+            second = await _authority(runner, 'owner-2')
+        assert _status_of(db, 's', head) == ('unknown', None)
+        assert second.epoch == first.epoch + 1
+        assert not [m for m in transcript_rows(db, 's') if m.get('display_kind') == 'failed_turn']
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_missing_unclean_ledger_keeps_desktop_unknown_paused(tmp_path, monkeypatch):
+    executed = []
+    store, authority, head_id, _follower_id, _ref = await _lost_desktop_turn(
+        tmp_path, monkeypatch, executed, exited_cleanly=False)
+    try:
+        db = authority.persistence
+        # Remove the ledger and settle again: no ledger evidence -> uncertainty stays.
+        lifecycle_ledger.get_lifecycle_sentinel_path(tmp_path).unlink()
+        # Create a fresh unknown for this call, since the existing one settled on the unclean boot.
+        seed_session(db, 'nodger', 'local')
+        current = await _desktop_unknown(db, authority, 'nodger', 'nodger-head', 'NO LEDGER WORK')
+        from gateway.session_unattended_unknown import settle_recovered_unattended
+        assert settle_recovered_unattended(db, authority.epoch) == 0
+        assert _status_of(db, 'nodger', current) == ('unknown', None)
+        assert _status_of(db, 's', head_id) == ('terminal', 'interrupted')
+    finally:
+        store.close_all_db_handles()

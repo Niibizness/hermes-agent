@@ -90,3 +90,66 @@ def test_periodic_checkpoint_does_not_run_on_the_writers_thread(holder):
     assert not finished.is_set(), "the triggering write waited for the checkpoint to finish"
     release.set()
     assert finished.wait(5)
+
+
+def test_checkpoint_worker_is_rearmed_after_close_and_auto_reopen(tmp_path):
+    from persistence.sqlite._holder_checkpoint import request_wal_checkpoint
+    holder = StoreHolder(tmp_path / "state.db")
+    try:
+        holder._execute_write(lambda conn: conn.execute(
+            "INSERT INTO sessions (id, source, started_at) VALUES ('a', 'test', 1.0)"))
+        holder.close()
+        assert holder._checkpoint_stop is True
+        # A closed handle can auto-reopen on the next write (append-message-after-close contract).
+        holder._execute_write(lambda conn: conn.execute(
+            "INSERT INTO sessions (id, source, started_at) VALUES ('b', 'test', 1.0)"))
+        assert holder._checkpoint_stop is False
+        request_wal_checkpoint(holder)
+        thread = holder._checkpoint_thread
+        assert thread is not None and thread.is_alive()
+        holder.close()
+        assert not thread.is_alive(), "close() did not deterministically retire the checkpoint worker"
+    finally:
+        try:
+            holder.close()
+        except Exception:
+            pass
+
+
+def test_checkpoint_worker_logs_probe_failures_at_warning(holder, caplog):
+    from persistence.sqlite._holder_checkpoint import request_wal_checkpoint
+    import logging
+    from tests.waiting import wait_until
+
+    def boom():
+        raise RuntimeError("probe exploded")
+
+    holder._try_wal_checkpoint = boom
+    with caplog.at_level(logging.WARNING, logger="hermes_state"):
+        request_wal_checkpoint(holder)
+        wait_until(lambda: any("WAL checkpoint worker failed" in r.getMessage() for r in caplog.records),
+                   timeout=5.0, what="the worker failure warning")
+    holder.close()
+
+
+def test_worker_checkpoint_runs_off_the_writer_mutex_via_dedicated_connection(holder, monkeypatch):
+    from persistence.sqlite import _holder_checkpoint as checkpoint_module
+    from persistence.sqlite._holder_checkpoint import request_wal_checkpoint
+
+    ran = threading.Event()
+    real = checkpoint_module._checkpoint_on_dedicated_conn
+
+    def traced(h):
+        try:
+            real(h)
+        finally:
+            ran.set()
+
+    monkeypatch.setattr(checkpoint_module, "_checkpoint_on_dedicated_conn", traced)
+    holder._lock.acquire()
+    try:
+        request_wal_checkpoint(holder)
+        assert ran.wait(5), "worker checkpoint did not run while the writer mutex was held"
+    finally:
+        holder._lock.release()
+    holder.close()

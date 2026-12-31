@@ -295,12 +295,62 @@ def prior_life_exited_uncleanly(home: Optional[Path] = None) -> bool:
     still names a dead owner. ``False`` when the ledger is missing, says the last life exited
     cleanly, or cannot be read: only a confirmed unclean exit unlocks settlement.
     """
+    return prior_life_exit_scope(home) is not None
+
+
+def _life_seconds(value: Any) -> Optional[float]:
+    """Epoch seconds from a sentinel timestamp (numeric epoch or ISO-8601); None when unusable."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            try:
+                return float(value)
+            except ValueError:
+                return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    return None
+
+
+def prior_life_exit_scope(home: Optional[Path] = None) -> Optional[dict[str, Any]]:
+    """The dead prior life's claim scope when it exited uncleanly, else ``None``.
+
+    The returned dict carries the dead life's oracle window (``dead_start`` .. ``claimed_start``)
+    and a ``claim_token`` identifying the current sentinel claim, so settlement can restrict
+    itself to unknowns owned by that dead life and skip a repeated in-process authority re-init
+    under the same claim.
+    """
     sentinel = _read_json(get_lifecycle_sentinel_path(home))
     if not sentinel:
-        return False
+        return None
     if sentinel.get("prior_unclean_exit") is True:
-        return True
-    return _unclean_exit_evidence(sentinel, home) is not None
+        dead_start = _life_seconds(sentinel.get("prior_start_time"))
+        if dead_start is None:
+            dead_start = _life_seconds(sentinel.get("prior_started_at"))
+        claimed_start = _life_seconds(sentinel.get("start_time"))
+        if claimed_start is None:
+            claimed_start = _life_seconds(sentinel.get("started_at"))
+        return {
+            "dead_start": dead_start, "claimed_start": claimed_start,
+            "claim_token": ("claimed", sentinel.get("pid"), sentinel.get("start_time"),
+                            sentinel.get("started_at"), sentinel.get("create_time")),
+        }
+    evidence = _unclean_exit_evidence(sentinel, home)
+    if evidence is None:
+        return None
+    dead_start = _life_seconds(evidence.get("prior_start_time"))
+    if dead_start is None:
+        dead_start = _life_seconds(evidence.get("prior_started_at"))
+    return {
+        "dead_start": dead_start, "claimed_start": None,
+        "claim_token": ("unclaimed", sentinel.get("pid"), sentinel.get("start_time"), sentinel.get("started_at")),
+    }
 
 
 def _unclean_exit_evidence(sentinel: Optional[dict[str, Any]], home: Optional[Path]) -> Optional[dict[str, Any]]:
@@ -481,6 +531,9 @@ def record_startup(home: Optional[Path] = None, *, defer_integrity_check: bool =
         # Scoped to this life — the next clean exit or boot rewrites the sentinel.
         if evidence is not None:
             claim["prior_unclean_exit"] = True
+            for key in ("prior_pid", "prior_started_at", "prior_start_time"):
+                if evidence.get(key) is not None:
+                    claim[key] = evidence[key]
             if evidence.get("suspected_oom"):
                 claim["prior_suspected_oom"] = True
             if evidence.get("oom_kill_seen"):

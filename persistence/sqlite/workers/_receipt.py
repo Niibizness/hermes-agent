@@ -266,6 +266,14 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
         raise AuthorityRefusal('invalid_params')
     digest = admission_fingerprint(canonical_target=session_id,
                                   payload={'operation': operation, 'payload': json.loads(encoded)})
+    staged = None
+    from ..conversation._store import compaction_stage as stage_helpers
+    if operation in ('compression.archive', 'compression.publish'):
+        decoded = json.loads(encoded)
+        if isinstance(decoded, dict):
+            staged = stage_helpers.begin_worker_stage(holder, operation, session_id, decoded)
+    if staged is not None:
+        stage_helpers.set_worker_stage(staged)
     def write(conn):
         _epoch(conn, epoch)
         row = worker_receipt_assignment(conn, execution_id, session_id, generation, sequence, digest)
@@ -288,6 +296,8 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
             raise AuthorityRefusal('invalid_params')
         # Each SQLite retry gets fresh rows; rolled-back annotations must not escape.
         changes = conn.total_changes
+        if staged is not None:
+            stage_helpers.bind_worker_stage(staged, conn)
         result = handlers[operation](holder, conn, session_id, json.loads(encoded))
         # The CAS fence moves only when the handler changed durable state (or the execution
         # closes): a read-only receipt (context, history, lineage, lifecycle) must not make a
@@ -317,4 +327,9 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
             # this exact receipt after handoff until admission settlement clears it.
             compact_terminal_receipts(conn, execution_id, keep_detached_reservation=True)
         return result
-    return holder._execute_write(write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+    try:
+        return holder._execute_write(write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+    finally:
+        if staged is not None:
+            stage_helpers.set_worker_stage(None)
+            stage_helpers.finish_worker_stage(holder, staged)

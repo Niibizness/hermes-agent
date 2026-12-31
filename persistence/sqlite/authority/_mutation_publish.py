@@ -48,11 +48,13 @@ def _retired_thinking_patch(conn, target, prepared):
 def compress_in_transaction(holder, conn, session_id, payload, prepared, display_check=None):
     snapshot = validate_prepared(holder, conn, session_id, prepared)
     target = snapshot['target']
+    from ..conversation._store.compaction_stage import current_worker_stage
     from ..workers._compression import archive_on_connection
     # No worker/turn/compactor can be active: validate_prepared checks those
     # obligations on this exact connection. No separate transaction runs. Compaction is always in place.
     archive_on_connection(holder, conn, target, prepared['messages'], display_check=display_check,
-                          model_config_patch=_retired_thinking_patch(conn, target, prepared))
+                          model_config_patch=_retired_thinking_patch(conn, target, prepared),
+                          staged=current_worker_stage(conn, 'mutation.compress'))
     conn.execute('UPDATE sessions SET runtime_generation=runtime_generation+1 WHERE id=?', (session_id,))
     generation = conn.execute('SELECT runtime_generation FROM sessions WHERE id=?', (session_id,)).fetchone()[0]
     return {session_id, target}, {'target_session_id': target, 'previous_target_session_id': target,

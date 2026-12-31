@@ -185,6 +185,10 @@ def _session_filter_where(
     # Archived-only is the recovery view for hidden Bot Mode sessions (#90946).
     if not include_hidden and not archived_only:
         where.append("s.hidden = 0")
+    # Hidden compaction staging sessions are internal scratch rows; never list/search them.
+    from persistence.sqlite.conversation._store.compaction_stage import _STAGE_PREFIX
+    where.append("s.id NOT GLOB ?")
+    params.append(_STAGE_PREFIX + "*")
     return where, params
 
 
@@ -1596,6 +1600,9 @@ def search_sessions(
     ``skip_launch_stubs`` drops empty launch stubs (launch_stub_filter_sql) before it too."""
     where_clauses = [launch_stub_filter_sql(holder)] if skip_launch_stubs else []
     params: list = []
+    from persistence.sqlite.conversation._store.compaction_stage import _STAGE_PREFIX
+    where_clauses.append("s.id NOT GLOB ?")
+    params.append(_STAGE_PREFIX + "*")
     if source:
         sources = [source] if isinstance(source, str) else list(source)
         clause, bound = _source_match_clause(sources, local_created_sources)

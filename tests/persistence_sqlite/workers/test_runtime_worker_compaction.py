@@ -110,3 +110,53 @@ def test_in_place_live_dicts_persist_through_the_worker_like_direct(worker):
         durable[sid] = [r['content'] for r in get_messages_as_conversation(holder, sid)]
     assert store.failure is None and store.journal['pending'] == []
     assert durable['owned'] == durable['direct'] == ['u1', 'in-place summary', 'u2', 'after']
+
+
+def _large_worker_messages(count=130):
+    return [{'role': 'user' if i % 2 == 0 else 'assistant', 'content': f'worker row {i} ' + 'x' * 64,
+             'timestamp': 1_700_000_100.0 + i} for i in range(count)]
+
+
+def test_large_worker_archive_stages_rows_in_bounded_chunks(worker, monkeypatch):
+    from persistence.sqlite.conversation._store import compaction_stage
+    persistence, store = worker
+    holder = persistence.holder()
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}, {'role': 'assistant', 'content': 'old reply'}])
+    seen = []
+    real = compaction_stage.stage_compaction_messages
+    def wrapped(*args, **kwargs):
+        result = real(*args, **kwargs)
+        seen.append(result)
+        return result
+    monkeypatch.setattr(compaction_stage, "stage_compaction_messages", wrapped)
+    compacted = _large_worker_messages()
+    assert store.archive_and_compact('owned', compacted, watermark=2, tail_count=0, model_config_patch=None) == len(compacted)
+    assert seen and seen[0] is not None, "worker compression.archive did not stage its large transcript batch"
+    assert holder._read_one("SELECT COUNT(*) FROM sessions WHERE id GLOB '__compaction_stage__*'")[0] == 0
+    rows = get_messages_as_conversation(holder, 'owned')
+    assert [r['content'] for r in rows] == [m['content'] for m in compacted]
+
+
+def test_large_worker_publish_stages_rows_in_bounded_chunks(worker, monkeypatch):
+    from persistence.sqlite.conversation._store import compaction_stage
+    from persistence.sqlite.conversation._store import compression as compression_module
+    persistence, store = worker
+    holder = persistence.holder()
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'before'}])
+    assert store.try_acquire_compression_lock('owned', 'holder')
+    watermark = store.get_active_message_watermark('owned')
+    seen = []
+    real = compression_module.stage_child_compaction_messages
+    def wrapped(*args, **kwargs):
+        result = real(*args, **kwargs)
+        seen.append(result)
+        return result
+    monkeypatch.setattr(compression_module, "stage_child_compaction_messages", wrapped)
+    compacted = _large_worker_messages()
+    store.publish_compression_child(parent_session_id='owned', child_session_id='child', source='cli',
+        messages=compacted, system_prompt='prefix', compression_lock_holder='holder', watermark=watermark)
+    assert seen and seen[0] is not None, "worker compression.publish did not stage its large handoff"
+    assert holder._read_one("SELECT COUNT(*) FROM sessions WHERE id GLOB '__compaction_stage__*'")[0] == 0
+    rows = store.get_messages_as_conversation('child')
+    assert len(rows) == len(compacted)
+    assert rows[-1]['content'] == compacted[-1]['content']

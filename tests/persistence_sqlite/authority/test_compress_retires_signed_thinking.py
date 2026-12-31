@@ -119,3 +119,30 @@ def test_a_refused_compress_retires_nothing(retired: list[str]) -> None:
         with pytest.raises(AuthorityRefusal):
             _commit(store, epoch, fields, snapshot, retired)
         assert store.sessions.get_model_config_value(snapshot.target, KEY, None) is None
+
+
+def test_large_prepared_compression_mutation_stages_rows() -> None:
+    """A large session.mutate compress stages its transcript before the short receipt write."""
+    from gateway.session_persistence import owner_rule
+    from persistence.sqlite.conversation._store import compaction_stage
+
+    with _session() as (store, epoch, sid), pytest.MonkeyPatch.context() as mp:
+        target = _prepare(store, epoch, sid).target
+        seed_messages(store, target, *({"role": r, "content": f"old {i}"} for i in range(4) for r in ("user", "assistant")))
+        seen = []
+        real = compaction_stage.stage_compaction_messages
+        def wrapped(*args, **kwargs):
+            result = real(*args, **kwargs)
+            seen.append(result)
+            return result
+        mp.setattr(compaction_stage, "stage_compaction_messages", wrapped)
+        fields = _fields(store, sid, "compress-large")
+        snapshot = _prepare(store, epoch, sid)
+        large = [{"role": "user" if i % 2 == 0 else "assistant",
+                  "content": f"row {i} " + "x" * 64, "timestamp": 1_700_000_100.0 + i} for i in range(130)]
+        outcome = store.runtime.mutate(epoch, **fields, owner=owner_rule(),
+                                       prepared=PreparedMutation(snapshot, {"messages": large}))
+        assert seen and seen[0] is not None, "large compress mutation did not stage its transcript"
+        assert not outcome.replayed
+        assert outcome.result["message_count"] == len(large)
+        assert len(store.messages.read_conversation(target)) == len(large)

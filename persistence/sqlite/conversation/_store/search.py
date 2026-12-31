@@ -269,6 +269,10 @@ def _search_filter_clauses(
         where.append("(m.active = 1 OR m.compacted = 1)")
     # display_kind="hidden" rows are model-facing scaffolding the person never saw; a hit would confuse.
     where.append("COALESCE(m.display_kind, '') <> 'hidden'")
+    # Hidden compaction staging sessions are internal scratch rows; never surface them as hits.
+    from persistence.sqlite.conversation._store.compaction_stage import _STAGE_PREFIX
+    where.append("m.session_id NOT GLOB ?")
+    params.append(_STAGE_PREFIX + "*")
     if source_filter is not None:
         where.append(f"s.source IN ({','.join('?' for _ in source_filter)})")
         params.extend(source_filter)

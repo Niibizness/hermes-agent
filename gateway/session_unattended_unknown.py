@@ -26,11 +26,19 @@ Hermes transcript notice committed in the same transaction. No second recovery s
 from __future__ import annotations
 
 import logging
+import threading
 from functools import partial
+from typing import Any
 
 from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
 
 logger = logging.getLogger(__name__)
+
+# Sentinel claims whose prior-unclean-exit settlement already ran in this process. A second
+# in-process authority init under the SAME sentinel claim is a cleanly rotated authority, not a
+# dead prior life, so it must not settle unknowns the current life owns.
+_SETTLED_UNCLEAN_CLAIMS: dict[str, Any] = {}
+_UNCLEAN_CLAIMS_LOCK = threading.Lock()
 
 
 def is_unattended(row) -> bool:
@@ -79,16 +87,37 @@ def _notice(group):
 
 
 def _prior_life_unclean(store) -> bool:
-    """Ledger-confirmed unclean prior gateway exit for this store's profile/process home."""
-    from gateway.lifecycle_ledger import prior_life_exited_uncleanly
+    """Ledger-confirmed unclean prior gateway exit for this store's profile home (no wrong-home fallback)."""
+    return _prior_life_scope(store) is not None
+
+
+def _prior_life_scope(store):
+    """The dead prior life's scope from this store's own profile ledger, else ``None``.
+
+    The store's own profile directory is authoritative: a served profile must not settle its
+    unknowns from the process-level sentinel of a different profile.
+    """
+    from gateway.lifecycle_ledger import prior_life_exit_scope
     try:
-        if prior_life_exited_uncleanly():
-            return True
         home = getattr(getattr(store, 'scope', None), 'profile_dir', None)
-        return bool(home is not None and prior_life_exited_uncleanly(home))
+        if home is not None:
+            return prior_life_exit_scope(home)
+        return prior_life_exit_scope()
     except Exception:  # health: allow BLE001 -- a ledger read failure preserves uncertainty (no settle)
         logger.warning('Could not read lifecycle ledger to confirm prior unclean exit', exc_info=True)
-        return False
+        return None
+
+
+def _first_unclean_settlement_for_claim(store, scope) -> bool:
+    """Whether this sentinel claim has not yet had its prior-unclean settlement in this process."""
+    home = getattr(getattr(store, 'scope', None), 'profile_dir', None)
+    key = str(home) if home is not None else '<process>'
+    token = scope.get('claim_token')
+    with _UNCLEAN_CLAIMS_LOCK:
+        if _SETTLED_UNCLEAN_CLAIMS.get(key) == token:
+            return False
+        _SETTLED_UNCLEAN_CLAIMS[key] = token
+        return True
 
 
 def _self_settling_unknown(records):
@@ -104,12 +133,33 @@ def _self_settling_unknown(records):
     return [(group[0], _notice(group)) for group in groups.values() if all(map(_settles_itself, group))]
 
 
-def _unclean_exit_unknown(records, epoch) -> list:
+def _unclean_exit_unknown(records, epoch, scope) -> list:
     """``(head row, notice)`` per Desktop/TUI/API lost execution the ledger proves was killed
     with its owner (unclean exit). Chat messages stay on their later drain settlement so the
-    connected adapter can tell the chat; automations/rooms already settle themselves."""
+    connected adapter can tell the chat; automations/rooms already settle themselves.
+
+    Only rows owned by the dead prior life settle: the immediately preceding owner epoch, whose
+    claim timestamp falls inside the dead life's window (not an older cleanly-paused unknown and
+    not one admitted by this live process before an in-process authority re-init)."""
     from agent.turn_failure_copy import LOST_CHAT_TURN_NOTICE
     from gateway.session_authority import admission_row
+    dead_start = scope.get('dead_start') if isinstance(scope, dict) else None
+    claimed_start = scope.get('claimed_start') if isinstance(scope, dict) else None
+    dead_epoch = epoch - 1
+
+    def belongs(row) -> bool:
+        owner_epoch = row.get('owner_epoch')
+        if type(owner_epoch) is not int or owner_epoch != dead_epoch:
+            return False
+        started = row.get('started_at')
+        if type(started) not in (int, float):
+            return False
+        if dead_start is not None and started < dead_start - 1.0:
+            return False
+        if claimed_start is not None and started >= claimed_start:
+            return False
+        return True
+
     groups = {}
     for record in records:
         if record.status == 'unknown':
@@ -117,7 +167,9 @@ def _unclean_exit_unknown(records, epoch) -> list:
             groups.setdefault(key, []).append(admission_row(record))
     found = []
     for group in groups.values():
-        if any(map(_settles_itself, group)) or any(row.get('owner_epoch') == epoch for row in group):
+        if any(map(_settles_itself, group)):
+            continue
+        if not all(belongs(row) for row in group):
             continue
         found.append((group[0], LOST_CHAT_TURN_NOTICE))
     return found
@@ -155,13 +207,14 @@ def settle_recovered_unattended(store, epoch) -> int:
     found = _self_settling_unknown(records)
     to_settle = [(row, AUTOMATION_INTERRUPTED_NOTICE) for row, notice in found
                  if notice == AUTOMATION_INTERRUPTED_NOTICE]
-    if _prior_life_unclean(store):
+    scope = _prior_life_scope(store)
+    if scope is not None and _first_unclean_settlement_for_claim(store, scope):
         # The lifecycle ledger proves the dead owner's exit path never ran (kill/OOM/VM death):
         # Desktop/TUI/API turns it owned are unfinished, never replayable, so settle them
         # interrupted with the Hermes transcript notice instead of a silent pause. Clean exits and
         # a missing ledger keep their uncertainty (the explicit pause / Discard path). Chat messages
         # stay on the drain settlement so the connected adapter can tell the chat.
-        to_settle += _unclean_exit_unknown(records, epoch)
+        to_settle += _unclean_exit_unknown(records, epoch, scope)
     executions = {(row['target_session_id'], row['owner_epoch'], row['generation'])
                   for row, _n in found + to_settle}
     for record in records:

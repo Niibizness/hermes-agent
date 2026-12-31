@@ -464,6 +464,9 @@ class StoreHolder:
                 else:
                     self._open_fts_repair_writer(fts_repair_identity)
             self._record_db_file_identity()
+            if not read_only:
+                from persistence.sqlite.conversation._store.compaction_stage import cleanup_staged_sessions
+                cleanup_staged_sessions(self)  # crash-leftover hidden staging rows, never a live stage
             initialization_complete = True
         except Exception as exc:
             # Surface WHY via /resume and friends; callers keep their ``_session_db = None`` path. A browse open
@@ -664,6 +667,8 @@ class StoreHolder:
         _secure_state_db_files(self.db_path, create_main=True)
         self._conn = self._open_writer_conn()
         _init_schema(self)
+        from persistence.sqlite._holder_checkpoint import reset_wal_checkpoint
+        reset_wal_checkpoint(self)
 
     def _connect_and_init_with_lock_patience(self) -> None:
         """Open + init, waiting out a sibling's write lock with jittered patience:
@@ -1030,6 +1035,8 @@ class StoreHolder:
         try:
             conn = self._open_writer_conn()
             self._conn = conn
+            from persistence.sqlite._holder_checkpoint import reset_wal_checkpoint
+            reset_wal_checkpoint(self)
         except Exception as exc:
             raise sqlite3.OperationalError(
                 f"state.db connection was closed while a {context} was still "

@@ -801,8 +801,7 @@ def _archive_named_rows(
     rewind_ids += [row_id for row_id in unseen if row_id not in weak_claims]
     rewind_ids = list(dict.fromkeys(rewind_ids))
     last_summarised_ts = _max_active_timestamp(conn, session_id, rewind_ids)
-    if staged is None:
-        _carry_uid_timestamps(holder, conn, session_id, compacted_messages, exclude_ids=clone_ids, replacements=replacements)
+    _carry_uid_timestamps(holder, conn, session_id, compacted_messages, exclude_ids=clone_ids, replacements=replacements)
     if rewind_ids:
         placeholders = _placeholders(rewind_ids)
         conn.execute(
@@ -810,11 +809,14 @@ def _archive_named_rows(
             f"WHERE session_id = ? AND id IN ({placeholders})",
             [session_id, *rewind_ids])
     conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
+    summary_after_ts = _min_timestamp(conn, clone_ids)
+    _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, summary_after_ts)
     if staged is not None:
         from persistence.sqlite.conversation._store.compaction_stage import install_staged_messages
-        inserted, tool_calls_total = install_staged_messages(holder, conn, session_id, staged, compacted_messages)
+        inserted, tool_calls_total = install_staged_messages(
+            holder, conn, session_id, staged, compacted_messages,
+            display_copies=copies, originals=originals)
     else:
-        _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, _min_timestamp(conn, clone_ids))
         inserted, tool_calls_total = _insert_message_rows(
             holder, conn, session_id, compacted_messages, originals=originals, display_copies=copies)
     if clone_ids:
@@ -879,7 +881,7 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
         holder, session_id, compacted_messages, watermark=watermark, tail_count=tail_count,
         covered_ids=covered_ids)
     try:
-        return _execute_transcript_write(holder, lambda conn: _archive_and_compact_on_conn(holder,
+        result = _execute_transcript_write(holder, lambda conn: _archive_and_compact_on_conn(holder,
             conn, session_id, compacted_messages, model_config_patch=model_config_patch,
             watermark=watermark, lock_holder=lock_holder, tail_count=tail_count,
             carried_messages=carried_messages, covered_ids=covered_ids,
@@ -888,6 +890,9 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
     except BaseException:
         drop_staged_messages(holder, staged)
         raise
+    from persistence.sqlite.conversation._store.compaction_stage import finish_staged_messages
+    finish_staged_messages(staged)
+    return result
 
 
 def _archive_and_compact_on_conn(
@@ -967,8 +972,7 @@ def _archive_and_compact_on_conn(
     rewind_ids += [row_id for row_id in tail_ids if row_id not in weak_claims]
     rewind_ids = list(dict.fromkeys(rewind_ids))
     last_summarised_ts = _max_active_timestamp(conn, session_id, rewind_ids)
-    if staged is None:
-        _carry_uid_timestamps(holder, conn, session_id, compacted_messages, exclude_ids=clone_ids, replacements=replacements)
+    _carry_uid_timestamps(holder, conn, session_id, compacted_messages, exclude_ids=clone_ids, replacements=replacements)
     if rewind_ids:
         placeholders = _placeholders(rewind_ids)
         conn.execute("UPDATE messages SET active = 0, compacted = 0 "
@@ -976,11 +980,14 @@ def _archive_and_compact_on_conn(
         conn.execute(f"{_ARCHIVE_ACTIVE_SQL} AND id NOT IN ({placeholders})", [session_id, *rewind_ids])
     else:
         conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
+    summary_after_ts = _min_timestamp(conn, clone_ids)
+    _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, summary_after_ts)
     if staged is not None:
         from persistence.sqlite.conversation._store.compaction_stage import install_staged_messages
-        inserted, tool_calls_total = install_staged_messages(holder, conn, session_id, staged, compacted_messages)
+        inserted, tool_calls_total = install_staged_messages(
+            holder, conn, session_id, staged, compacted_messages,
+            display_copies=copies, originals=originals)
     else:
-        _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, _min_timestamp(conn, clone_ids))
         inserted, tool_calls_total = _insert_message_rows(
             holder, conn, session_id, compacted_messages, originals=originals, display_copies=copies)
     if clone_ids:

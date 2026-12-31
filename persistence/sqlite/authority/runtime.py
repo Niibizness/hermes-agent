@@ -104,11 +104,23 @@ class SQLiteSessionRuntimeRepository:
                media_root: str | None = None, owner: OwnerRule | None) -> MutationOutcome:
         holder = self._store.holder()
         with refused(holder, session_id):
-            result, gone, replayed = _mutation.mutate_runtime_session(
-                holder, epoch=epoch, principal_id=principal_id, session_id=session_id, request_id=request_id,
-                expected_revision=expected_revision, expected_generation=expected_generation, live_guard=live_guard,
-                history=history, prepared=_legacy_prepared(prepared), media_root=media_root, owner=owner,
-                profile_dir=self._store.scope.profile_dir, **_mutation_call(command))
+            from ..conversation._store import compaction_stage as stage_helpers
+            prepared_dict = _legacy_prepared(prepared)
+            staged = None
+            if getattr(command, "operation", None) == "compress" and prepared_dict is not None:
+                staged = stage_helpers.begin_mutation_compression_stage(holder, session_id, prepared_dict)
+            if staged is not None:
+                stage_helpers.set_worker_stage(staged)
+            try:
+                result, gone, replayed = _mutation.mutate_runtime_session(
+                    holder, epoch=epoch, principal_id=principal_id, session_id=session_id, request_id=request_id,
+                    expected_revision=expected_revision, expected_generation=expected_generation, live_guard=live_guard,
+                    history=history, prepared=prepared_dict, media_root=media_root, owner=owner,
+                    profile_dir=self._store.scope.profile_dir, **_mutation_call(command))
+            finally:
+                if staged is not None:
+                    stage_helpers.set_worker_stage(None)
+                    stage_helpers.finish_worker_stage(holder, staged)
         return MutationOutcome(result=result, replayed=replayed, gone=gone)
 
     def defer_model_pick(self, epoch: int, *, key: str, digest: str, session_id: str, pick: DeferredPick) -> dict[str, Any]:

@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
 
 from hermes_startup_watchdog import report_startup_progress, finish_startup_progress
+from persistence.sqlite._schema_probe import schema_lease_needed as _schema_lease_needed
 from persistence.core.errors import StoreContention
 from utils import safe_json_loads
 from persistence.sqlite._state.common import (
@@ -1032,26 +1033,6 @@ def _index_healed_rows_for_trigram(holder: StoreHolder, cursor: sqlite3.Cursor, 
 
 
 # ── _init_schema ───────────────────────────────────────────────────────
-
-def _schema_lease_needed(cursor: sqlite3.Cursor) -> bool:
-    """Whether this open can do schema/FTS data work (and needs the long startup lease).
-
-    A store already at ``SCHEMA_VERSION`` with the current FTS layout and a finished uid
-    backfill runs only idempotent probes; the 600 s lease kept the startup watchdog honoring
-    it for minutes after a no-op open.
-    """
-    try:
-        row = cursor.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
-    except sqlite3.OperationalError:
-        return True  # fresh/legacy store: DDL creates the version table
-    if row is None or row[0] < SCHEMA_VERSION:
-        return True
-    if _meta_row(cursor, FTS_STALE_KEY) is not None or _meta_row(cursor, "fts_rebuild_high_water") is not None:
-        return True
-    stamp = _meta_row(cursor, "fts_storage_version")
-    if stamp is None or str(stamp[0]) != str(FTS_STORAGE_VERSION): return True
-    return _meta_row(cursor, _MESSAGE_UID_BACKFILL_DONE) is None
-
 
 def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
     """Create tables and FTS if missing, reconcile columns, run data migrations. Column
