@@ -222,6 +222,7 @@ export const ruOverrides = {
       microphoneStartFailed: 'Не удалось начать запись с микрофона.',
       microphoneUnsupported: 'Это окружение не поддерживает запись с микрофона.',
       noMicrophone: 'Микрофон не найден.',
+      chosenMicrophoneMissing: name => `Микрофон «${name}» не подключён. Используется микрофон по умолчанию.`,
       noSpeechDetected: 'Речь не обнаружена',
       playbackFailed: 'Не удалось воспроизвести голос',
       ackCode: 'Уже работаю.',
@@ -230,6 +231,7 @@ export const ruOverrides = {
       ackWeb: 'Сейчас проверю.',
       promptApproval: what => `Hermes хочет ${what}. Продолжить? Скажите да или нет.`,
       promptChoices: list => `Варианты: ${list}.`,
+      promptNotChosen: 'Я ничего не выбрал.',
       fullAnswerInChat: 'Полный ответ — в чате.',
       progressCode: 'Всё ещё работаю, разбираюсь в деталях.',
       progressCodeLater: 'Всё ещё работаю, собираю всё вместе.',
@@ -3990,6 +3992,8 @@ export const ruOverrides = {
     terminalGatewayUnresolvedBody: 'Desktop не смог загрузить сохранённые шлюзы, поэтому этот терминал пока не может открыться. Он откроется, как только они загрузятся.',
     terminalDisconnectedBody:
       'Терминал отключён. Нажмите Enter, чтобы запустить новую оболочку; история прокрутки сохранена.',
+    terminalExitedBody: (code: null | number, signal: null | string) =>
+      `Оболочка завершилась (${code ? `код выхода ${code}` : `сигнал ${signal}`}). Нажмите Enter, чтобы запустить новую оболочку; история прокрутки сохранена.`,
     addToChat: 'Добавить в чат'
   },
   preview: {
@@ -4188,6 +4192,8 @@ export const ruOverrides = {
       loadingResponse: 'Hermes загружает ответ',
       waitingForModel: model => `Ожидание ${model}`,
       waitingForResponse: 'Ожидание ответа',
+      waitingForNetwork: host =>
+        `Ожидание сети: нет связи с ${host}. Hermes продолжит сам, когда связь вернётся. Чтобы прервать, нажмите «Стоп».`,
       waitingSlowModel: model => `Ожидание ${model} · дольше обычного`,
       waitingSlowResponse: 'Дольше обычного',
       stillThinking: 'Всё ещё думает',
