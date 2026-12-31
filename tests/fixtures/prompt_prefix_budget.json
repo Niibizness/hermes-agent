@@ -1,56 +1,56 @@
 {
   "cli-code.claude": {
-    "combined": 47992,
+    "combined": 48135,
     "skills_index": 2593,
     "system": 14130,
-    "tool_schemas": 33862
+    "tool_schemas": 34005
   },
   "cli.claude": {
-    "combined": 44990,
+    "combined": 45133,
     "skills_index": 2593,
     "system": 11128,
-    "tool_schemas": 33862
+    "tool_schemas": 34005
   },
   "cli.gemini": {
-    "combined": 45849,
+    "combined": 45992,
     "skills_index": 2593,
     "system": 11987,
-    "tool_schemas": 33862
+    "tool_schemas": 34005
   },
   "cli.gpt": {
-    "combined": 46448,
+    "combined": 46669,
     "skills_index": 2593,
-    "system": 12271,
-    "tool_schemas": 34183
+    "system": 12343,
+    "tool_schemas": 34326
   },
   "cli.hermes": {
-    "combined": 43379,
+    "combined": 43522,
     "skills_index": 2593,
     "system": 9517,
-    "tool_schemas": 33862
+    "tool_schemas": 34005
   },
   "cron.claude": {
-    "combined": 41652,
+    "combined": 41795,
     "skills_index": 2593,
     "system": 7790,
-    "tool_schemas": 33862
+    "tool_schemas": 34005
   },
   "desktop.claude": {
-    "combined": 48805,
+    "combined": 48948,
     "skills_index": 2593,
     "system": 12362,
-    "tool_schemas": 36443
+    "tool_schemas": 36586
   },
   "discord.claude": {
-    "combined": 45069,
+    "combined": 45212,
     "skills_index": 2593,
     "system": 11207,
-    "tool_schemas": 33862
+    "tool_schemas": 34005
   },
   "telegram.claude": {
-    "combined": 45414,
+    "combined": 45557,
     "skills_index": 2593,
     "system": 11552,
-    "tool_schemas": 33862
+    "tool_schemas": 34005
   }
 }
