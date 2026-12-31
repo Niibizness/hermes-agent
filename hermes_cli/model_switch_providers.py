@@ -560,8 +560,9 @@ def _aws_live_or_curated_ids(slug: str, curated: dict, *fallback_keys: str,
         return _first_curated(curated, fallback_keys or (slug,)) or []
 
 
-def _nous_picker_model_ids(curated: dict, force_fresh_nous_tier: bool, *, non_blocking: bool = False,
-                           declared=(), incomplete: set[str] | None = None) -> list:
+def _nous_picker_model_ids(
+    curated: dict, force_fresh_nous_tier: bool, renew_logins: bool = True, *,
+    non_blocking: bool = False, declared=(), incomplete: set[str] | None = None) -> list:
     """Nous serves a huge live catalog; the picker shows ONLY the curated agentic list, augmented
     with the Portal's free/paid recommendations and paid-tier sale models, then narrowed by org
     policy. Mirrors ``_model_flow_nous`` so GUI pickers match the CLI. A failed
@@ -582,19 +583,25 @@ def _nous_picker_model_ids(curated: dict, force_fresh_nous_tier: bool, *, non_bl
         # read finds them.
         pricing = get_pricing_for_provider("nous", cached_only=True) or {}
         try:
-            portal = (get_provider_auth_state("nous") or {}).get("portal_base_url", "") or ""
+            state = get_provider_auth_state("nous") or {}
         except Exception:
-            portal = ""
+            state = {}
+        portal = state.get("portal_base_url", "") or ""
+        tier_kwargs: dict = {"force_fresh": force_fresh_nous_tier}
+        if not renew_logins and state.get("access_token"):
+            from hermes_cli.auth_nous import _state_invoke_jwt_status
+            # Asking the Portal with a token it no longer takes renews the login: the last known tier answers.
+            tier_kwargs["cached_only"] = _state_invoke_jwt_status(state, state["access_token"]) is not None
         if non_blocking:
             def warm() -> None:
-                check_nous_free_tier(force_fresh=force_fresh_nous_tier)
+                check_nous_free_tier(**tier_kwargs)
                 fetch_nous_recommended_models(portal)
                 nous_policy_allowed_ids()
 
             _spawn_swr_refresh("nous:picker", warm)
             free = get_cached_nous_free_tier()
         else:
-            free = check_nous_free_tier(force_fresh=force_fresh_nous_tier)
+            free = check_nous_free_tier(**tier_kwargs)
         if free:
             model_ids, _ = union_with_portal_free_recommendations(model_ids, pricing, portal, cached_only=non_blocking)
         elif free is not None:
@@ -891,6 +898,7 @@ class _PickerBuild:
     fast_custom_probe: bool | None = None
     # GUI read path: catalogs are read from cache only; stale/missing ones warm in the background.
     non_blocking_catalogs: bool = False
+    renew_logins: bool = True
     incomplete_catalogs: set[str] | None = None
     expired: dict[str, OAuthExpiry] = field(default_factory=dict)
     auth: _PickerAuth = field(default_factory=_PickerAuth)
@@ -1130,7 +1138,7 @@ def _lap_overlay_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
             tier_row = _free_tier_nous_row({"name": get_label(hermes_slug), "models": []})
             real_account = tier_row is not None and not tier_row["models"]
             model_ids = _nous_picker_model_ids(
-                b.curated, b.force_fresh_nous_tier, non_blocking=b.non_blocking_catalogs,
+                b.curated, b.force_fresh_nous_tier, b.renew_logins, non_blocking=b.non_blocking_catalogs,
                 declared=declared, incomplete=b.incomplete_catalogs) if real_account else []
         else:
             model_ids = _live_or_curated_ids(hermes_slug, b.curated, hermes_slug, pid,
@@ -1444,7 +1452,7 @@ def list_authenticated_providers(
     probe_custom_providers: bool = True, probe_current_custom_provider: bool = False,
     for_picker: bool = False, excluded_providers: list | None = None,
     non_blocking_catalogs: bool = False, fast_custom_probe: bool | None = None,
-    incomplete_catalogs: set[str] | None = None) -> list[dict]:
+    incomplete_catalogs: set[str] | None = None, renew_logins: bool = True) -> list[dict]:
     """Detect which providers have credentials and list their curated (not full models.dev) models.
 
     An optional ``incomplete_catalogs`` collects slugs whose uncached membership is unknown
@@ -1464,7 +1472,8 @@ def list_authenticated_providers(
     never stalls the picker (#114215). ``fast_custom_probe`` overrides the custom-endpoint
     discovery budget ``for_picker`` otherwise implies (1.5s vs 15s) — ``None`` keeps the
     historical coupling, ``False`` retains the full budget for callers that only want
-    exhausted-pool visibility (#103843)."""
+    exhausted-pool visibility (#103843). ``renew_logins=False`` never renews an expired Nous login to
+    learn its tier (a chat's bare ``/model``)."""
 
     from agent.models_dev import fetch_models_dev
     from hermes_cli.config import coerce_provider_id, stringify_provider_map
@@ -1498,7 +1507,7 @@ def list_authenticated_providers(
         expired=expired_oauth_pools(),
         probe_custom_providers=probe_custom_providers, probe_current_custom_provider=probe_current_custom_provider,
         refresh=refresh, excluded={str(p).strip().lower() for p in (excluded_providers or []) if p},
-        non_blocking_catalogs=non_blocking_catalogs, fast_custom_probe=fast_custom_probe,
+        non_blocking_catalogs=non_blocking_catalogs, renew_logins=renew_logins, fast_custom_probe=fast_custom_probe,
         incomplete_catalogs=incomplete_catalogs,
         curated=_build_curated_lists(current_provider, current_base_url, current_model,
                                      non_blocking=non_blocking_catalogs))
@@ -1529,6 +1538,20 @@ def list_authenticated_providers(
     return _finalize_picker_rows(b.results, user_providers, current_model, current_base_url)
 
 
+def _can_offer_current_model(row: dict, current_model: str, route: str) -> bool:
+    from hermes_cli.model_retirement import model_retirement
+    from hermes_cli.models import _model_requires_account_discovery
+
+    slug = row.get("slug")
+    if _model_requires_account_discovery(slug, current_model, route) or model_retirement(str(slug or ""), current_model):
+        return False
+    if slug == "nous":
+        from hermes_cli.models_pricing import nous_policy_allowed_ids, restrict_to_nous_policy
+        allowed = nous_policy_allowed_ids(cached_only=True)
+        return allowed is None or bool(allowed and restrict_to_nous_policy([current_model], allowed))
+    return True
+
+
 def _finalize_picker_rows(results: list, user_providers, current_model: str, current_base_url: str = "") -> list:
     """Post-passes: drop ``providers.<name>.enabled: false`` rows, inject the current model, sort."""
     # The enabled post-filter covers built-in rows (sections 1-2) that bypass the per-section
@@ -1556,16 +1579,12 @@ def _finalize_picker_rows(results: list, user_providers, current_model: str, cur
                 continue
             models = row.get("models") or []
             if current_model not in models:
-                from hermes_cli.model_retirement import model_retirement
-                from hermes_cli.models import _model_requires_account_discovery
-
                 # A retired saved model is not re-offered; a live catalog that lists it still does.
                 # Judge the selected route: the session URL, the row's endpoint, or its named entry.
                 named = user_providers.get(str(row.get("slug") or "")) if isinstance(user_providers, dict) else None
                 route = current_base_url or str(row.get("api_url") or "") or (
                     _entry_base_url(named) if isinstance(named, dict) else "")
-                if (_model_requires_account_discovery(row.get("slug"), current_model, route)
-                        or model_retirement(str(row.get("slug") or ""), current_model)):
+                if not _can_offer_current_model(row, current_model, route):
                     break
                 row["models"] = [current_model, *models]
                 row["total_models"] = row.get("total_models", len(models)) + 1
@@ -1614,7 +1633,7 @@ def list_picker_providers(
     custom_providers: list | None = None, max_models: int | None = None, current_model: str = "",
     include_moa: bool = False, excluded_providers: list | None = None,
     non_blocking_catalogs: bool = False, probe_custom_providers: bool = True,
-    probe_current_custom_provider: bool = False) -> list[dict]:
+    probe_current_custom_provider: bool = False, renew_logins: bool = True) -> list[dict]:
     """Interactive-picker variant of :func:`list_authenticated_providers`.
 
     Drop empty rows except custom endpoints, where the user may supply models through config.
@@ -1626,7 +1645,7 @@ def list_picker_providers(
         user_providers=user_providers, custom_providers=custom_providers, max_models=max_models,
         current_model=current_model, for_picker=True, excluded_providers=excluded_providers,
         non_blocking_catalogs=non_blocking_catalogs, probe_custom_providers=probe_custom_providers,
-        probe_current_custom_provider=probe_current_custom_provider)
+        probe_current_custom_provider=probe_current_custom_provider, renew_logins=renew_logins)
     providers = _with_local_runtime_row(providers, current_provider, current_base_url, current_model,
                                         max_models=max_models, excluded_providers=excluded_providers)
     if include_moa:
