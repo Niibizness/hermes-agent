@@ -878,7 +878,7 @@ export function usePromptActions({
   )
 
   const transcribeVoiceAudio = useCallback(
-    async (audio: Blob, owner?: ResolvedOwner) => {
+    async (audio: Blob, owner?: ResolvedOwner, handsFree = false) => {
       if (!owner && !sttEnabled) {
         throw new Error(copy.sttDisabled)
       }
@@ -894,14 +894,14 @@ export function usePromptActions({
       // the relay would fail identically, just slower. `owner` is the
       // recording's owner, resolved when the mic opened: the config lookup and
       // the relay decode on the backend its STT warm-up targeted.
-      const direct = await transcribeAudioClientDirect(audio, owner)
+      const direct = await transcribeAudioClientDirect(audio, owner, handsFree)
 
       if (direct !== null) {
         return direct
       }
 
       const dataUrl = await blobToDataUrl(audio)
-      const result = await transcribeAudio(dataUrl, audio.type, owner)
+      const result = await transcribeAudio(dataUrl, audio.type, owner, handsFree)
 
       return result.transcript
     },
