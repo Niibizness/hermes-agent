@@ -508,7 +508,7 @@ import { rehomePrimaryConnection } from './primary-connection-rehome'
 import { PrimaryProfilePin, resolveLaunchProfile } from './primary-profile-pin'
 import { connectPrimaryRemote } from './primary-remote-startup'
 import { applyDesktopIdentity, PRODUCT_IDENTITY } from './product-identity'
-import { backupSource, checkTransferBackend, createLocalGatewayForgetGuard, invalidateLocalGatewayRoute, profileRequestSource, sendProfileApiRequest } from './profile-api-redial'
+import { backupSource, checkTransferBackend, createLocalGatewayForgetGuard, invalidateLocalGatewayRoute, localGatewayForgetGuardKey, profileRequestSource, sendProfileApiRequest } from './profile-api-redial'
 import { createProfileArchiveDownloader } from './profile-archive-download'
 import { registerProfileBackendIpc } from './profile-backend-ipc'
 import {
@@ -9246,33 +9246,39 @@ const localGatewayForgetGuard = createLocalGatewayForgetGuard()
 async function forgetLocalGatewayDescriptor(profile, request: undefined | { method?: string; path?: string }, failed: unknown, structural = false) {
   const key = profile && String(profile).trim() ? String(profile).trim() : primaryProfileKey()
   // Resolve the route the failed call used (B2-15): an unscopable mutation's stale entry is pooled.
-  await localGatewayForgetGuard.forget(key, structural, () => invalidateLocalGatewayRoute({
-    clearPool: async poolKey => {
-      if (await forgetStaleDescriptor(backendPool, poolKey, failed)) {
-        rememberLog(`[gateway] forgot stale canonical endpoint for profile "${poolKey}"; re-ensuring`)
-      }
-    },
-    clearPrimary: async () => {
-      if (await retireFailedDescriptor(backendPool, [], failed, backendConnectionState)) {
-        rememberLog(`[gateway] forgot stale canonical endpoint for primary "${key}"; re-ensuring`)
-      }
-    },
-    key,
-    request,
-    routeOptions: profileRouteOptions
-  }).then(() => true))
+  await localGatewayForgetGuard.forget(localGatewayForgetGuardKey(key, primaryProfileKey()), structural, () => {
+    let cleared = false
+
+    return invalidateLocalGatewayRoute({
+      clearPool: async poolKey => {
+        if (await forgetStaleDescriptor(backendPool, poolKey, failed)) {
+          cleared = true
+          rememberLog(`[gateway] forgot stale canonical endpoint for profile "${poolKey}"; re-ensuring`)
+        }
+      },
+      clearPrimary: async () => {
+        if (await retireFailedDescriptor(backendPool, [], failed, backendConnectionState)) {
+          cleared = true
+          rememberLog(`[gateway] forgot stale canonical endpoint for primary "${key}"; re-ensuring`)
+        }
+      },
+      key,
+      request,
+      routeOptions: profileRouteOptions
+    }).then(() => cleared)
+  })
 }
 
 // The stale descriptor of another host's gateway: its pool entry when it is cached there, else the
 // primary when the registry handed out the primary's descriptor (reuseMatchingPrimarySshBackend).
 // Matched by identity; a descriptor that has already been replaced is left alone.
-async function forgetRemoteGatewayDescriptor(connectionId, profile, failed?: unknown) {
+async function forgetRemoteGatewayDescriptor(connectionId, profile, failed?: unknown): Promise<boolean> {
   const key = await forgetStaleConnectionDescriptor(backendPool, p => backendScopeKey(connectionId, p), profile, failed)
 
   if (key) {
     rememberLog(`[gateway] forgot stale remote gateway descriptor "${key}"; re-attaching`)
 
-    return
+    return true
   }
 
   const primary = backendConnectionState.getPromise()
@@ -9282,7 +9288,11 @@ async function forgetRemoteGatewayDescriptor(connectionId, profile, failed?: unk
     attempt.promise = primary
     backendConnectionState.clearPromiseForAttempt(attempt)
     rememberLog('[gateway] forgot stale remote gateway descriptor of the primary; re-attaching')
+
+    return true
   }
+
+  return false
 }
 
 // Registry twin of forgetLocalGatewayDescriptor: a 'local' registry connection
@@ -9297,10 +9307,14 @@ async function forgetRegistryLocalGatewayDescriptor(connectionId, profile, faile
   // Any other connection (an SSH host attached to its own gateway) caches its descriptor under its
   // own key, or rides the primary: retire exactly the one that failed. This machine's route stays.
   if (backendScopeKey(connectionId, profile) !== profileKey) {
-    return forgetRemoteGatewayDescriptor(connectionId, profile, failed)
+    await localGatewayForgetGuard.forget(`registry:${String(connectionId ?? '').trim() || 'primary'}:${profileKey}`, structural, () => forgetRemoteGatewayDescriptor(connectionId, profile, failed))
+
+    return
   }
 
-  await localGatewayForgetGuard.forget(`registry:${String(connectionId ?? '').trim() || 'primary'}:${profileKey}`, structural, async () => {
+  // This machine's registry route shares the local forget guard key with forgetLocalGatewayDescriptor:
+  // both can retire the primary descriptor, so one single-flight/cooldown covers both families.
+  await localGatewayForgetGuard.forget(localGatewayForgetGuardKey(profileKey, primaryProfileKey()), structural, async () => {
     const retired = await retireFailedDescriptor(backendPool, registryLocalDescriptorKeys(profileKey, primaryProfileKey()), failed, backendConnectionState)
 
     if (retired) {

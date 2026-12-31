@@ -2,6 +2,8 @@
 import { JsonRpcGatewayError, LIVENESS_PROBE_FAILURE_STREAK, LIVENESS_REPROBE_DELAY_MS } from '@hermes/shared'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { beginGatewayRecovery, registerPrimaryGatewayRecovery } from './gateway-reconnect'
+
 // Connection lifecycle for registry-scoped secondary gateways:
 //
 //  1. Removing a connection must dispose its secondaries — remote/cloud
@@ -78,6 +80,7 @@ const {
   pruneSecondaryGateways,
   reconnectSecondaryGateways,
   requestGatewayForAgent,
+  requestOnPrimaryGateway,
   retainGatewayForAgent,
   retainGatewayForSessionTurn,
   retireLocalProfileGateways,
@@ -1225,5 +1228,79 @@ describe('retainGatewayForSessionTurn', () => {
     pruneSecondaryGateways(new Set())
 
     expect(gatewayMocks.instances[0].close).toHaveBeenCalled()
+  })
+})
+
+describe('requestOnPrimaryGateway recovery wait', () => {
+  it('honours an already-aborted signal before recovery or dispatch', async () => {
+    const request = vi.fn(async () => ({ ok: true }))
+    const gateway = { connectionState: 'closed', request } as never
+    const dispose = registerPrimaryGatewayRecovery(gateway, () => new Promise(() => undefined))
+
+    try {
+      setPrimaryGateway(gateway, 'default')
+      const controller = new AbortController()
+
+      controller.abort()
+      await expect(requestOnPrimaryGateway('session.resume', { session_id: 's1' }, undefined, controller.signal))
+        .rejects.toMatchObject({ name: 'AbortError' })
+      expect(request).not.toHaveBeenCalled()
+    } finally {
+      dispose()
+    }
+  })
+
+  it('aborts a pending recovery wait promptly and does not dispatch after cancellation', async () => {
+    vi.useFakeTimers()
+    const request = vi.fn(async () => ({ ok: true }))
+    const gateway = { connectionState: 'closed', request } as never
+    const dispose = registerPrimaryGatewayRecovery(gateway, () => new Promise(() => undefined))
+    const endRecovery = beginGatewayRecovery()
+
+    try {
+      setPrimaryGateway(gateway, 'default')
+      const controller = new AbortController()
+      const pending = requestOnPrimaryGateway('session.resume', {}, undefined, controller.signal).catch(error => error)
+
+      await vi.advanceTimersByTimeAsync(100)
+      controller.abort()
+
+      expect(await pending).toMatchObject({ name: 'AbortError' })
+      ;(gateway as { connectionState: string }).connectionState = 'open'
+      await vi.advanceTimersByTimeAsync(8_000)
+      expect(request).not.toHaveBeenCalled()
+    } finally {
+      endRecovery()
+      dispose()
+    }
+  })
+
+  it('bounds the recovery wait by the request timeout and dispatches with the remaining budget', async () => {
+    vi.useFakeTimers()
+    const request = vi.fn(async () => ({ ok: true }))
+    const gateway = { connectionState: 'closed', request } as never
+    let resolveRecovery!: (value: { gateway: never; reauthError: null }) => void
+    const dispose = registerPrimaryGatewayRecovery(gateway, () => new Promise(resolve => { resolveRecovery = resolve }))
+    const endRecovery = beginGatewayRecovery()
+
+    try {
+      setPrimaryGateway(gateway, 'default')
+      const timedOut = requestOnPrimaryGateway('session.resume', {}, 100).catch(error => error)
+
+      await vi.advanceTimersByTimeAsync(100)
+      expect(await timedOut).toMatchObject({ message: 'Hermes gateway unavailable' })
+      expect(request).not.toHaveBeenCalled()
+
+      const waiting = requestOnPrimaryGateway('session.resume', {}, 100)
+      await vi.advanceTimersByTimeAsync(40)
+      ;(gateway as { connectionState: string }).connectionState = 'open'
+      resolveRecovery({ gateway, reauthError: null })
+
+      await expect(waiting).resolves.toEqual({ gateway, result: { ok: true } })
+      expect(request).toHaveBeenCalledWith('session.resume', {}, 60, undefined)
+    } finally {
+      endRecovery()
+      dispose()
+    }
   })
 })

@@ -32,17 +32,76 @@ const fallbackRecoveries = new WeakMap<HermesGateway, Promise<PrimaryGatewayReco
 const GATEWAY_RECOVERY_WAIT_MS = 8_000
 const GATEWAY_RECOVERY_POLL_MS = 50
 
+function recoveryAbortError(signal?: AbortSignal): unknown {
+  return signal?.reason ?? new DOMException('Aborted', 'AbortError')
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {throw recoveryAbortError(signal)}
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(recoveryAbortError(signal))
+
+      return
+    }
+
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(recoveryAbortError(signal))
+    }
+
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** Await a recovery result until `deadline` or abort; `null` means the wait budget ran out. */
+function awaitRecoveryWithBudget<T>(promise: Promise<T>, deadline: number, signal?: AbortSignal): Promise<T | null> {
+  throwIfAborted(signal)
+  const remaining = deadline - Date.now()
+
+  if (remaining <= 0) {return Promise.resolve(null)}
+
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const cleanup = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const finish = (publish: () => void) => {
+      if (settled) {return}
+      settled = true
+      cleanup()
+      publish()
+    }
+    const onAbort = () => finish(() => reject(recoveryAbortError(signal)))
+    const timer = setTimeout(() => finish(() => resolve(null)), remaining)
+
+    signal?.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve(promise).then(value => finish(() => resolve(value)), error => finish(() => reject(error)))
+  })
+}
+
 /** Wait for the boot/reconnect path to publish a socket while it is reconnecting; a request that
- *  arrives in the few seconds after a force-close or re-ensure must not throw "unavailable". */
-async function waitForGatewayInstance(): Promise<HermesGateway | null> {
+ *  arrives in the few seconds after a force-close or re-ensure must not throw "unavailable".
+ *  Bounded by the caller's abort signal and request timeout. */
+async function waitForGatewayInstance(deadline: number, signal?: AbortSignal): Promise<HermesGateway | null> {
+  throwIfAborted(signal)
+
   if (!isGatewayRecoveryRunning()) {
     return null
   }
 
-  const deadline = Date.now() + GATEWAY_RECOVERY_WAIT_MS
-
   while (Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, GATEWAY_RECOVERY_POLL_MS))
+    await sleepAbortable(GATEWAY_RECOVERY_POLL_MS, signal)
+    throwIfAborted(signal)
     const candidate = activeGateway()
 
     if (candidate) {
@@ -145,13 +204,17 @@ export function useGatewayRequest() {
     []
   )
 
-  const ensureGatewayOpen = useCallback(async (): Promise<PrimaryGatewayRecoveryResult> => {
+  const ensureGatewayOpen = useCallback(async (signal?: AbortSignal, timeoutMs?: number): Promise<PrimaryGatewayRecoveryResult> => {
+    throwIfAborted(signal)
+    const startedAt = Date.now()
+    const requestDeadline = timeoutMs !== undefined && timeoutMs > 0 ? startedAt + timeoutMs : null
+    const waitDeadline = Math.min(startedAt + GATEWAY_RECOVERY_WAIT_MS, requestDeadline ?? Number.POSITIVE_INFINITY)
     // The ref is populated by the subscription effect after first render; the
     // registry is the source of truth when it has not caught up yet.
     let existing = gatewayRef.current ?? activeGateway()
 
     if (!existing) {
-      existing = await waitForGatewayInstance()
+      existing = await waitForGatewayInstance(waitDeadline, signal)
     }
 
     if (!existing) {
@@ -170,7 +233,7 @@ export function useGatewayRequest() {
     const registered = recoverRegisteredPrimaryGateway(existing)
 
     if (registered) {
-      return registered
+      return (await awaitRecoveryWithBudget(registered, waitDeadline, signal)) ?? { gateway: null, reauthError: null }
     }
 
     let pending = fallbackRecoveries.get(existing)
@@ -184,16 +247,24 @@ export function useGatewayRequest() {
       fallbackRecoveries.set(existing, pending)
     }
 
-    return pending
+    return (await awaitRecoveryWithBudget(pending, waitDeadline, signal)) ?? { gateway: null, reauthError: null }
   }, [])
 
   const requestGateway = useCallback(
     async <T>(method: string, params: Record<string, unknown> = {}, timeoutMs?: number, signal?: AbortSignal) => {
+      throwIfAborted(signal)
+      const startedAt = Date.now()
+      const requestDeadline = timeoutMs !== undefined && timeoutMs > 0 ? startedAt + timeoutMs : null
+      const dispatchBudget = () => (timeoutMs === undefined
+        ? undefined
+        : timeoutMs > 0 && requestDeadline !== null
+          ? Math.max(1, requestDeadline - Date.now())
+          : timeoutMs)
       let gateway = gatewayRef.current ?? activeGateway()
 
       if (!gateway) {
         // A boot/reconnect may be mid-dial right now: await it before declaring the gateway gone.
-        const recovered = await ensureGatewayOpen()
+        const recovered = await ensureGatewayOpen(signal, timeoutMs)
         gateway = recovered.gateway
 
         if (!gateway) {
@@ -216,11 +287,13 @@ export function useGatewayRequest() {
         activeGatewayProfileKey() === profile
 
       try {
-        return await gateway.request<T>(method, params, timeoutMs, signal)
+        return await gateway.request<T>(method, params, dispatchBudget(), signal)
       } catch (error) {
         if (!isGatewayTransportError(error)) {
           throw error
         }
+
+        throwIfAborted(signal)
 
         // A plugin-run profile whose sandbox is restarting (or switching) on
         // purpose: a request that is safe to send twice waits for its backend
@@ -232,12 +305,16 @@ export function useGatewayRequest() {
           throw error
         }
 
+        throwIfAborted(signal)
+
         // Primary keeps the OAuth-aware reconnect (remote gateways re-mint a
         // single-use ticket). Background profiles stay on the registry's
         // connection-owned reconnect path, including composite remote/SSH
         // sources.
-        const primaryRecovery = isActivePrimary() ? await ensureGatewayOpen() : null
+        const primaryRecovery = isActivePrimary() ? await ensureGatewayOpen(signal, timeoutMs) : null
         const recovered = primaryRecovery ? primaryRecovery.gateway : await ensureActiveGatewayOpen()
+
+        throwIfAborted(signal)
 
         // Recovery follows the CURRENT route (ensureGatewayOpen resolves
         // profile-less through main's foreground route, unlike the boot hook's
@@ -256,7 +333,7 @@ export function useGatewayRequest() {
           throw error
         }
 
-        return recovered.request<T>(method, params, timeoutMs, signal)
+        return recovered.request<T>(method, params, dispatchBudget(), signal)
       }
     },
     [ensureGatewayOpen]

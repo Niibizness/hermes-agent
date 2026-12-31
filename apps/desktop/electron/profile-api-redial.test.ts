@@ -3,7 +3,7 @@ import { expect, test, vi } from 'vitest'
 import { normalizeRemoteBaseUrl, type ProfileRouteOptions } from './connection-config'
 import type { ResolvedConnectionDescriptor } from './connection-registry'
 import type { DesktopRemoteRoute } from './desktop-remote-route'
-import { backupSource, checkTransferBackend, createLocalGatewayForgetGuard, LOCAL_GATEWAY_FORGET_COOLDOWN_MS, sendProfileApiRequest } from './profile-api-redial'
+import { backupSource, checkTransferBackend, createLocalGatewayForgetGuard, LOCAL_GATEWAY_FORGET_COOLDOWN_MS, localGatewayForgetGuardKey, sendProfileApiRequest } from './profile-api-redial'
 import { TransferDestinationMismatch } from './transfer-destination'
 
 const remote = (url: string) => ({ authMode: 'token', kind: 'remote', source: 'profile', url }) as DesktopRemoteRoute
@@ -62,6 +62,33 @@ test('the forget guard single-flights concurrent clears and ignores repeat non-s
   expect(clears).toBe(3)
 })
 
+test('local and registry-local guard keys coalesce the primary aliases', () => {
+  expect(localGatewayForgetGuardKey('default', 'default')).toBe('default')
+  expect(localGatewayForgetGuardKey('', 'default')).toBe('default')
+  expect(localGatewayForgetGuardKey(null, 'default')).toBe('default')
+  expect(localGatewayForgetGuardKey('default', 'alaska-lead')).toBe('alaska-lead')
+  expect(localGatewayForgetGuardKey('', 'alaska-lead')).toBe('alaska-lead')
+  expect(localGatewayForgetGuardKey('alaska-lead', 'alaska-lead')).toBe('alaska-lead')
+  expect(localGatewayForgetGuardKey('work', 'alaska-lead')).toBe('work')
+  expect(localGatewayForgetGuardKey('default', '')).toBe('default')
+})
+
+test('structural and no-op clears do not arm the non-structural cooldown', async () => {
+  let now = 1_000
+  const guard = createLocalGatewayForgetGuard({ cooldownMs: 1_000, now: () => now })
+  let clears = 0
+
+  // Structural clears bypass the cooldown and must not suppress a following non-structural clear.
+  await expect(guard.forget('work', true, () => { clears += 1; return true })).resolves.toBe(true)
+  await expect(guard.forget('work', false, () => { clears += 1; return true })).resolves.toBe(true)
+  expect(clears).toBe(2)
+
+  // A no-op clear (false) must not arm the cooldown either.
+  await expect(guard.forget('empty', false, () => false)).resolves.toBe(false)
+  await expect(guard.forget('empty', false, () => { clears += 1; return true })).resolves.toBe(true)
+  expect(clears).toBe(3)
+})
+
 test('a transient ticket failure surfaces without forgetting or retrying; a structural stale error forgets once', async () => {
   const descriptor = { baseUrl: 'http://127.0.0.1:1', gatewayEndpoint: { instance_id: 'one' } }
   const ensure = vi.fn(async () => descriptor)
@@ -85,4 +112,17 @@ test('a transient ticket failure surfaces without forgetting or retrying; a stru
     .resolves.toMatchObject({ connection: fresh, response: { ok: true } })
   expect(forget).toHaveBeenCalledWith('default', { method: undefined, path: undefined }, descriptor, true)
   expect(fetch).toHaveBeenCalledTimes(2)
+
+  // A stale-but-non-structural error (closed ticket connection / runtime update) redials once but
+  // carries structural=false so the shared forget guard's cooldown applies.
+  ensure.mockResolvedValueOnce(descriptor).mockResolvedValueOnce(fresh)
+  const cooldownFetch = vi.fn()
+    .mockRejectedValueOnce(new Error('Gateway ticket connection closed'))
+    .mockResolvedValueOnce({ ok: true })
+  forget.mockClear()
+
+  await expect(sendProfileApiRequest({ ensure, fetch: cooldownFetch, forget, requestPath: '/api/config', routeProfile: 'default', timeoutMs: 1_000 }))
+    .resolves.toMatchObject({ connection: fresh, response: { ok: true } })
+  expect(forget).toHaveBeenCalledWith('default', { method: undefined, path: undefined }, descriptor, false)
+  expect(cooldownFetch).toHaveBeenCalledTimes(2)
 })

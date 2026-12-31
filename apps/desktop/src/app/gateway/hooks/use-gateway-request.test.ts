@@ -759,6 +759,105 @@ describe('useGatewayRequest', () => {
     await expect(pending).resolves.toEqual({ ok: true })
     expect(primary.request).toHaveBeenCalledWith('session.resume', { session_id: 's1' }, undefined, undefined)
   })
+
+  it('rejects an already-aborted request before recovery or dispatch', async () => {
+    installPrimaryDesktop('token')
+    const primary = makePrimaryGateway()
+    primary.connectionState = 'closed'
+
+    setPrimaryGateway(primary as unknown as HermesGateway, 'default')
+    $gateway.set(primary as unknown as HermesGateway)
+    $gatewayState.set('closed')
+
+    const { result } = renderHook(() => useGatewayRequest())
+    const controller = new AbortController()
+
+    controller.abort()
+    await expect(result.current.requestGateway('session.resume', { session_id: 's1' }, undefined, controller.signal))
+      .rejects.toMatchObject({ name: 'AbortError' })
+    expect(primary.request).not.toHaveBeenCalled()
+  })
+
+  it('aborts a recovery wait promptly and never dispatches after cancellation', async () => {
+    vi.useFakeTimers()
+    installPrimaryDesktop('token')
+    setPrimaryGateway(null)
+    $gateway.set(null)
+    $gatewayState.set('closed')
+
+    const { result } = renderHook(() => useGatewayRequest())
+    const endRecovery = beginGatewayRecovery()
+    const controller = new AbortController()
+    const pending = result.current.requestGateway('session.resume', { session_id: 's1' }, undefined, controller.signal).catch(error => error)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+      controller.abort()
+      await Promise.resolve()
+    })
+
+    expect(await pending).toMatchObject({ name: 'AbortError' })
+
+    const primary = makePrimaryGateway()
+    primary.request.mockResolvedValue({ ok: true })
+    setPrimaryGateway(primary as unknown as HermesGateway, 'default')
+    $gateway.set(primary as unknown as HermesGateway)
+    $gatewayState.set('open')
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+      endRecovery()
+    })
+
+    expect(primary.request).not.toHaveBeenCalled()
+  })
+
+  it('bounds the recovery wait by the request timeout and dispatches with the remaining budget', async () => {
+    vi.useFakeTimers()
+    installPrimaryDesktop('token')
+    setPrimaryGateway(null)
+    $gateway.set(null)
+    $gatewayState.set('closed')
+
+    const { result } = renderHook(() => useGatewayRequest())
+    const endRecovery = beginGatewayRecovery()
+    const timedOut = result.current.requestGateway('session.resume', {}, 100).catch(error => error)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    expect(await timedOut).toMatchObject({ message: 'Hermes gateway unavailable' })
+
+    const primary = makePrimaryGateway()
+    primary.request.mockResolvedValue({ ok: true })
+    setPrimaryGateway(primary as unknown as HermesGateway, 'default')
+    $gateway.set(primary as unknown as HermesGateway)
+    $gatewayState.set('open')
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+      endRecovery()
+    })
+    expect(primary.request).not.toHaveBeenCalled()
+
+    // When recovery lands inside the budget, the request gets the remaining time, not the full budget.
+    setPrimaryGateway(null)
+    $gateway.set(null)
+    $gatewayState.set('closed')
+    const endSecond = beginGatewayRecovery()
+    const { result: second } = renderHook(() => useGatewayRequest())
+    const waiting = second.current.requestGateway('session.resume', {}, 100)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(25)
+      setPrimaryGateway(primary as unknown as HermesGateway, 'default')
+      $gateway.set(primary as unknown as HermesGateway)
+      $gatewayState.set('open')
+      endSecond()
+      await vi.advanceTimersByTimeAsync(25)
+    })
+    await expect(waiting).resolves.toEqual({ ok: true })
+    expect(primary.request.mock.calls.at(-1)?.slice(2, 4)).toEqual([50, undefined])
+  })
 })
 
 describe('a planned sandbox restart of a plugin-run profile', () => {

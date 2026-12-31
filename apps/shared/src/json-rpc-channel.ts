@@ -249,6 +249,9 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
 // heartbeat that the TUI gateway explicitly answers.
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000
 export const DEFAULT_HEARTBEAT_DEADLINE_MS = 45_000
+/** Upper bound (the prompt.submit ACK budget) the heartbeat tolerates total silence while a
+ *  prompt-submit ACK is pending; past it the socket is still treated as dead so it can never wedge. */
+export const PENDING_PROMPT_SUBMIT_HEARTBEAT_LIMIT_MS = 30 * 60_000
 const MAX_OUTSTANDING_PINGS = 8
 /** How long after connecting `waitForCapabilities` still waits for the ready frame; a backend that never sends one has
  *  nothing to report. */
@@ -1073,13 +1076,20 @@ export class JsonRpcRequestChannel {
       }
 
       if (unanswered && now - this.lastLivenessAt >= this.options.heartbeatDeadlineMs) {
-        if (!stalled || graceProbeSent) {
-          this.failHeartbeat(new GatewayTransportError('disconnected', 'WebSocket heartbeat acknowledgement timed out'))
+        // A pending prompt.submit ACK (the 30-minute submit budget rides out a backend
+        // stall) must not be torn down at the 45 s heartbeat deadline. Past the bounded
+        // safe limit below, or once the ACK settles, the deadline applies again.
+        const pendingSubmit = this.hasPendingPromptSubmit() && now - this.lastLivenessAt < PENDING_PROMPT_SUBMIT_HEARTBEAT_LIMIT_MS
 
-          return
+        if (!pendingSubmit) {
+          if (!stalled || graceProbeSent) {
+            this.failHeartbeat(new GatewayTransportError('disconnected', 'WebSocket heartbeat acknowledgement timed out'))
+
+            return
+          }
+
+          graceProbeSent = true
         }
-
-        graceProbeSent = true
       }
 
       // Stall probe: a request the user is waiting on, an unanswered ping, and

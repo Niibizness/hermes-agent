@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { LIVENESS_PROBE_FAILURE_STREAK, LIVENESS_PROBE_TIMEOUT_MS, LIVENESS_REPROBE_DELAY_MS } from './gateway-liveness-policy.js'
-import { JsonRpcRequestChannel, type JsonRpcTransport } from './json-rpc-channel.js'
+import { JsonRpcRequestChannel, type JsonRpcTransport, PENDING_PROMPT_SUBMIT_HEARTBEAT_LIMIT_MS } from './json-rpc-channel.js'
 
 /**
  * Stall probe (#165247). A request the user is waiting on plus a full
@@ -203,6 +203,61 @@ describe('JsonRpcRequestChannel stall probe', () => {
       await vi.advanceTimersByTimeAsync(120_000)
       expect(failures).toHaveLength(1)
       expect(failures[0]).toContain('stalled')
+
+      await settledNothing(channel)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('a pending prompt.submit ACK also holds off the 45 s heartbeat deadline until the ACK settles', async () => {
+    vi.useFakeTimers()
+
+    try {
+      const { channel, failures, socket } = makeChannel({
+        heartbeatDeadlineMs: 45_000,
+        heartbeatIntervalMs: 15_000,
+        workingSessionCount: () => 0
+      })
+
+      const req = channel.request('prompt.submit', { text: 'hello' }, 300_000)
+      const reqId = (JSON.parse(socket.sent.at(-1)!) as { id: string }).id
+
+      // Past the 45 s heartbeat deadline: the pending submit keeps the socket and its call alive.
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(failures).toEqual([])
+      expect(socket.probes().length).toBeGreaterThan(0)
+
+      channel.handleFrame(JSON.stringify({ id: reqId, jsonrpc: '2.0', result: { ok: true } }))
+      await req
+
+      // Once the ACK settled the heartbeat deadline applies again to a silent socket.
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(failures).toHaveLength(1)
+      expect(failures[0]).toContain('heartbeat acknowledgement timed out')
+
+      await settledNothing(channel)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('a permanently pending prompt.submit is still bounded by the 30-minute safe limit', async () => {
+    vi.useFakeTimers()
+
+    try {
+      const { channel, failures } = makeChannel({
+        heartbeatDeadlineMs: 45_000,
+        heartbeatIntervalMs: 15_000,
+        workingSessionCount: () => 0
+      })
+
+      void channel.request('prompt.submit', { text: 'stuck' }, 40 * 60_000).catch(() => undefined)
+      await vi.advanceTimersByTimeAsync(PENDING_PROMPT_SUBMIT_HEARTBEAT_LIMIT_MS - 1_000)
+      expect(failures).toEqual([])
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(failures).toHaveLength(1)
+      expect(failures[0]).toContain('heartbeat acknowledgement timed out')
 
       await settledNothing(channel)
     } finally {

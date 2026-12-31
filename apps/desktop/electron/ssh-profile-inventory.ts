@@ -23,7 +23,9 @@ import { detectRemotePlatform } from './windows-remote-lifecycle'
 const RETRY_MS = 60_000
 /** A tools-only machine is asked again this often, in case Hermes was installed on it since. */
 const NO_HERMES_RECHECK_MS = 10 * 60_000
-const CONNECTED_READ_TIMEOUT_MS = 5_000
+/** Outer guard for the connected-machine profile read. The main-process fetch has its own 20 s
+ *  timeout; this sits past it so the outer guard never masks the inner timeout with 5 s. */
+export const CONNECTED_READ_TIMEOUT_MS = 25_000
 
 interface SshSession {
   open: () => Promise<unknown>

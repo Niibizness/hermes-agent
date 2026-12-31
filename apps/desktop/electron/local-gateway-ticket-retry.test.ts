@@ -43,13 +43,32 @@ test('transient ticket failures surface only after every retry is exhausted', as
 })
 
 test('a permanent ticket refusal or a non-transient error is never retried', async () => {
-  const refused = vi.fn(async () => {
-    throw Object.assign(new Error('Gateway ticket bootstrap failed'), { reason: 'ticket_binding_rejected' })
-  })
+  for (const reason of ['ticket_binding_rejected', 'unsafe_control_permissions', 'invalid_control_response']) {
+    const refused = vi.fn(async () => {
+      throw Object.assign(new Error('Gateway ticket bootstrap failed'), { reason })
+    })
+
+    await expect(retryGatewayTicketMint(refused, [500, 1_000, 2_000])).rejects.toMatchObject({ reason })
+    expect(refused).toHaveBeenCalledTimes(1)
+  }
+
   const other = vi.fn(async () => { throw new Error('Gateway ticket request too large') })
 
-  await expect(retryGatewayTicketMint(refused, [500, 1_000, 2_000])).rejects.toMatchObject({ reason: 'ticket_binding_rejected' })
-  expect(refused).toHaveBeenCalledTimes(1)
   await expect(retryGatewayTicketMint(other, [500, 1_000, 2_000])).rejects.toThrow('Gateway ticket request too large')
   expect(other).toHaveBeenCalledTimes(1)
+})
+
+test('Python-side stale-owner and transient reasons are retried; the last attempt surfaces its reason', async () => {
+  vi.useFakeTimers()
+
+  for (const reason of ['ticket_failed', 'ticket_transient']) {
+    const mint = vi.fn(async () => {
+      throw Object.assign(new Error('Gateway ticket bootstrap failed'), { reason })
+    })
+    const outcome = retryGatewayTicketMint(mint, [500, 1_000, 2_000]).catch((error: Error & { reason?: string }) => error)
+
+    await vi.advanceTimersByTimeAsync(500 + 1_000 + 2_000)
+    await expect(outcome).resolves.toMatchObject({ message: 'Gateway ticket bootstrap failed', reason })
+    expect(mint).toHaveBeenCalledTimes(4)
+  }
 })

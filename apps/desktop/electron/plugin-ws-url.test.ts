@@ -121,3 +121,30 @@ test('the shared local dial keeps the gateway socket on an interactive grant', a
   expect(url).toBe('http://127.0.0.1:9|interactive-2')
   expect(mint).toHaveBeenCalledWith(expect.objectContaining({ profile_id: '/home/u/.hermes' }), 'interactive')
 })
+
+test.each([
+  { error: 'Gateway ticket owner mismatch', structural: true },
+  { error: 'Gateway ticket connection closed', structural: false }
+])('a registry plugin redial forwards structural=$structural for $error', async ({ error, structural }) => {
+  const descriptor = { baseUrl: 'http://127.0.0.1:9', gatewayEndpoint: endpoint }
+  const forgetRegistry = vi.fn()
+  const mint = vi.fn()
+    .mockRejectedValueOnce(new Error(error))
+    .mockResolvedValueOnce('grant-registry')
+  const prepare = vi.fn((origin: string, path: string, ticket: string, id: number) => `${origin}|${path}|${ticket}|${id}`)
+  const ensureRegistryBackend = vi.fn(async () => descriptor)
+  const handler = createPluginWsUrlHandler({
+    ensureBackend: vi.fn(async () => descriptor),
+    ensureRegistryBackend,
+    forgetLocalGatewayDescriptor: vi.fn(),
+    forgetRegistryLocalGatewayDescriptor: forgetRegistry,
+    launchHome: '/home/u/.hermes',
+    mint,
+    prepare
+  })
+
+  await expect(handler({ connectionId: 'homelab', path: '/events', pluginId: 'kanban', profile: 'default' }, 3))
+    .resolves.toBe('http://127.0.0.1:9|/api/plugins/kanban/events?profile=default|grant-registry|3')
+  expect(forgetRegistry).toHaveBeenCalledWith('homelab', 'default', descriptor, structural)
+  expect(ensureRegistryBackend).toHaveBeenCalledTimes(3)
+})

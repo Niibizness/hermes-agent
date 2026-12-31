@@ -648,7 +648,7 @@ describe('the remote branch of the native helpers', () => {
       profile: ''
     })
 
-    expect(forget).toHaveBeenCalledWith(failed)
+    expect(forget).toHaveBeenCalledWith(failed, true)
   })
 
   test('a detached connection reads as a gone owner: the redial forgets and re-ensures once', async () => {

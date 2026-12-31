@@ -333,6 +333,134 @@ test('transient ticket bridge failures are not stale and never forget the descri
   expect(isStaleLocalGatewayError(new Error('Gateway ticket control socket missing'))).toBe(true)
 })
 
+test('every dropped structural ticket error is stale again, with structural errors distinct from cooldown-limited ones', async () => {
+  const { isNonStructuralStaleLocalGatewayError, isStaleLocalGatewayError, isStructuralLocalGatewayError } = await import('./local-gateway')
+  const structural = [
+    'Gateway ticket owner mismatch',
+    'Gateway ticket control socket missing',
+    'Gateway ticket channel is closed',
+    'Gateway ticket channel reached another gateway than attach did.',
+    'Invalid gateway ticket response',
+    'Invalid gateway control pointer',
+    'Noncanonical gateway profile'
+  ]
+  const cooldownLimited = [
+    'Gateway ticket connection closed',
+    'Gateway ticket runtime changed; retry connection',
+    'Gateway ticket helper is stopped for an update',
+    'Gateway ticket channel: gateway ticket command timed out',
+    'Gateway ticket channel refused: draining',
+    'Gateway ticket channel answered with an unknown hello.'
+  ]
+
+  for (const message of structural) {
+    const error = new Error(message)
+
+    expect(isStaleLocalGatewayError(error), message).toBe(true)
+    expect(isStructuralLocalGatewayError(error), message).toBe(true)
+    expect(isNonStructuralStaleLocalGatewayError(error), message).toBe(false)
+  }
+
+  for (const message of cooldownLimited) {
+    const error = new Error(message)
+
+    expect(isStaleLocalGatewayError(error), message).toBe(true)
+    expect(isStructuralLocalGatewayError(error), message).toBe(false)
+    expect(isNonStructuralStaleLocalGatewayError(error), message).toBe(true)
+  }
+
+  // A stale-owner Python reply is structural; Python-side transient/refusal reasons are not stale.
+  expect(isStructuralLocalGatewayError(Object.assign(new Error('Gateway ticket bootstrap failed'), { reason: 'ticket_failed' }))).toBe(true)
+  for (const reason of ['ticket_transient', 'ticket_binding_rejected', 'unsafe_control_permissions', 'ticket_runtime_unavailable']) {
+    const error = Object.assign(new Error('Gateway ticket bootstrap failed'), { reason })
+
+    expect(isStaleLocalGatewayError(error), reason).toBe(false)
+    expect(isStructuralLocalGatewayError(error), reason).toBe(false)
+  }
+})
+
+test('a Python stale-owner failure re-ensures once with structural forget; a transient reason never forgets', async () => {
+  const { redialLocalGateway } = await import('./local-gateway')
+
+  for (const [reason, expectForget] of [
+    ['ticket_failed', true],
+    ['ticket_transient', false],
+    ['ticket_binding_rejected', false]
+  ] as const) {
+    let ensures = 0
+    const forgets: Array<boolean | undefined> = []
+    const failure = Object.assign(new Error('Gateway ticket bootstrap failed'), { reason })
+    const use = async (endpoint: { instance_id: string }) => {
+      if (endpoint.instance_id === 'dead') {throw failure}
+
+      return 'alive'
+    }
+    const outcome = await redialLocalGateway({
+      ensure: async () => ({ instance_id: ensures++ === 0 ? 'dead' : 'fresh' }),
+      forget: (_failed, structural) => { forgets.push(structural) },
+      use
+    }).catch(error => error)
+
+    if (expectForget) {
+      expect(outcome, reason).toBe('alive')
+      expect(ensures, reason).toBe(2)
+      expect(forgets, reason).toEqual([true])
+    } else {
+      expect(outcome, reason).toBe(failure)
+      expect(ensures, reason).toBe(1)
+      expect(forgets, reason).toEqual([])
+    }
+  }
+})
+
+test.skipIf(process.platform === 'win32')('a POSIX control socket naming another owner is stale-owner and re-ensures once', async () => {
+  const fs = await import('node:fs/promises')
+  const path = await import('node:path')
+  const net = await import('node:net')
+  const { isStaleLocalGatewayError, isStructuralLocalGatewayError, mintLocalGatewayTicket, redialLocalGateway } = await import('./local-gateway')
+  const home = await shortSocketTmpDir('desktop-owner-mismatch-')
+  const socketPath = path.join(home, 'gateway.sock')
+  const endpoint = { profile_id: home, instance_id: 'owner', authority_epoch: 1, runtime_protocol: 1, api_origin: 'http://127.0.0.1:1234', capabilities: ['session-authority-v1'], supervisor: 'none' }
+  let servedInstance = 'other'
+  const server = net.createServer(socket => socket.once('data', chunk => {
+    const request = JSON.parse(chunk.toString())
+
+    socket.end(JSON.stringify({ protocol: 1, id: 1, ok: true, result: { profile_id: request.params.profile_id, instance_id: servedInstance, runtime_protocol: 1, ticket: 'grant' } }) + '\n')
+  }))
+
+  await new Promise<void>(resolve => server.listen(socketPath, resolve))
+  await fs.chmod(socketPath, 0o600)
+
+  try {
+    const failure = await mintLocalGatewayTicket(endpoint).catch(error => error)
+
+    expect(failure.message).toBe('Gateway ticket owner mismatch')
+    expect(isStaleLocalGatewayError(failure)).toBe(true)
+    expect(isStructuralLocalGatewayError(failure)).toBe(true)
+
+    let ensures = 0
+    const forgot: Array<{ failed: unknown; structural?: boolean }> = []
+    const ticket = await redialLocalGateway({
+      ensure: async () => {
+        ensures += 1
+
+        if (ensures === 2) {servedInstance = 'owner'}
+
+        return endpoint
+      },
+      forget: (failed, structural) => { forgot.push({ failed, structural }) },
+      use: e => mintLocalGatewayTicket(e)
+    })
+
+    expect(ticket).toBe('grant')
+    expect(ensures).toBe(2)
+    expect(forgot).toEqual([{ failed: endpoint, structural: true }])
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await fs.rm(home, { recursive: true, force: true })
+  }
+})
+
 test('a redial whose re-ensure comes back without a gateway endpoint names that, not a TypeError', async () => {
   const { localGatewayDial } = await import('./local-gateway')
   const endpoint = { profile_id: '/h', control_home: null, instance_id: 'dead', authority_epoch: 1, runtime_protocol: 1, api_origin: 'http://127.0.0.1:1234', capabilities: ['session-authority-v1'], supervisor: 'none' }

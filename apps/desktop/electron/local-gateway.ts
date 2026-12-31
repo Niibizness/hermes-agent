@@ -343,14 +343,40 @@ export function localGatewayConnection(endpoint: GatewayEndpoint) {
 // gateway on them discarded a live descriptor and re-ran the whole boot path in a
 // burst (incident 2026-12-31, 55-63 re-ensures/day). They are retried inside the
 // bridge and surface without forgetting the descriptor.
-const STALE_CONTROL_ERRORS = new Set([
+//
+// STRUCTURAL stale errors prove the cached owner/instance is gone (they bypass the
+// forget cooldown). The other stale messages below (a closed ticket channel/connection,
+// a runtime swap during an update, an SSH channel failure) can recover by a redial
+// but are cooldown-limited so a stall wave produces one clear, not one per request.
+const STRUCTURAL_STALE_CONTROL_ERRORS = new Set([
   'Invalid gateway ticket response',
   'Invalid gateway control pointer',
   'Noncanonical gateway profile',
   'Gateway ticket control socket missing',
   'Gateway ticket owner mismatch',
-  'Gateway ticket channel is closed'
+  'Gateway ticket channel is closed',
+  'Gateway ticket channel reached another gateway than attach did.'
 ])
+const STALE_CONTROL_ERROR_PREFIXES = [
+  'Gateway ticket channel: ',
+  'Gateway ticket channel refused: '
+]
+const NON_STRUCTURAL_STALE_MESSAGES = new Set([
+  'Gateway ticket connection closed',
+  'Gateway ticket runtime changed; retry connection',
+  'Gateway ticket helper is stopped for an update',
+  'Gateway ticket channel answered with an unknown hello.'
+])
+
+// Python runtime bridge reasons: the script maps stale-owner/identity failures to
+// `ticket_failed` (stale owner: forget/re-ensure), Python-side control/pipe stalls to
+// `ticket_transient` (retried, never stale), and DiscoveryError refusals keep their own
+// immutable reason (never stale, never retried).
+const STALE_OWNER_TICKET_REASONS = new Set(['ticket_failed'])
+const TRANSIENT_TICKET_REASONS = new Set(['ticket_transient'])
+
+const staleControlMessage = (message: string): boolean =>
+  STALE_CONTROL_ERROR_PREFIXES.some(prefix => message.startsWith(prefix)) || NON_STRUCTURAL_STALE_MESSAGES.has(message)
 
 // The live owner refusing a profile it does not serve (`gateway.standalone: true`, a parked profile)
 // is an answer, not a stale owner: re-ensuring cannot make it serve that profile, and forgetting the
@@ -368,24 +394,38 @@ const unservedProfileError = (home: string) => new Error(`The gateway does not s
 export const TICKET_RUNTIME_UNAVAILABLE = 'ticket_runtime_unavailable'
 
 /** Whether `error` proves the cached local owner is gone (a structural stale error or a
- *  ticket reply naming another owner/instance). Transient ticket-bridge failures are not. */
+ *  Python stale-owner reply). Transient ticket-bridge failures are not. */
 export function isStructuralLocalGatewayError(error: unknown): boolean {
-  if ((error as { reason?: string } | null)?.reason === TICKET_RUNTIME_UNAVAILABLE) {return false}
+  const reason = (error as { reason?: unknown } | null)?.reason
+
+  if (reason === TICKET_RUNTIME_UNAVAILABLE) {return false}
+  if (typeof reason === 'string' && reason) {return STALE_OWNER_TICKET_REASONS.has(reason)}
   const message = error instanceof Error ? error.message : String(error ?? '')
 
-  return STALE_CONTROL_ERRORS.has(message)
+  return STRUCTURAL_STALE_CONTROL_ERRORS.has(message)
+}
+
+/** Stale errors that a redial can recover but whose forget is cooldown-limited. */
+export function isNonStructuralStaleLocalGatewayError(error: unknown): boolean {
+  const reason = (error as { reason?: unknown } | null)?.reason
+
+  if (typeof reason === 'string' && reason) {return false}
+  const message = error instanceof Error ? error.message : String(error ?? '')
+
+  return staleControlMessage(message)
 }
 
 export function isStaleLocalGatewayError(error: unknown): boolean {
-  return isStructuralLocalGatewayError(error)
+  return isStructuralLocalGatewayError(error) || isNonStructuralStaleLocalGatewayError(error)
 }
 
 /** Transient ticket-bridge failure: retried in local-gateway-python, never a stale owner. */
 export function isTransientLocalGatewayError(error: unknown): boolean {
-  const reason = (error as { reason?: string } | null)?.reason
+  const reason = (error as { reason?: unknown } | null)?.reason
   const message = error instanceof Error ? error.message : String(error ?? '')
 
-  return !reason && (message === 'Gateway ticket bootstrap failed' || message === 'Gateway ticket request timed out')
+  if (typeof reason === 'string' && reason) {return TRANSIENT_TICKET_REASONS.has(reason)}
+  return message === 'Gateway ticket bootstrap failed' || message === 'Gateway ticket request timed out'
 }
 
 export async function redialLocalGateway<TEndpoint, TResult>(deps: {

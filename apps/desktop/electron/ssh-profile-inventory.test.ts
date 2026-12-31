@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 import { evictConnectionCaches, sshRosterCache } from './connection-caches'
 import { createMachineNotes } from './machine-notes'
-import { createSshProfileInventory } from './ssh-profile-inventory'
+import { CONNECTED_READ_TIMEOUT_MS, createSshProfileInventory } from './ssh-profile-inventory'
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-ssh-inventory-'))
 const box = { agentExec: true, host: 'box.lan', id: 'box', kind: 'ssh' as const, label: 'Box', user: 'me' }
@@ -111,4 +111,27 @@ it('an agent created on a connected ssh machine is listed on the next read, over
   expect(refused).toHaveBeenCalledTimes(1)
   expect(sshRosterCache.get('box')).toEqual(['default', 'coder', 'ruby'])
   expect(openSession).toHaveBeenCalledTimes(1)
+})
+
+it('a connected roster read may outlast 5 s: the outer guard sits past the 20 s fetch timeout', async () => {
+  expect(CONNECTED_READ_TIMEOUT_MS).toBeGreaterThan(20_000)
+  vi.useFakeTimers()
+  let connected: null | (() => Promise<unknown>) = null
+  const { inventory } = rig(() => 'HERMES_PRESENT\n', () => connected?.() ?? null)
+
+  await inventory.read(box)
+  let resolveProfiles!: (value: unknown) => void
+  connected = () => new Promise(resolve => { resolveProfiles = resolve })
+  const pending = inventory.read(box)
+
+  // Past the old 5 s outer deadline the read is still waiting for the 20 s fetch.
+  await vi.advanceTimersByTimeAsync(6_000)
+  let settled = false
+  void pending.then(() => { settled = true })
+  await Promise.resolve()
+  expect(settled).toBe(false)
+
+  resolveProfiles({ profiles: [{ name: 'default' }, { name: 'coder' }, { name: 'late' }] })
+  await pending
+  expect(sshRosterCache.get('box')).toEqual(['default', 'coder', 'late'])
 })

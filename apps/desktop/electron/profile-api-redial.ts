@@ -52,6 +52,15 @@ export interface ProfileEnsureOptions {
  *  descriptor/boot it just started. Structural stale errors still clear. */
 export const LOCAL_GATEWAY_FORGET_COOLDOWN_MS = 30_000
 
+/** One guard key space across local and registry-local clears: the primary profile's aliases
+ *  (empty / 'default' / the configured primary key) all name the same cached descriptor. */
+export function localGatewayForgetGuardKey(profile: unknown, primaryProfile: unknown): string {
+  const raw = String(profile ?? '').trim()
+  const primary = String(primaryProfile ?? '').trim() || 'default'
+
+  return !raw || raw === 'default' || raw === primary ? primary : raw
+}
+
 export interface LocalGatewayForgetGuard {
   forget: (key: string, structural: boolean, forget: () => Promise<boolean> | boolean) => Promise<boolean>
   reset: () => void
@@ -82,7 +91,9 @@ export function createLocalGatewayForgetGuard({
 
       try {
         work = Promise.resolve(forget()).then(cleared => {
-          lastForgetAt.set(key, now())
+          // Only a non-structural clear that actually retired a descriptor arms the cooldown:
+          // structural clears bypass it, and a no-op clear (false) proves nothing was forgotten.
+          if (cleared && !structural) {lastForgetAt.set(key, now())}
 
           return cleared
         }).finally(() => {

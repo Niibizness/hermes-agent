@@ -291,55 +291,130 @@ function traceAgentRoute(scope: string, via: string): void {
   traceIdentityChange('gateway-route', scope, `via=${via} primary=${primaryConnectionId() ?? '-'}/${g.primaryProfile}`)
 }
 
-async function requestOnPrimaryGateway<T>(
+function recoveryAbortError(signal?: AbortSignal): unknown {
+  return signal?.reason ?? new DOMException('Aborted', 'AbortError')
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {throw recoveryAbortError(signal)}
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(recoveryAbortError(signal))
+
+      return
+    }
+
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(recoveryAbortError(signal))
+    }
+
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** Await a recovery result until `deadline` or abort; `null` means the wait budget ran out. */
+function awaitRecoveryWithBudget<T>(promise: Promise<T>, deadline: number, signal?: AbortSignal): Promise<T | null> {
+  throwIfAborted(signal)
+  const remaining = deadline - Date.now()
+
+  if (remaining <= 0) {return Promise.resolve(null)}
+
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const onAbort = () => finish(() => reject(recoveryAbortError(signal)))
+    const timer = setTimeout(() => finish(() => resolve(null)), remaining)
+    const cleanup = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const finish = (publish: () => void) => {
+      if (settled) {return}
+      settled = true
+      cleanup()
+      publish()
+    }
+
+    signal?.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve(promise).then(value => finish(() => resolve(value)), error => finish(() => reject(error)))
+  })
+}
+
+async function awaitRegisteredRecovery(
+  gateway: HermesGateway,
+  waitDeadline: number,
+  signal?: AbortSignal
+): Promise<HermesGateway | null> {
+  const recovery = recoverRegisteredPrimaryGateway(gateway)
+
+  if (!recovery) {return gateway}
+
+  const outcome = await awaitRecoveryWithBudget(recovery.catch(() => ({ gateway: null, reauthError: null })), waitDeadline, signal)
+
+  if (!outcome) {return gateway}
+  if (outcome.reauthError) {throw outcome.reauthError}
+  return outcome.gateway ?? g.primaryGateway
+}
+
+async function pollPrimaryGatewayOpen(waitDeadline: number, signal?: AbortSignal): Promise<HermesGateway | null> {
+  if (!isGatewayRecoveryRunning()) {return null}
+
+  while (Date.now() < waitDeadline) {
+    await sleepAbortable(50, signal)
+    throwIfAborted(signal)
+
+    if (isOpen(g.primaryGateway)) {return g.primaryGateway}
+    if (!isGatewayRecoveryRunning()) {break}
+  }
+
+  return null
+}
+
+async function resolvePrimaryGatewayForRequest(waitDeadline: number, signal?: AbortSignal): Promise<HermesGateway | null> {
+  let gateway = g.primaryGateway
+
+  if (gateway && isOpen(gateway)) {return gateway}
+  if (gateway) {gateway = await awaitRegisteredRecovery(gateway, waitDeadline, signal)}
+  if (!gateway || !isOpen(gateway)) {gateway = (await pollPrimaryGatewayOpen(waitDeadline, signal)) ?? gateway}
+  return gateway
+}
+
+function remainingTimeoutMs(timeoutMs: number | undefined, requestDeadline: number | null): number | undefined {
+  if (timeoutMs === undefined) {return undefined}
+  if (timeoutMs > 0 && requestDeadline !== null) {return Math.max(1, requestDeadline - Date.now())}
+  return timeoutMs
+}
+
+export async function requestOnPrimaryGateway<T>(
   method: string,
   params: Record<string, unknown>,
   timeoutMs?: number,
   signal?: AbortSignal
 ): Promise<{ gateway: HermesGateway; result: T }> {
-  let gateway = g.primaryGateway
+  throwIfAborted(signal)
+  const startedAt = Date.now()
+  const requestDeadline = timeoutMs !== undefined && timeoutMs > 0 ? startedAt + timeoutMs : null
+  const waitDeadline = Math.min(startedAt + ACTIVE_GATEWAY_OPEN_WAIT_MS, requestDeadline ?? Number.POSITIVE_INFINITY)
+  const gateway = await resolvePrimaryGatewayForRequest(waitDeadline, signal)
 
-  if (!gateway || !isOpen(gateway)) {
-    // The primary socket may be mid-reconnect: join that recovery before declaring it gone.
-    if (gateway) {
-      const recovery = recoverRegisteredPrimaryGateway(gateway)
-
-      if (recovery) {
-        const outcome = await recovery.catch(() => ({ gateway: null, reauthError: null }))
-
-        if (outcome.reauthError) {
-          throw outcome.reauthError
-        }
-
-        gateway = outcome.gateway ?? g.primaryGateway
-      }
-    }
-
-    if ((!gateway || !isOpen(gateway)) && isGatewayRecoveryRunning()) {
-      const deadline = Date.now() + ACTIVE_GATEWAY_OPEN_WAIT_MS
-
-      while (Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 50))
-
-        if (isOpen(g.primaryGateway)) {
-          gateway = g.primaryGateway
-          break
-        }
-
-        if (!isGatewayRecoveryRunning()) {
-          break
-        }
-      }
-    }
-  }
+  throwIfAborted(signal)
 
   if (!gateway || !isOpen(gateway)) {
     throw new Error('Hermes gateway unavailable')
   }
 
-  const result = await (timeoutMs === undefined && signal === undefined
+  const dispatchTimeout = remainingTimeoutMs(timeoutMs, requestDeadline)
+  const result = await (dispatchTimeout === undefined && signal === undefined
     ? gateway.request<T>(method, params)
-    : gateway.request<T>(method, params, timeoutMs, signal))
+    : gateway.request<T>(method, params, dispatchTimeout, signal))
   return { gateway, result }
 }
 

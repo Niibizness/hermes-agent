@@ -23,6 +23,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 with redirect_stdout(sys.stderr):
+    from hermes_cli import gateway_client as _gateway_client
     from hermes_cli.gateway_client import _session_ticket
     from hermes_cli.gateway_runtime_discovery import DiscoveryError, _private_node
 while True:
@@ -45,8 +46,24 @@ while True:
         reply = {'id': request['id'], 'ticket': ticket}
     except DiscoveryError as exc:
         reply = {'id': request['id'], 'error': exc.reason}
-    except Exception:
+    except PermissionError:
+        # The owner refused this instance/parameters (e.g. 'stale runtime instance'): a
+        # stale-owner failure, cleared by the redial, never a transient retry.
         reply = {'id': request['id'], 'error': 'ticket_failed'}
+    except Exception as exc:
+        interrupted = getattr(_gateway_client, 'GatewayControlInterrupted', None)
+        client_error = getattr(_gateway_client, 'GatewayClientError', None)
+        if isinstance(exc, (TimeoutError, ConnectionError)) or (interrupted and isinstance(exc, interrupted)):
+            reply = {'id': request['id'], 'error': 'ticket_transient'}
+        elif client_error and isinstance(exc, client_error):
+            if 'identity changed' in str(exc):
+                reply = {'id': request['id'], 'error': 'ticket_failed'}
+            elif type(exc).__name__ == 'GatewayRPCError':
+                reply = {'id': request['id'], 'error': 'ticket_refused'}
+            else:
+                reply = {'id': request['id'], 'error': 'ticket_transient'}
+        else:
+            reply = {'id': request['id'], 'error': 'ticket_failed'}
     print(json.dumps(reply), flush=True)
 `
 
@@ -376,9 +393,13 @@ export async function retryGatewayTicketMint<T>(
   }
 }
 
-/** Transient ticket-bridge failures a slow main/backend loop produces: retry, never stale-owner. */
+/** Transient ticket-bridge failures a slow main/backend loop produces: retry, never stale-owner.
+ *  Python-side stale-owner failures (`ticket_failed`) are retried too before the descriptor is
+ *  declared dead; permanent refusals (binding/permission/protocol reasons) are never retried. */
 function isTransientTicketMintError(error: unknown): boolean {
-  if ((error as { reason?: string } | null)?.reason) {return false}
+  const reason = (error as { reason?: unknown } | null)?.reason
+
+  if (typeof reason === 'string' && reason) {return reason === 'ticket_failed' || reason === 'ticket_transient'}
   const message = error instanceof Error ? error.message : String(error ?? '')
 
   return message === 'Gateway ticket bootstrap failed' || message === 'Gateway ticket request timed out'
