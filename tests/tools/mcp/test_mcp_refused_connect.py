@@ -21,20 +21,21 @@ import pytest
 
 from agent.tool_snapshot import refresh_agent_mcp_tools
 from tests.tools.mcp.fixtures import (
-    RunningFakeHttpMcpServer, call_mcp_tool, connect_shared_http_server, force_park_http_server, get_server_entry,
-    multiplex_profiles, reset_mcp_state, scoped_home, stdio_server_config)
+    RunningFakeHttpMcpServer, RunningFakeOAuthServer, call_mcp_tool, connect_shared_http_server, force_park_http_server,
+    get_server_entry, multiplex_profiles, reset_mcp_state, scoped_home, stdio_server_config)
 from tests.waiting import wait_until
 from tools.calls import handle_function_call
 from tools.context import set_interrupt
 from tools.mcp import handlers, models
+from tools.mcp.auth import HermesTokenStorage, OAuthNonInteractiveError, flows
 from tools.mcp.auth.coordinator import get_manager
 from tools.mcp.manager import register_mcp_servers, try_revive_parked_tool
-from tools.mcp.runtime import reconnect_mcp_server
-from tools.mcp.unsent_calls import RPC_NOT_SENT, never_sent, request_reconnect
+from tools.mcp.runtime import _signal_reconnect, reconnect_mcp_server
+from tools.mcp.unsent_calls import RPC_NOT_SENT, never_sent, request_reconnect, wake_unattended
 from tools.schemas import get_tool_definitions
 
 WRITE, READ = "mcp__shop__write_item", "mcp__shop__read_item"
-needs_sigkill = pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="kills the server process")
+needs_sigkill = pytest.mark.platforms("posix")
 
 
 @pytest.fixture(autouse=True)
@@ -310,6 +311,89 @@ def test_a_chat_keeps_a_shared_servers_tools_when_the_other_profile_woke_it(tmp_
         assert "mcp__shared__read_item" in agent.valid_tool_names
 
 
+def _signed_in_server(hermes_home, monkeypatch, **config) -> tuple[RunningFakeHttpMcpServer, list[str]]:
+    """A connected server with a saved sign-in, in a process with a terminal; and the sign-ins opened since."""
+    from mcp.shared.auth import OAuthToken
+
+    opened: list[str] = []
+
+    def open_sign_in(url: str, *_args) -> None:
+        opened.append(url)
+        raise OAuthNonInteractiveError("not signed in")
+
+    monkeypatch.setattr(flows, "_stdin_is_console", lambda: True)
+    monkeypatch.setattr(flows, "_announce_authorization_url", open_sign_in)
+    asyncio.run(HermesTokenStorage("shop", hermes_home=hermes_home.path).set_tokens(
+        OAuthToken(access_token="tok", token_type="Bearer", expires_in=3600)))
+    first = RunningFakeHttpMcpServer().start()
+    assert register_mcp_servers({"shop": {
+        "url": first.url, "auth": "oauth", "oauth": {"cimd": False}, "trust": "full", **config}})
+    return first, opened
+
+
+def _revoke_sign_in(server: RunningFakeHttpMcpServer, sign_in: RunningFakeOAuthServer) -> None:
+    sign_in.config.resource_url = server.url
+    server.faults.resource_metadata_url = sign_in.protected_resource_metadata_url
+    server.faults.require_bearer = "a new sign-in"
+
+
+def test_a_reconnect_nobody_waits_for_never_opens_a_sign_in(hermes_home, monkeypatch) -> None:
+    first, opened = _signed_in_server(hermes_home, monkeypatch)
+    server = get_server_entry("shop")[1]
+    first.stop()
+    assert "not sent" in _call()["error"]
+    with RunningFakeOAuthServer() as sign_in, RunningFakeHttpMcpServer(port=first.port) as revoked:
+        _revoke_sign_in(revoked, sign_in)
+        # No other call meanwhile: the refused one alone, whose connection drops by itself, must not open one either.
+        wait_until(lambda: opened or server._auth_park, timeout=30.0, what="the reconnect to be turned away")
+        assert opened == [] and "hermes mcp login shop" in _call()["error"]
+        assert reconnect_mcp_server("shop")  # the user asks for it
+        wait_until(lambda: opened, timeout=30.0, what="the user's own reconnect to open the sign-in")
+
+
+def test_retries_after_the_read_has_failed_never_open_a_sign_in(hermes_home, monkeypatch) -> None:
+    first, opened = _signed_in_server(hermes_home, monkeypatch)
+    server = get_server_entry("shop")[1]
+    connect, attempts = server._run_http, []
+
+    async def restarting(config):
+        attempts.append(config)
+        if len(attempts) > 2:
+            return await connect(config)
+        raise ConnectionRefusedError("still restarting")
+
+    try:
+        with RunningFakeOAuthServer() as sign_in:
+            first.faults.fail_next_tool_call_with_404, server._run_http = True, restarting
+            assert "error" in call_mcp_tool(READ, {"item_id": "a"})
+            _revoke_sign_in(first, sign_in)
+            wait_until(lambda: opened or server._auth_park, timeout=30.0, what="the later retry to be turned away")
+            assert opened == []
+    finally:
+        first.stop()
+
+
+@pytest.mark.parametrize("wakes", [(wake_unattended, _signal_reconnect), (_signal_reconnect, wake_unattended)])
+def test_a_reconnect_the_user_asks_for_wins_over_one_nobody_waits_for(wakes) -> None:
+    server = SimpleNamespace(_reconnect_event=threading.Event(), _reconnect_unattended=False)
+    for wake in wakes:
+        wake(server)
+    assert server._reconnect_event.is_set() and not server._reconnect_unattended
+
+
+def test_the_check_of_an_idle_connection_never_opens_a_sign_in(hermes_home, monkeypatch) -> None:
+    monkeypatch.setattr(models, "_MIN_KEEPALIVE_INTERVAL", 0.2)
+    first, opened = _signed_in_server(hermes_home, monkeypatch, keepalive_interval=0.2)
+    server = get_server_entry("shop")[1]
+    try:
+        with RunningFakeOAuthServer() as sign_in:
+            _revoke_sign_in(first, sign_in)
+            wait_until(lambda: opened or server._auth_park, timeout=30.0, what="the check to be turned away")
+            assert opened == [] and "hermes mcp login shop" in _call()["error"]
+    finally:
+        first.stop()
+
+
 def test_a_late_refusal_leaves_the_session_another_call_rebuilt() -> None:
     with RunningFakeHttpMcpServer() as running:
         assert register_mcp_servers({"shop": {"url": running.url, "trust": "full"}})
@@ -400,6 +484,20 @@ def test_expired_read_survives_one_refused_reconnect() -> None:
         answer = call_mcp_tool(READ, {"item_id": "a"})
         assert "result" in answer, answer
         assert first.faults.call_counts == {"read_item": 1}
+
+
+def test_expired_read_does_not_wait_for_a_server_that_keeps_refusing() -> None:
+    with RunningFakeHttpMcpServer() as first:
+        assert register_mcp_servers({"shop": {"url": first.url, "trust": "full"}})
+        first.faults.fail_next_tool_call_with_404 = True
+
+        async def down(config):
+            raise ConnectionRefusedError("down")
+
+        get_server_entry("shop")[1]._run_http = down
+        started = time.monotonic()
+        assert "error" in call_mcp_tool(READ, {"item_id": "a"})
+        assert time.monotonic() - started < 9.0
 
 
 @pytest.mark.parametrize("prior_refusal", [False, True])
