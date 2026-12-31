@@ -125,6 +125,7 @@ gateway:
     always_plural: "✅ تمت الموافقة على الأوامر (النمط مُوافق عليه دائمًا) ({count} أوامر). الوكيل يستأنف..."
   background:
     usage: "الاستخدام: /bg <prompt>\nمثال: /bg لخّص أهم قصص HN اليوم\n\nيشغّل الموجِّه في جلسة منفصلة. يمكنك متابعة المحادثة — ستظهر النتيجة هنا عند الانتهاء."
+    voice_prompt: "🎙️ رسالة صوتية"
     started: "🔄 بدأت مهمة خلفية: \"{preview}\"\nمعرّف المهمة: {task_id}\nيمكنك متابعة المحادثة — ستظهر النتائج عند الانتهاء."
     task_finished: "✅ انتهت المهمة في الخلفية"
     task_failed: "❌ فشلت المهمة في الخلفية"
@@ -1591,9 +1592,6 @@ platform:
   email:
     image_line: "صورة: {url}"
     standalone_subject: "Hermes Agent"
-  irc:
-    quit_message: "جارٍ إيقاف تشغيل Hermes Agent"
-    standalone_quit: "تم التسليم"
   relay:
     confirm_approve_once: "الموافقة مرة"
     confirm_always_approve: "الموافقة دائمًا"
