@@ -369,16 +369,6 @@ def _restore_messages_snapshot(messages: list, snapshot: Optional[list]) -> None
         messages[:] = copy.deepcopy(snapshot)
 
 
-def _restore_prune_rearm_tokens(compressor: Any, snapshot: dict) -> None:
-    """Restore ONLY the prune runway (and its cold credit) from the attempt snapshot.
-    compress() zeroes it in memory while the durable copy only clears on a successful commit; a kept
-    transcript keeps its cached prefix, and 0 would let the next prune break that cache."""
-    if "_proactive_prune_rearm_tokens" in snapshot:
-        compressor._proactive_prune_rearm_tokens = snapshot["_proactive_prune_rearm_tokens"]
-    if "_proactive_prune_cold_credit" in snapshot:
-        compressor._proactive_prune_cold_credit = snapshot["_proactive_prune_cold_credit"]
-
-
 def compression_skipped_due_to_lock(agent: Any) -> bool:
     """Type-pinned read of the per-session lock-skip signal.
     ``agent._compression_skipped_due_to_lock`` is a holder string or ``True`` when a pass no-oped because the
@@ -1727,8 +1717,7 @@ def compress_context(
         # separately: the head's last assistant is an OLD reply the user explicitly asked to
         # fold, not the just-delivered one (which lives in the verbatim tail), so the guard
         # must not undo the compression it was asked for.
-        # The re-anchor sizes the candidate for its shrink check, so an unmeasurable row is refused here exactly as
-        # the anti-growth guard below would refuse it.
+        # Re-anchoring also sizes the candidate, so reject unmeasurable rows here as in the growth guard.
         try:
             reinserted_reply = None if verbatim_tail else _ensure_compressed_keeps_last_assistant_reply(
                 messages, compressed, session_id=agent.session_id, agent=agent, system_message=system_message,
@@ -1745,8 +1734,7 @@ def compress_context(
             )
         _fold_todo_snapshot(agent, compressed)
         _ensure_compressed_has_user_turn(messages, compressed)
-        # Admit BEFORE the rebuild: it reloads memory, tools and plugin sections, and a refusal persists none
-        # of it, so the running prompt would change once and then revert when the session is reopened.
+        # Refuse growth before rebuilding so the live prompt cannot diverge from the persisted prompt.
         before_salvage = compressed
         compressed = _salvage_or_refuse_grown_transcript(
             agent, messages, compressed, messages_before_compression, attempt=attempt)
@@ -1766,9 +1754,7 @@ def compress_context(
         new_system_prompt = request_state.settle(commit.rolled_back, new_system_prompt, system_message)
         compressed = publish_selected_candidate(messages, commit.compressed, attempt.selected_in_place)  # the one write
         split_status = commit.split_status
-        lifecycle.commit_status = (
-            "committed" if split_status in {"not_applicable", "in_place_committed"} else "aborted"
-        )
+        lifecycle.commit_status = "committed" if split_status in {"not_applicable", "in_place_committed"} else "aborted"
         # A rewrite that survived a later bookkeeping failure is still what the model sees: count it as saved.
         rewritten = commit.compacted_in_place or compressed is not messages
         lifecycle.history_kept = bool(rewritten or lifecycle.commit_status == "committed")
@@ -1798,6 +1784,9 @@ def compress_context(
                 forget_compacted_attachments(compressed)
             _record_committed_attempt_effect(agent, effect_messages_before, compressed, verbatim_tail, split_status)
             refresh_if_seeded(agent)
+        else:
+            # A failed commit must not carry the previous in-place success into gateway history handling.
+            agent._last_compaction_in_place = False
         _emit_compression_attempt_telemetry(
             agent, started_at=attempt.started_at, commit_status=lifecycle.commit_status, split_status=split_status,
             failure_class=("session_split_failed" if split_status in {"failed_not_indexed", "aborted"} else None),

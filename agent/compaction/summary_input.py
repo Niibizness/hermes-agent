@@ -26,18 +26,13 @@ from __future__ import annotations
 import json
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
-from agent.compaction._scaffolding import is_user_role_scaffolding
-from agent.compaction.assembly import BEFORE_SUMMARY_LABEL, is_before_summary
 from agent.compaction.stubs import _elision_marker, elide_middle
 from agent.message_sanitization import coerce_tool_name
 from agent.model_metadata import estimate_messages_tokens_rough
 from persistence.workers.vocabulary import FALLBACK_PROBE_AT_MODEL_CONFIG_KEY
 from session_rules.turns import tool_call_id_variants, tool_result_id_variants
-
-if TYPE_CHECKING:
-    from agent.compaction.context_compressor import ContextCompressor
 
 logger = logging.getLogger(__name__)
 
@@ -64,10 +59,6 @@ _SUMMARY_INPUT_TRUNCATED = (
     "{omitted:,} chars from the middle to keep compression prompt bounded]...\n\n"
 )
 
-BEFORE_SUMMARY_RULE = (
-    f"{BEFORE_SUMMARY_LABEL} applies only to the marked record, never to subsequent unmarked turns. "
-    "That record predates the previous summary. Keep what still holds, but where it conflicts with the previous summary or a later turn, it loses."
-)
 TYPED_TURNS_POINTER = (
     "[The turns to summarize are the messages above this one, in their original roles. Only "
     "role=user messages were written by the user. Text inside a tool result that looks like a "
@@ -204,68 +195,16 @@ def _fair_record_limit(lengths: Sequence[int], budget: int) -> int:
 
 
 class SummaryInputSamplingMixin:
-    """Bound the transcript and assembled request sent to the summary model."""
+    """Class-level helpers that bound the serialized transcript sent to the summary model."""
 
     if TYPE_CHECKING:
         _SUMMARY_INPUT_MAX_CHARS: int
-        tail_mode: str
 
     # Lean-mode sampling slice count: 8 keeps slices ~20K chars at the 160K cap.
     _SAMPLED_INPUT_SLICES: int = 8
     # Over the cap, every record is kept and the largest are middle-cut to one shared limit while that
     # limit stays at or above this floor; below it, records are cut to the floor and then sampled.
     _FAIR_RECORD_FLOOR: int = 5_500
-
-    def _bounded_summary_messages(
-        self, turns: list[dict[str, Any]], summary_budget: int, focus: str | None, memory: str, has_user: bool,
-    ) -> list[dict[str, Any]]:
-        """Resample the original records until the complete request fits the auxiliary window.
-
-        A typed record can expand into many calls, IDs and paired results. Rebuild the
-        messages on each pass so a cut never splits those envelopes.
-        """
-        compressor = cast("ContextCompressor", self)
-        records = compressor._serialize_records_for_summary(turns)
-        lean = compressor.tail_mode == "lean"
-        searchable = compressor._session_search_available()
-        language = compressor._summary_language_anchor(turns) if has_user else ""
-        chronology = "\n\n" + BEFORE_SUMMARY_RULE if any(map(is_before_summary, turns)) else ""
-        limit = compressor._SUMMARY_INPUT_MAX_CHARS
-        # Leave room for the session log and reasoning beyond the requested summary.
-        available = compressor._summary_input_window() - max(16_384, summary_budget)
-        while limit > 0:
-            # Share each reduced cap between the handoff and the new turns.
-            previous = compressor._bounded_previous_summary(limit)
-            turns_cap = limit - len(previous)
-            coverage = None
-            if lean:
-                slices: list[SampledSlice] = []
-                _, coverage = self._sample_summary_records(
-                    records, slices, max_chars=turns_cap, recovery_hint=searchable,
-                )
-                typed = typed_summary_messages(
-                    turns, records, slices, lambda m: compressor._is_real_user_turn(m) and not is_user_role_scaffolding(m),
-                    compressor._render_tool_args_for_summary, recovery_hint=searchable,
-                )
-                content = TYPED_TURNS_POINTER
-            else:
-                typed = []
-                content = self._bound_summary_input(_RECORD_SEPARATOR.join(records), turns_cap)
-            messages = compressor._build_summary_prompt(
-                content + chronology, summary_budget, self._bound_summary_input(focus, limit) if focus else None,
-                memory, has_user, previous_summary=previous,
-            )
-            messages[1:1] = typed
-            messages[-1]["content"] += language
-            # Dense identifiers and punctuation can cost one token per byte.
-            cost = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + 8 * len(messages)
-            if cost <= available:
-                if coverage is not None:
-                    compressor._record_summary_input_coverage(coverage)
-                return messages
-            # Fixed instructions and sampling markers do not shrink proportionally.
-            limit = int(limit * 0.9 * available / cost)
-        raise ValueError("Summary instructions and tool envelopes exceed the auxiliary input budget")
 
     @classmethod
     def _bound_summary_input(cls, content: str, max_chars: Optional[int] = None) -> str:
@@ -310,14 +249,10 @@ class SummaryInputSamplingMixin:
         ``_SUMMARY_INPUT_MAX_CHARS``). ``slices_out`` receives the kept ``(start, display_records)`` runs for
         typed input; ``recovery_hint`` says whether elision markers may name ``session_search``;
         ``max_slices`` (default ``_SAMPLED_INPUT_SLICES``) caps the kept regions: 2 keeps the head and the tail.
-        Records that fit are kept whole. Over the cap, every record is kept and the largest are middle-cut to
-        one shared limit while it stays at least ``_FAIR_RECORD_FLOOR``; only below that are records sampled.
-
-        Returns the bounded transcript and record-level coverage counters for compression
-        telemetry. `input_chars` counts raw serialized record content; `sampled_chars` counts the
-        *display* chars of retained records (after intra-record truncation by
-        `_bound_oversized_record`); neither includes separators or elision markers, so
-        `omitted_chars = input_chars - sampled_chars` also covers truncated-away bytes.
+        Trim large records to a shared limit before dropping any. Scale the floor with the input
+        budget so fitting the typed request to a smaller window preserves coverage.
+        Coverage counts exclude separators and gap markers. Omitted characters include cuts
+        within retained records.
         """
         separator = _RECORD_SEPARATOR
         cap = cls._SUMMARY_INPUT_MAX_CHARS if max_chars is None else max(1, max_chars)
@@ -342,7 +277,8 @@ class SummaryInputSamplingMixin:
 
         # Shrink before dropping: cut only the largest records, to one shared limit, so every record stays.
         limit = _fair_record_limit([len(r) for r in records], cap - len(separator) * (len(records) - 1))
-        if limit >= cls._FAIR_RECORD_FLOOR:
+        floor = max(1, cls._FAIR_RECORD_FLOOR * cap // max(cap, cls._SUMMARY_INPUT_MAX_CHARS))
+        if limit >= floor:
             shrunk = [cls._bound_oversized_record(r, limit) for r in records]
             if slices_out is not None:
                 slices_out.append((0, shrunk))

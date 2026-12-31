@@ -37,8 +37,6 @@ from session_rules.tool_outcomes import is_unfinished_tool_result
 # the prompt-cache clock, the V4A patch parser, persistence vocabulary) are imported at call time:
 # importing ``elide`` must not pull in the prune's runtime.
 
-# Log name parity with the origin module (the prune's commit/skip lines have always logged there).
-
 if TYPE_CHECKING:
     from agent.compaction.context_compressor import ContextCompressor
 
@@ -983,28 +981,20 @@ class ProactivePruneMixin:
         self, result: list[dict[str, Any]], prune_boundary: int, protect_tail_tokens: int,
         calls: dict[int, tuple[str, str]], min_prune_chars: int, spared: range,
     ) -> int:
-        """Pass 4: demote tool-result bodies inside the protected tail when it alone exceeds the soft
-        budget (#61932). Keeps a short recent floor and the ``spared`` pending tool round verbatim; overrides
-        the skill guard (else the dead-end recurs). Tool-call arguments stay byte-exact. Returns the number of
-        tool results demoted."""
+        """Demote oversized tail results, preserving call arguments and the spared pending round.
+        Pressure can override the skill guard and, as a last resort, the recent floor (#61932)."""
         cc = _cc()
         soft_ceiling = self._tail_soft_ceiling(protect_tail_tokens)
         demote_end = len(result) - min(cc._PRESSURE_KEEP_RECENT_MESSAGES, len(result))
         start = max(0, prune_boundary)
-        # Every row of the round the model has not read yet, hard-share or not: when the round is too big to
-        # spare, each of its results still gets an excerpt rather than a one-line stub (kvnloo on #156097).
         pending_round = cc._pending_tool_round(result)
-
-        # Repricing the tail after each visit is quadratic. Only replaced rows change its total, and
-        # native thinking prices are a snapshot: price the region once, then estimate only the tool
-        # body a demotion replaced.
+        # Snapshot native thinking costs once. Only replaced tool bodies need repricing.
         compressor = cast("ContextCompressor", self)
         price = compressor._tail_row_pricer(result)
         costs = [price(i) for i in range(start, len(result))]
         total = sum(costs)
         if start < len(result) and result[start].get("role") == "tool":
-            # Price the whole group now. Shortening a result can otherwise pull its caller
-            # into the tail on the next pass and cause a second demotion.
+            # Count the caller now so shortening a result cannot trigger another demotion next pass.
             total += sum(price(i) for i in range(compressor._align_boundary_backward(result, start), start))
         if total <= soft_ceiling:
             return 0
@@ -1012,14 +1002,11 @@ class ProactivePruneMixin:
 
         def _shrink_at(i: int) -> None:
             nonlocal demoted, total
-            original = result[i]
-            if i in spared or original.get("role") != "tool":
+            if i in spared or result[i].get("role") != "tool":
                 return
-            # An unread row keeps a head/tail excerpt: a one-line stub for output the model never saw
-            # invites the same blind answer or re-run this PR exists to stop (#137105, kvnloo on #156097).
+            # Keep an excerpt for unread output so the model can page it (#137105).
             demote = self._demote_unread_at if i in pending_round else self._demote_tool_result_at
             if demote(result, i, calls, min_prune_chars):
-                # Native thinking prices are a snapshot. Only the tool body changed.
                 new_cost = cc._estimate_msg_budget_tokens(result[i])
                 total += new_cost - costs[i - start]
                 costs[i - start] = new_cost
@@ -1034,9 +1021,7 @@ class ProactivePruneMixin:
             last_tool_idx = next((i for i in range(len(result) - 1, -1, -1) if result[i].get("role") == "tool"), None)
             for i in (i for i in range(start, len(result)) if i != last_tool_idx):
                 _shrink_at(i)
-            # Last resort, unless it is the spared pending round: the newest body may exceed the soft budget
-            # alone (one 200KB read) and must still give way. An unread row keeps a head/tail excerpt so the
-            # model can page it; any other row takes the plain one-line stub (#137105).
+            # Even the newest body can exceed the budget alone. Never touch the spared round.
             if (
                 last_tool_idx is not None and last_tool_idx not in spared and last_tool_idx >= prune_boundary
                 and total > soft_ceiling

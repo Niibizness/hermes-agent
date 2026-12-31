@@ -977,19 +977,7 @@ def _restore_transcript_state(compressor: Any, snapshot: dict) -> None:
 # Attempt ownership: stall-fallback detaches a timed-out worker and reuses the compressor, so its late unwind could
 # restore a stale snapshot or clear the fallback's cancel check. Generation guards ATTRIBUTE writes; fence, COMMITs.
 
-# --------------------------------------------------------------------------- Attempt ownership (#96634
-# follow-up). The stall-fallback path deliberately DETACHES a timed-out primary worker (fence cancel wins;
-# the future stays on the shared pool) and immediately starts a fallback attempt against the SAME
-# ContextCompressor. Two races follow from that overlap: 1. The late primary's unwind still calls
-# _restore_compressor_attempt_state with the PRIMARY's pre-attempt snapshot. Landing after the fallback's
-# commit, it rolls _previous_summary / cooldown / provenance / telemetry back to pre-primary values —
-# silently discarding fallback-owned state. 2. _compression_cancelled_check is one shared attribute: the
-# late primary's ``finally`` clears the callback the fallback just installed, so the fallback's F4
-# cancellation consult reads None. Both are fixed with a monotonic per-compressor attempt generation,
-# claimed under one module lock. Restores and callback set/clear are keyed to the claiming generation and
-# no-op when a newer attempt owns the compressor. The commit fence still owns COMMIT admission; the
-# generation owns compressor-ATTRIBUTE writes — two different boundaries.
-# ---------------------------------------------------------------------------
+# A superseded worker must neither restore its snapshot nor clear its successor's cancel hook (#96634).
 _COMPRESSOR_ATTEMPT_LOCK = threading.Lock()
 
 # The calling attempt's generation rides a ContextVar (not a compressor attribute) so compressor code

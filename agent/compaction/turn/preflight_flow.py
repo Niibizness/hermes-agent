@@ -1097,13 +1097,12 @@ def run_preflight_compression(
     closed while still over the window (llama.cpp may silently truncate). ``turn_compaction_guard`` may pause the elective
     pass for the rest of the turn (#163542); a provider-proven overflow pass never consults it."""
     from agent.compaction._feasibility import ensure_compression_feasibility_checked, lift_structural_backoff
-    from agent.compaction.persistence.locks import request_fits_with_output_reserve
+    from agent.compaction.persistence.locks import context_compression_timed_out, request_fits_with_output_reserve
     from agent.context_engine import automatic_compaction_status_message
     from agent.turn_context import _review_fork_first_request_pending, timed_out_request_fits_window
     from agent.compaction.modes.prepared import defer_for_running_prepared
     from agent.turn_interrupt_exit import is_interrupt_requested
     from agent.compaction.conversation_compression import PRE_API_COMPRESSION_STATUS_TEMPLATE
-    from agent.compaction.persistence.locks import context_compression_timed_out
     from agent.compaction.transcript_anchors import conversation_history_after_compression
     from agent.compaction.route_plan import route_plan_for_agent
     from agent.conversation_loop import (
@@ -1398,8 +1397,7 @@ def compress_after_tool_results(
     if agent.compression_enabled and compression_attempts < max_compression_attempts:
         ensure_compression_feasibility_checked(agent, _real_tokens)
         lift_structural_backoff(_compressor, messages)
-        # A mid-turn model switch or fallback re-derives a plugin engine's trigger: resolving the plan has
-        # an over-window one adopt the plan's again before the session asks the engine below.
+        # Refresh the plugin engine's trigger after a mid-turn switch or fallback.
         route_plan_for_agent(agent, compressor=_compressor)
     _decision, _admission = _request_verdict(agent, _compressor, _real_tokens, facts=RequestFacts(
         attempts_remaining=max_compression_attempts - compression_attempts,

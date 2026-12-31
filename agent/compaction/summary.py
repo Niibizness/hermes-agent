@@ -1,17 +1,7 @@
-"""Compaction summary: prompt rules, failure classification, deterministic fallback and salvage, LLM dispatch.
+"""Compaction prompt rules, failure classification, deterministic fallback, salvage and LLM dispatch.
 
-One owner for everything between "these turns must be folded" and "here is the summary text":
-
-1. Prompt rules: the summarizer's instruction text, epistemic-stance and before-summary rules.
-2. Error classification: refusal detection, transient/terminal failure kinds, cooldown ladder.
-3. Deterministic salvage: mechanical transcript shrinking and persistence-marker helpers used
-   when the LLM summary is unavailable or the candidate grew.
-4. LLM dispatch: ``SummaryDispatchMixin`` (route pinning, cancellation rollback) and
-   ``SummaryGenerationMixin`` (prompt assembly, the aux call, static fallback, failure handling).
-
-Row-ordering marks (``is_before_summary`` and friends) live in ``assembly`` and
-``_last_index_with_role`` in ``agent.compaction.attempt``: both modules sit below this one, so
-importing them here keeps the dependency graph acyclic.
+SummaryDispatchMixin owns route pinning and cancellation rollback. SummaryGenerationMixin
+assembles the bounded request and handles the response. Row ordering lives in assembly.
 """
 
 from __future__ import annotations
@@ -609,17 +599,13 @@ def _salvage_reduce_todo_snapshot(out: list[dict[str, Any]]) -> None:
 
 
 def salvage_grown_transcript(
-    original: list[dict[str, Any]],
-    candidate: list[dict[str, Any]],
-    budget: Optional[int] = None,
-    *,
-    session_id: str = "",
+    original: list[dict[str, Any]], candidate: list[dict[str, Any]],
+    budget: Optional[int] = None, *, session_id: str = "",
 ) -> Optional[list[dict[str, Any]]]:
     """Mechanically shrink a compression candidate (copies, cheapest loss first); ``None`` unless strictly smaller."""
     if not candidate or not original:
         return None
-    if budget is None:
-        budget = estimate_messages_tokens_rough(original)
+    budget = estimate_messages_tokens_rough(original) if budget is None else budget
     if budget <= 0:
         return None
 
@@ -856,7 +842,7 @@ class SummaryGenerationMixin:
         _session_id: str
         _apply_summary_route: Any
         _bound_summary_input: Any
-        _bounded_summary_messages: Any
+        _summary_input_window: Callable[[], int]
         _clear_compression_failure_cooldown: Any
         _clear_fallback_latch_after_access_error: Any
         _clear_terminal_summary_failures: Any
@@ -890,7 +876,6 @@ class SummaryGenerationMixin:
         provider: Any
         quiet_mode: Any
         tail_mode: str
-        _session_id: str
         _summary_model_fallen_back: bool
         _summary_has_user_turn: Optional[bool]
         _last_aux_resolved_model: Optional[str]
@@ -1101,8 +1086,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         if not self._previous_summary:
             return ""
         cap = self._SUMMARY_INPUT_MAX_CHARS if input_cap is None else input_cap
-        return self._bound_summary_input(
-            self._carried_previous_summary(), int(cap * _PREVIOUS_SUMMARY_INPUT_SHARE))
+        return self._bound_summary_input(self._carried_previous_summary(), int(cap * _PREVIOUS_SUMMARY_INPUT_SHARE))
 
     def _turns_input_cap(self) -> int:
         """What the new turns may use of the input cap once the previous summary took its part."""
@@ -1175,10 +1159,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         self._clear_compression_failure_cooldown()  # no cooldown — retry immediately
 
     def _call_summary_llm(self, messages: list[dict[str, str]], prompt_started_at: float, data_use: frozenset[str] = frozenset()) -> str:
-        """Issue the single aux summary call; return validated content text.
-        ``messages`` is the ``[system, user]`` pair from ``_build_summary_prompt``.
-        Raises RuntimeError for empty content or a length-truncated (PARTIAL) summary so the failure
-        routes through main-model fallback + cooldown instead of wiping the compacted turns."""
+        """Dispatch the typed request. Empty or truncated replies trigger fallback and cooldown."""
         # call_llm writes the route it actually selected; never pre-resolve a second, stale pair.
         _aux_route: dict[str, str] = {}
         call_kwargs: dict[str, Any] = {
@@ -1276,13 +1257,41 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         return ""
 
     def _summary_language_anchor(self, turns: list[dict[str, Any]]) -> str:
-        """The language rule again, with the user's latest typed message as its reference, for the
-        END of a batch summary request; "" when *turns* hold no user message. The opening rule alone
-        loses to what the model reads last: an English previous summary, English tool output and the
-        English section template (#135470)."""
+        """Repeat the user's language at the end so the English template cannot override it (#135470)."""
         reference = self._user_language_reference(turns)
         return (f"\n\n{_SECTION_INSTRUCTIONS[True]['language']}The user's latest message, for its "
                 f"language only:\n{reference}") if reference else ""
+
+    def _bounded_summary_messages(
+        self, turns: list[dict[str, Any]], summary_budget: int, focus: str | None, memory: str, has_user: bool,
+    ) -> list[dict[str, Any]]:
+        """Resample whole records until the typed request fits, keeping tool calls paired with results."""
+        records = self._serialize_records_for_summary(turns)
+        searchable = self._session_search_available()
+        language = self._summary_language_anchor(turns) if has_user else ""
+        content = TYPED_TURNS_POINTER + ("\n\n" + BEFORE_SUMMARY_RULE if any(map(is_before_summary, turns)) else "")
+        limit = self._SUMMARY_INPUT_MAX_CHARS
+        available = self._summary_input_window() - max(16_384, summary_budget)
+        while limit > 0:
+            previous = self._bounded_previous_summary(limit)
+            slices: list = []
+            _, coverage = self._sample_summary_records(
+                records, slices, max_chars=max(1, limit - len(previous)), recovery_hint=searchable,
+                max_slices=None if self.tail_mode == "lean" else 2)
+            messages = self._build_summary_prompt(
+                content, summary_budget, self._bound_summary_input(focus, limit) if focus else None,
+                memory, has_user, previous_summary=previous)
+            messages[1:1] = typed_summary_messages(
+                turns, records, slices, lambda m: self._is_real_user_turn(m) and not is_user_role_scaffolding(m),
+                self._render_tool_args_for_summary, recovery_hint=searchable)
+            messages[-1]["content"] += language
+            # Dense identifiers can cost one token per byte. Fixed instructions survive every cut.
+            cost = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + 8 * len(messages)
+            if cost <= available:
+                self._record_summary_input_coverage(coverage)
+                return messages
+            limit = int(limit * 0.9 * available / cost)
+        raise ValueError("Summary instructions and tool envelopes exceed the auxiliary input budget")
 
     def _generate_summary(
         self, turns_to_summarize: list[dict[str, Any]], focus_topic: Optional[str] = None,
@@ -1311,25 +1320,6 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         _pruned_skill_names = list(dict.fromkeys(
             _collect_ghosted_skill_names(turns_to_summarize) + _extract_pruned_skill_names(self._previous_summary or "")
         ))[:_MAX_PRUNED_SKILL_MARKERS]
-        # Oversized input is bounded, never split into a second request: lean mode even-samples it, legacy mode
-        # keeps its head and tail.
-        lean = self.tail_mode == "lean"
-        records = self._serialize_records_for_summary(turns_to_summarize)
-        slices: list = []
-        searchable = self._session_search_available()
-        _, coverage = self._sample_summary_records(
-            records, slices, max_chars=self._turns_input_cap(), recovery_hint=searchable,
-            max_slices=None if lean else 2)
-        self._record_summary_input_coverage(coverage)
-        # Typed turns (#146750): user, assistant tool_calls and tool output each keep their real role.
-        # Typed rows (async-delegation results, notices; not /steer) and flagged nudges are not user input.
-        typed_turns = typed_summary_messages(
-            turns_to_summarize, records, slices,
-            lambda m: self._is_real_user_turn(m) and not is_user_role_scaffolding(m),
-            self._render_tool_args_for_summary, recovery_hint=searchable,
-        )
-        content_to_summarize = TYPED_TURNS_POINTER
-        content_to_summarize += "\n\n" + BEFORE_SUMMARY_RULE if any(map(is_before_summary, turns_to_summarize)) else ""
         has_user_turn = self._summary_has_user_turn
         if has_user_turn is None:
             has_user_turn = self._transcript_has_real_user_turn(turns_to_summarize)
@@ -1337,7 +1327,6 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             messages = self._bounded_summary_messages(
                 turns_to_summarize, summary_budget, focus_topic, memory_context, has_user_turn,
             )
-            messages[1:1] = typed_turns
             content = self._call_summary_llm(messages, prompt_started_at, data_use_requirement(turns_to_summarize))
             # Strip <think> blocks: they would be stored, injected, and compounded on every iterative update.
             from agent.agent_runtime_helpers import strip_think_blocks
@@ -1384,17 +1373,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         self, content_to_summarize: str, summary_budget: int, focus_topic: Optional[str],
         memory_context: str, has_user_turn: bool, *, previous_summary: str | None = None,
     ) -> list[dict[str, str]]:
-        """Assemble the summarizer request (fresh or iterative-update form) as ``[system, user]``.
-
-        The steering instructions (preamble, structure template, focus guidance) travel in the
-        ``system`` slot and the turns to summarize in the ``user`` slot. Providers train the
-        instruction hierarchy on that role split, so a directive smuggled inside a compacted turn
-        competes with a *user* message, not with the summarizer's own instructions; it is also the
-        canonical shape for Chat Completions and the Responses ``instructions``/``input`` pair, and
-        it keeps the static instruction block a cacheable prefix across compactions. Every other
-        auxiliary caller (titles, smart approval, MCP sampling) already sends this shape.
-        Focus guidance goes last so it takes precedence.
-        """
+        """Keep the instructions in a cacheable system prefix, separate from transcript data.
+        The caller inserts typed turns before the final user message. Focus guidance comes last."""
         _memory_section = _memory_provider_section(memory_context)
         _section = _SECTION_INSTRUCTIONS[bool(has_user_turn)]
         _language_and_provenance_rule = _section["language"]
@@ -1414,16 +1394,13 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             _session_log_section = _LEAN_SESSION_LOG_SECTION.format(log_budget=summary_budget // 3)
         _template_sections = self._summary_template_sections(_section, summary_budget, _session_log_section)
         if self._previous_summary:
-            # Iterative update. Bound the previous summary to its share: a rehydrated handoff can be huge,
-            # and the turns were bounded to what it leaves of the one input cap.
-            _bounded_previous_summary = self._bounded_previous_summary()
             # Lean mode: the code re-attaches its sections after the reply; a copy would only spend the output.
             _code_built_note = (
                 " The anchor index, the quoted user messages and the context-recovery note are attached by code after "
                 "your reply, carried over from the previous summary: do not write them."
             ) if self.tail_mode == "lean" else ""
             if previous_summary is None:
-                previous_summary = _bounded_previous_summary
+                previous_summary = self._bounded_previous_summary()
             instructions = f"""{_summarizer_preamble}
 
 You are updating a context compaction summary. A previous compaction produced the summary below. New conversation turns have occurred since then and need to be incorporated.
