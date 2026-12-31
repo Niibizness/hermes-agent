@@ -748,6 +748,10 @@ export const en: Translations = {
       'composer.help': 'Quick help',
       'composer.history': 'Cycle popover / history',
       'composer.cancel': 'Close popover · cancel run',
+      'browser.reload': 'Browser page: reload',
+      'browser.hardReload': 'Browser page: reload without cache',
+      'browser.address': 'Browser page: go to the address field',
+      'browser.print': 'Browser page: print to PDF',
       'editor.save': 'Save file',
       'editor.comment': 'Comment or uncomment lines',
       'editor.indent': 'Indent lines',
@@ -1081,6 +1085,9 @@ export const en: Translations = {
       hideThreadTimelineDesc: 'Hide the navigation bars along the right edge of each conversation.',
       reasoningCollapsedTitle: 'Collapse thinking by default',
       reasoningCollapsedDesc: 'Keep streamed reasoning available without expanding it until you open it.',
+      turnWorkFoldTitle: 'Fold finished turns into one line',
+      turnWorkFoldDesc:
+        'When a turn finishes, collapse its tool rows and the notes between them into a single “Worked for” line. Turn off to keep the work log in the transcript.',
       uiScaleTitle: 'UI Scale',
       uiScaleDesc: (percent: number) =>
         `Scales text and controls across the whole app. Cmd/Ctrl with +, - and 0 also works. Current: ${percent}%.`,
@@ -4794,6 +4801,8 @@ export const en: Translations = {
     terminalGatewayTooOldBody: 'This gateway\'s Hermes is too old for remote terminals. Update Hermes there, then open a new terminal.',
     terminalGatewayUnresolvedBody: "Desktop couldn't load its saved gateways, so this terminal can't open yet. It opens once they load.",
     terminalDisconnectedBody: 'Terminal disconnected. Press Enter to start a new shell; scrollback is preserved.',
+    terminalExitedBody: (code, signal) =>
+      `Shell ended (${code ? `exit code ${code}` : `signal ${signal}`}). Press Enter to start a new shell; scrollback is preserved.`,
     terminalDropUploadFailed: name => `Could not upload ${name}`,
     terminalDropTooLargeTitle: 'Too large to upload',
     terminalDropTooLarge: (names, limit) => `Each file can be up to ${limit}. Not uploaded: ${names}`,
@@ -4967,6 +4976,8 @@ export const en: Translations = {
     },
     page: {
       copyPageUrl: 'Copy page URL',
+      print: 'Print to PDF…',
+      saveAs: 'Save page as…',
       inspectElement: 'Inspect element'
     }
   },
