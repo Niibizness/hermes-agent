@@ -944,7 +944,7 @@ export function usePromptActions({
         )
 
         if (stopHoldNotStored(reply)) {
-          notify({ kind: 'warning', message: copy.stopHoldNotStored })
+          notify({ kind: 'warning', durationMs: 0, message: copy.stopHoldNotStored })
         }
 
         // A new send while the Stop was pending owns the chat now: leave its panels and busy flag.
@@ -1586,7 +1586,7 @@ export function usePromptActions({
         if (planned === null || planned === 'moved') {
           if (planned === 'moved') {
             // The edited turn moved while the confirm was open: nothing was sent.
-            notify({ kind: 'warning', message: copy.editFailed })
+            notify({ kind: 'warning', durationMs: 0, message: copy.editFailed })
           }
 
           // Nothing was cut. A turn the backend accepted meanwhile (another window, a queued
@@ -1667,7 +1667,7 @@ export function usePromptActions({
 
       if (planned === 'moved') {
         // The edited turn moved while the confirm was open: nothing was sent.
-        notify({ kind: 'warning', message: copy.editFailed })
+        notify({ kind: 'warning', durationMs: 0, message: copy.editFailed })
       }
 
       if (!planned || planned === 'moved') {
@@ -1740,7 +1740,7 @@ export function usePromptActions({
         rollBackEdit(sessionId, messages)
 
         if (!isDeepTruncateRefusal(surfaced) || surfacedConfirmed) {
-          notifyError(surfaced, unavailable ? copy.editTurnUnavailable : copy.editFailed)
+          notifyError(surfaced, unavailable ? copy.editTurnUnavailable : copy.editFailed, { durationMs: 0 })
         } else if ((await confirmDeep()) && activeSessionIdRef.current === sessionId) {
           // Re-run from the top: the session is re-read and re-validated after this wait. The answer
           // belongs to this session (a switch during the dialog drops it) and to *planning*: after a
