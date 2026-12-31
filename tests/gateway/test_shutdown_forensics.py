@@ -29,6 +29,25 @@ class TestSnapshotShutdownContext:
         assert "takeover_marker" in ctx
         assert ctx["takeover_marker_for_self"] is True
 
+    def test_planned_stop_marker_fields_survive_in_snapshot_and_log_line(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        marker = tmp_path / ".gateway-planned-stop.json"
+        marker.write_text(
+            '{"target_pid": 4242, "stopper_pid": 999, "written_at": "2026-12-31T05:00:00+00:00", "restart": true}',
+            encoding="utf-8",
+        )
+        ctx = sf.snapshot_shutdown_context(None)
+        assert ctx["planned_stop_marker"] is not None
+        assert ctx["planned_stop_stopper_pid"] == 999
+        assert ctx["planned_stop_written_at"] == "2026-12-31T05:00:00+00:00"
+        assert ctx["planned_stop_marker_target_pid"] == 4242
+        line = sf.format_context_for_log(ctx)
+        assert "planned_stop_marker_present=yes" in line
+        assert "planned_stop_stopper_pid=999" in line
+        assert "planned_stop_written_at=2026-12-31T05:00:00+00:00" in line
+        assert "planned_stop_marker_target_pid=4242" in line
+        assert "planned_stop_marker_restart=yes" in line
+
     @pytest.mark.parametrize("env, expected", [
         ({}, "under_systemd=no supervisor=none"),  # a macOS launchd orphan: ppid 1, nothing revives it
         ({"INVOCATION_ID": "abc"}, "under_systemd=yes supervisor=systemd"),

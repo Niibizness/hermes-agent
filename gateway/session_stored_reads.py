@@ -497,12 +497,11 @@ async def transcript(connection, ref, params):
     if subagent_id is not None:
         from gateway.session_transcript_subagent import subagent_transcript
         return await subagent_transcript(connection, ref, params, binding, held, limit, inline_images)
-    target = _readable_target(connection, ref, params)
-    authority = connection.authority
 
     def read():
-        store = authority_persistence(authority)
+        target = _readable_target(connection, ref, params)
+        store = authority_persistence(connection.authority)
         return {'session_id': ref.session_id, **read_transcript(
             store, target, store.lineage.resume_lineage_ids(target), binding, held, limit,
-            profile_home=authority.profile_id, inline_images=inline_images)}
+            profile_home=connection.authority.profile_id, inline_images=inline_images)}
     return await asyncio.to_thread(read)

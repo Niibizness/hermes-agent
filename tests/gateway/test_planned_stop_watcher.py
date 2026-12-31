@@ -229,3 +229,33 @@ def test_cli_restart_marker_drains_as_a_restart(tmp_path, monkeypatch):
     assert _drive(lambda: status_mod.write_planned_stop_marker(os.getpid(), restart=True)) == [{"restart": True}]
     assert _drive(lambda: status_mod.write_planned_stop_marker(os.getpid())) == [{}]
     assert _drive(None) == [{}]
+
+
+def test_planned_stop_marker_is_snapshotted_before_consume_and_named(tmp_path, monkeypatch, caplog):
+    """The marker is consumed before shutdown, so the snapshot must capture it first: the log
+    says planned_stop_marker (not UNKNOWN) and keeps stopper_pid/written_at for attribution."""
+    import logging
+    from types import SimpleNamespace
+
+    import gateway.run as run_mod
+
+    marker = tmp_path / ".gateway-planned-stop.json"
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(status_mod, "_get_planned_stop_marker_path", lambda: marker)
+    monkeypatch.setattr(status_mod, "consume_takeover_marker_for_self", lambda: False)
+    monkeypatch.setattr(run_mod.asyncio, "create_task", lambda coro: coro.close())
+    assert status_mod.write_planned_stop_marker(os.getpid()) is True
+
+    runner = SimpleNamespace(_signal_initiated_shutdown=False, stop=lambda: asyncio.sleep(0))
+    handler = run_mod._start_gateway_make_shutdown_signal_handler(runner, [False])
+    with caplog.at_level(logging.INFO, logger="gateway.run"):
+        handler(None)
+
+    assert not marker.exists()
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert "Received planned_stop_marker as a planned gateway stop" in messages
+    assert "signal=planned_stop_marker" in messages
+    assert "planned_stop_marker_present=yes" in messages
+    assert f"planned_stop_stopper_pid={os.getpid()}" in messages
+    assert "planned_stop_written_at=" in messages
+    assert "UNKNOWN" not in messages

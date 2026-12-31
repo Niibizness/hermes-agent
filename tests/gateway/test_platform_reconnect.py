@@ -1192,3 +1192,91 @@ class TestSupervisionExhaustionHasAnOwner:
 
         assert runner.state["live"] == 0
         assert not runner._background_tasks
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_the_primary_reconnect_watcher():
+    runner = _make_runner()
+    runner._profile_failed_platforms = {}
+    watcher = asyncio.create_task(asyncio.Event().wait())
+    runner._reconnect_watcher_task = watcher
+
+    await runner._cancel_secondary_profile_reconnect_tasks()
+
+    assert watcher.cancelled()
+    assert runner._reconnect_watcher_task is None
+
+
+@pytest.mark.asyncio
+async def test_reconnect_attempt_does_not_start_during_drain(monkeypatch):
+    runner = _make_runner()
+    runner._draining = True
+    runner._sync_voice_mode_state_to_adapter = MagicMock()
+    runner._failed_platforms[Platform.TELEGRAM] = {
+        "config": PlatformConfig(enabled=True, token="test"),
+        "attempts": 1,
+        "next_retry": time.monotonic() - 1,
+    }
+    create = AsyncMock()
+    monkeypatch.setattr(runner, "_create_adapter_off_loop_probed", create)
+
+    await runner._reconnect_failed_platform(Platform.TELEGRAM, time.monotonic() + 1)
+
+    create.assert_not_awaited()
+    assert Platform.TELEGRAM in runner._failed_platforms
+
+
+@pytest.mark.asyncio
+async def test_bounded_connect_returns_immediately_on_shutdown(monkeypatch):
+    runner = _make_runner()
+    adapter = StubAdapter(succeed=True)
+    started = asyncio.Event()
+
+    async def hanging_connect(*, is_reconnect=False):
+        started.set()
+        await asyncio.Event().wait()
+        return True
+
+    monkeypatch.setattr(adapter, "connect", hanging_connect)
+    runner._shutdown_event.set()
+    result = await asyncio.wait_for(
+        runner._connect_adapter_bounded(adapter, Platform.TELEGRAM, is_reconnect=True, initial=False),
+        timeout=1.0,
+    )
+    assert result is False
+
+
+@pytest.mark.asyncio
+async def test_cancelled_reconnect_disposes_the_unused_adapter(monkeypatch):
+    runner = _make_runner()
+    runner._sync_voice_mode_state_to_adapter = MagicMock()
+    runner._wire_adapter_handlers = MagicMock()
+    adapter = StubAdapter(succeed=True)
+    started = asyncio.Event()
+    disposed = []
+
+    async def hanging_connect(*, is_reconnect=False):
+        adapter.connect_calls.append(is_reconnect)
+        started.set()
+        await asyncio.Event().wait()
+
+    async def disconnect():
+        disposed.append(True)
+
+    monkeypatch.setattr(adapter, "connect", hanging_connect)
+    monkeypatch.setattr(adapter, "disconnect", disconnect)
+    runner._failed_platforms[Platform.TELEGRAM] = {
+        "config": PlatformConfig(enabled=True, token="test"),
+        "attempts": 1,
+        "next_retry": time.monotonic() - 1,
+    }
+    monkeypatch.setattr(runner, "_create_adapter_off_loop_probed", AsyncMock(return_value=(adapter, True)))
+
+    task = asyncio.create_task(runner._reconnect_failed_platform(Platform.TELEGRAM, time.monotonic() + 1))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert disposed == [True]
+    assert adapter.connect_calls == [True]

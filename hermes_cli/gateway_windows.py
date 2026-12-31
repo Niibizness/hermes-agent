@@ -1835,14 +1835,15 @@ def _drain_gateway_pid(pid: int, drain_timeout: float, *, restart: bool = False)
 
 
 def _windows_stop_drain_timeout() -> float:
-    """Bounded stop grace period: a real graceful-drain window, but the CLI must never wedge."""
+    """Bounded stop grace covering the gateway's cron drain budget, not a 30s cap."""
     try:
-        from hermes_cli.gateway import _get_restart_drain_timeout
-
-        configured = float(_get_restart_drain_timeout() or 30.0)
+        from gateway.restart import resolve_stop_drain_wait_budget
+        from hermes_cli.gateway import _get_cron_drain_timeout, _get_restart_drain_timeout
+        restart, cron = _get_restart_drain_timeout(), _get_cron_drain_timeout()
     except Exception:
-        configured = 30.0
-    return max(1.0, min(configured, 30.0))
+        from gateway.restart import resolve_stop_drain_wait_budget
+        restart, cron = 0.0, 30.0
+    return resolve_stop_drain_wait_budget(restart, cron)
 
 
 def _gateway_pid_identities(pids: list[int]) -> dict[int, int | None]:

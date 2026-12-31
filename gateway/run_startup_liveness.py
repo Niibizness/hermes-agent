@@ -21,6 +21,8 @@ def start_loop_liveness_guards(self, loop: asyncio.AbstractEventLoop) -> None:
     from gateway.run import _load_gateway_config
     from hermes_state_loop_guard import install_from_config
     install_from_config(_load_gateway_config())  # gateway.sessiondb_loop_guard (debug, default off)
+    with _log_suppressed(logging.DEBUG, "Failed to start event-loop lag monitor", exc_info=True):
+        start_loop_lag_monitor(self, loop)
     config = getattr(self, "config", None)
     if config is not None and not getattr(config, "loop_watchdog", True):
         return
@@ -45,3 +47,28 @@ def start_loop_liveness_guards(self, loop: asyncio.AbstractEventLoop) -> None:
             )
         except Exception:
             logger.debug("Failed to start gateway loop liveness watchdog", exc_info=True)
+
+
+def start_loop_lag_monitor(owner, loop: asyncio.AbstractEventLoop, *, interval: float = 0.5) -> asyncio.Task:
+    """Sample the event-loop clock so a stalled tick leaves a shared signal for health probes.
+
+    A sleep that starts before a stall and ends after it measures no delay itself; a fixed-cadence
+    tick does: its wakeup is late by the stall duration.
+    """
+    task = getattr(owner, "_loop_lag_task", None)
+    if task is not None and not task.done():
+        return task
+    from gateway.platforms.helpers import record_loop_lag
+
+    async def _sample() -> None:
+        expected = loop.time() + interval
+        while True:
+            await asyncio.sleep(max(0.0, expected - loop.time()))
+            now = loop.time()
+            record_loop_lag(now - expected)
+            expected = now + interval
+
+    task = asyncio.create_task(_sample())
+    task._hermes_supervised_watcher = True  # ty: ignore[missing-attribute]
+    owner._loop_lag_task = task
+    return task

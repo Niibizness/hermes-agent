@@ -474,3 +474,59 @@ async def test_probe_exit_after_mark_disconnected_is_logged_at_info(monkeypatch,
     handler.assert_not_called()
 
     await adapter.disconnect()
+
+
+def test_loop_lag_stall_signal_only_marks_real_stalls():
+    from gateway.platforms import helpers
+
+    helpers.reset_loop_lag()
+    try:
+        assert helpers.record_loop_lag(0.25) is False
+        assert helpers.loop_lag_seconds() == 0.25
+        assert helpers.recent_stall_within(15) is False
+        assert helpers.record_loop_lag(5.0) is True
+        assert helpers.loop_lag_seconds() == 5.0
+        assert helpers.recent_stall_within(15) is True
+        assert helpers.recent_stall_within(0) is False
+    finally:
+        helpers.reset_loop_lag()
+
+
+@pytest.mark.asyncio
+async def test_socket_closed_right_after_loop_lag_waits_for_confirmation(monkeypatch, caplog):
+    """A socket_closed sample right after loop lag is graced, not fatal on strike one (#118487)."""
+    from gateway.platforms import helpers
+
+    adapter = _make_adapter(monkeypatch, interval=0.05, threshold=1)
+    adapter._liveness_loop_stall_grace_seconds = 60.0
+    handler = AsyncMock()
+    adapter.set_fatal_error_handler(handler)
+    calls = 0
+
+    def _probe(client):
+        nonlocal calls
+        calls += 1
+        return False, "socket_closed"
+
+    monkeypatch.setattr(adapter, "_read_websocket_health", _probe)
+    bot = _LiveBot(intents=SimpleNamespace(
+        message_content=False, dm_messages=False, guild_messages=False, members=False, voice_states=False))
+    bot.fetch_user = AsyncMock()
+    adapter._client = bot
+    adapter._running = True
+    helpers.reset_loop_lag()
+    try:
+        helpers.record_loop_lag(5.0)
+        with caplog.at_level("WARNING", logger="plugins.platforms.discord.adapter"):
+            adapter._start_liveness_probe()
+            await _wait_until(lambda: calls >= 2, "probe did not sample past the graced strike")
+            assert not handler.called, "a single socket_closed during loop-lag grace escalated"
+            assert any("loop_stall_grace" in r.getMessage() for r in caplog.records)
+
+            helpers.reset_loop_lag()  # loop stable now: the next closed sample confirms the death
+            await _wait_until(lambda: handler.called, "confirmed socket_closed never escalated")
+        assert calls >= 2
+    finally:
+        helpers.reset_loop_lag()
+        adapter._running = False
+        await adapter._cancel_liveness_task()

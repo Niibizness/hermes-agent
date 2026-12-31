@@ -246,6 +246,9 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
             from gateway.shutdown_forensics import snapshot_shutdown_context
             return snapshot_shutdown_context(received_signal)
 
+        # Snapshot BEFORE consuming either marker: the consume unlinks the file, and the snapshot
+        # (`planned_stop_marker_present`, stopper_pid/written_at) is the only record of who asked.
+        _shutdown_ctx = _best_effort(_snapshot, "snapshot_shutdown_context failed: %s")
         planned_takeover = bool(_best_effort(_takeover, "Takeover marker check failed: %s"))
         planned_stop = received_signal == signal.SIGINT or (
             not planned_takeover and bool(_best_effort(_planned_stop, "Planned stop marker check failed: %s")))
@@ -255,7 +258,12 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
             planned_stop_seen[0] = True
         elif planned_stop_seen[0] and not planned_takeover:
             planned_stop = True
-        _shutdown_ctx = _best_effort(_snapshot, "snapshot_shutdown_context failed: %s")
+        if _shutdown_ctx is not None and received_signal is None:
+            # The marker watcher has no signal number: name the actual cause instead of UNKNOWN.
+            if planned_takeover:
+                _shutdown_ctx["signal"] = "planned_takeover_marker"
+            elif planned_stop:
+                _shutdown_ctx["signal"] = "planned_stop_marker"
         sig_name = _shutdown_ctx["signal"] if _shutdown_ctx else None
 
         if planned_takeover:

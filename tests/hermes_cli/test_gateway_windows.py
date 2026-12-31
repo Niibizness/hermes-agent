@@ -16,6 +16,24 @@ from hermes_cli import setup
 _BREAKAWAY_MARKER = "_HERMES_GATEWAY_BREAKAWAY"
 
 
+def test_windows_stop_drain_timeout_covers_cron_drain_budget(monkeypatch):
+    """The CLI drain wait must cover the gateway's own cron drain, not a 30s cap that kills it."""
+    from hermes_cli import gateway as cli_gateway
+
+    monkeypatch.setattr(cli_gateway, "_get_restart_drain_timeout", lambda: 0.0)
+    monkeypatch.setattr(cli_gateway, "_get_cron_drain_timeout", lambda: 30.0)
+    assert gateway_windows._windows_stop_drain_timeout() == 70.0
+
+    monkeypatch.setattr(cli_gateway, "_get_cron_drain_timeout", lambda: 60.0)
+    assert gateway_windows._windows_stop_drain_timeout() == 100.0
+
+    monkeypatch.setattr(cli_gateway, "_get_cron_drain_timeout", lambda: 600.0)
+    assert gateway_windows._windows_stop_drain_timeout() == 120.0
+
+    monkeypatch.setattr(cli_gateway, "_get_cron_drain_timeout", lambda: 0.0)
+    assert gateway_windows._windows_stop_drain_timeout() == 30.0
+
+
 def test_exec_schtasks_decodes_ansi_output_under_utf8_mode(monkeypatch):
     """schtasks emits the ANSI code page even when Python runs in UTF-8 mode; a non-ASCII account
     path in the task XML must survive `_exec_schtasks` intact or `scheduled_task_drift` reports

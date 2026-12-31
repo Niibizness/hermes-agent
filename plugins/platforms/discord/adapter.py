@@ -304,7 +304,8 @@ from gateway.approval_actor import clarify_refusal, refusal_text, slash_confirm_
 
 from gateway.platforms.helpers import (
     MessageDeduplicator, ThreadParticipationTracker, cancel_task, convert_table_to_bullets, inline_document_text,
-    is_discord_channel_obfuscated, numbered_clarify_choices, skipped_attachment_notice, tag_safe_display_name)
+    is_discord_channel_obfuscated, numbered_clarify_choices, recent_stall_within, skipped_attachment_notice,
+    tag_safe_display_name)
 from gateway.session import neutralize_untrusted_inline_text
 from utils import atomic_json_write, env_float
 from gateway.platforms.base import (
@@ -754,6 +755,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._liveness_failure_threshold = self._config_int(
             "websocket_liveness_failure_threshold", 2,
             env_key="HERMES_DISCORD_LIVENESS_FAILURE_THRESHOLD",
+        )
+        # A closed socket right after an event-loop stall is usually the stall's symptom: grace it
+        # until a later stable-loop sample confirms it is still closed.
+        self._liveness_loop_stall_grace_seconds = self._finite_positive_config_float(
+            "websocket_liveness_loop_stall_grace_seconds", 15.0,
         )
         self._heartbeat_ack_max_age_seconds = self._finite_positive_config_float(
             "websocket_heartbeat_ack_max_age_seconds", 60.0,
@@ -1442,6 +1448,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         interval = self._liveness_interval_seconds
         threshold = self._liveness_failure_threshold
         failures = 0
+        loop_stall_graced = False
         while self._running:
             try:
                 await asyncio.sleep(interval)
@@ -1472,6 +1479,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                         self.name, failures,
                     )
                 failures = 0
+                loop_stall_graced = False
                 continue
             failures += 1
             logger.warning(
@@ -1481,6 +1489,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             # A closed transport is a confirmed death, not a suspicion: escalate on the
             # first strike; soft signals keep the threshold (#118487).
             terminal = reason in self._TERMINAL_HEALTH_REASONS
+            if terminal and recent_stall_within(self._liveness_loop_stall_grace_seconds):
+                if not loop_stall_graced:
+                    loop_stall_graced = True
+                    logger.warning(
+                        "[%s] Discord Gateway WebSocket %s follows event-loop lag — loop_stall_grace, "
+                        "waiting for a confirmation sample", self.name, reason,
+                    )
+                continue
             if failures < threshold and not terminal:
                 continue
             # Mark recovery before closing: Bot.start()'s done callback must not overwrite this reason.

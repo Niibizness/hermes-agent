@@ -207,12 +207,31 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
 
     async def _connect_adapter_bounded(self, adapter, platform, *, is_reconnect: bool, initial: bool) -> bool:
         timeout = self._platform_connect_timeout_secs(platform, initial=initial)
-        if timeout <= 0:
+        shutdown_event = getattr(self, "_shutdown_event", None)
+        if shutdown_event is not None and shutdown_event.is_set():
+            return False
+        if timeout <= 0 and shutdown_event is None:
             return await adapter.connect(is_reconnect=is_reconnect)
         task = asyncio.ensure_future(adapter.connect(is_reconnect=is_reconnect))
-        if await self._wait_or_detach(task, timeout):
-            return bool(await task)
-        raise TimeoutError(f"{platform.value} connect timed out after {timeout:g}s")
+        shutdown_wait = asyncio.ensure_future(shutdown_event.wait()) if shutdown_event is not None else None
+        try:
+            waits = {task, shutdown_wait} if shutdown_wait is not None else {task}
+            done, _pending = await asyncio.wait(
+                waits, timeout=None if timeout <= 0 else timeout, return_when=asyncio.FIRST_COMPLETED,
+            )
+            if task in done:
+                return bool(await task)
+            if shutdown_wait is not None and shutdown_wait in done:
+                return False  # shutdown cancels an in-flight reconnect immediately, not after timeout
+            raise TimeoutError(f"{platform.value} connect timed out after {timeout:g}s")
+        finally:
+            if shutdown_wait is not None:
+                if not shutdown_wait.done():
+                    shutdown_wait.cancel()
+                shutdown_wait.add_done_callback(consume_detached_task_result)
+            if not task.done():
+                task.cancel()
+                task.add_done_callback(consume_detached_task_result)
 
     def _extend_systemd_boot_for(self, platform) -> None:
         """Push systemd's Type=notify start deadline past the next secondary-profile step (#137995).
@@ -732,6 +751,14 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         )
         self._spawn_reconnect_watcher()
 
+    @staticmethod
+    def _reconnect_shutdown_requested(runner) -> bool:
+        """True once teardown began: the watcher must not start or publish another adapter."""
+        if getattr(runner, "_draining", False) or not getattr(runner, "_running", True):
+            return True
+        shutdown_event = getattr(runner, "_shutdown_event", None)
+        return bool(shutdown_event is not None and shutdown_event.is_set())
+
     async def _platform_reconnect_watcher(self) -> None:
         """Periodically retry failed platforms: backoff 30s → 300s cap, retryable failures retry
         forever (self-heal), non-retryable drop out. Pausing is manual only (``/platforms pause``)."""
@@ -740,7 +767,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             empty-queue wait measures each step: a fatal queued during it just before the host sleeps
             must not age by the suspend either. The post-pass wait is measured once by its caller."""
             for _ in range(seconds):
-                if not self._running:
+                if not self._running or getattr(self, "_draining", False):
                     return False
                 if until_queued and self._failed_platforms:
                     break
@@ -748,19 +775,19 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 await asyncio.sleep(1)
                 if until_queued:
                     discount_suspended_wait(self._failed_platforms.values(), step_from, 1)
-            return True
+            return not getattr(self, "_draining", False)
 
         started = time.monotonic()
         await asyncio.sleep(10)  # initial delay — let startup finish
         discount_suspended_wait(self._failed_platforms.values(), started, 10)  # startup-queued entries
-        while self._running:
+        while self._running and not getattr(self, "_draining", False):
             if not self._failed_platforms:
                 if not await _idle(30, until_queued=True):
                     return
                 continue
             now = time.monotonic()
             for platform in list(self._failed_platforms.keys()):
-                if not self._running:
+                if not self._running or getattr(self, "_draining", False):
                     return
                 await self._reconnect_failed_platform(platform, now)
             idle_from = time.monotonic()
@@ -817,13 +844,24 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         info["next_retry"] = time.monotonic() + backoff
         return backoff
 
+    async def _reconnect_candidate_allowed(self, platform, info, adapter) -> bool:
+        """A reconnect candidate survives only while its slot is still live and not shutting down."""
+        if (self._reconnect_shutdown_requested(self)
+                or getattr(self, "_failed_platforms", {}).get(platform) is not info or info.get("paused")):
+            if adapter is not None:
+                from gateway.run import _dispose_unused_adapter
+                await _dispose_unused_adapter(adapter)
+            return False
+        return True
+
     async def _reconnect_failed_platform(self, platform, now: float) -> None:
         """One watcher pass for a queued platform: gate, attempt, and record the outcome."""
         from gateway.run import _dispose_unused_adapter, _platform_has_bot_credential
         info = self._failed_platforms.get(platform)
         # None: removed concurrently since the caller's snapshot. Paused needs /platforms resume. A boot
         # install still running owns its slot until it returns it (a second install would race it).
-        if info is None or info.get("paused") or info.get("deferred_install"):
+        if (self._reconnect_shutdown_requested(self) or info is None or info.get("paused")
+                or info.get("deferred_install")):
             return
         self._flag_reconnect_needs_attention(platform, info, now)
         if now < info["next_retry"]:
@@ -847,9 +885,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             # A re-armed plugin import + register() joins its load deadline: run it off the event loop.
             await self._run_in_executor_with_context(platform_registry.get, platform.value)
             adapter, requirements_met = await self._create_adapter_off_loop_probed(platform, platform_config)
-            if self._failed_platforms.get(platform) is not info or info.get("paused"):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-                if adapter is not None:
-                    await _dispose_unused_adapter(adapter)
+            if not await self._reconnect_candidate_allowed(platform, info, adapter):
                 return
             if not adapter:
                 if not self._adapter_may_heal(platform, platform_config, requirements_met):
@@ -870,11 +906,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             self._wire_adapter_handlers(adapter)
             # is_reconnect keeps the server-side update queue so offline-period messages are delivered.
             success = await self._connect_adapter_with_timeout(adapter, platform, is_reconnect=True)
-            if self._failed_platforms.get(platform) is not info or info.get("paused"):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-                # The slot was retired, paused, or rebuilt while this attempt connected:
-                # what this older attempt built is discarded, never published over its replacement.
+            if not await self._reconnect_candidate_allowed(platform, info, adapter):
                 logger.info("Reconnect %s: superseded or paused during connect, discarding", platform.value)
-                await _dispose_unused_adapter(adapter)
                 return
             if success:
                 await self._install_reconnected_adapter(platform, adapter)
@@ -906,6 +939,11 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 await _dispose_unused_adapter(adapter)
                 # Inbound it held during connect or salvaged in disconnect goes back to the predecessor.
                 hand_over_held_inbound(adapter, info.get("predecessor"))
+        except asyncio.CancelledError:
+            if adapter is not None and getattr(self, "adapters", {}).get(platform) is not adapter:
+                with suppress(Exception):
+                    await asyncio.shield(_dispose_unused_adapter(adapter))
+            raise
         except Exception as e:
             if adapter is not None:
                 # An exception escaping connect leaves the adapter in the same unowned state.
@@ -975,29 +1013,34 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             logger.debug("resume-pending reschedule after %s reconnect failed", platform.value, exc_info=True)
 
     async def _cancel_secondary_profile_reconnect_tasks(self) -> None:
-        """Cancel profile-scoped reconnects before tearing down their registry, so a reconnect
-        mid-setup cannot republish an adapter after the registry drains (bounded wait)."""
-        pending = self._profile_failed_platforms
-        if not isinstance(pending, dict):
-            return
+        """Cancel the primary reconnect watcher and profile-scoped reconnects before tearing down
+        their registry, so a reconnect mid-setup cannot republish an adapter after the registry
+        drains (bounded wait)."""
         current = asyncio.current_task()
-        tasks = [
-            task
-            for profile_pending in pending.values()
-            if isinstance(profile_pending, dict)
-            for task in profile_pending.values()
-            if isinstance(task, asyncio.Task) and task is not current and not task.done()
-        ]
+        timeout = self._adapter_disconnect_timeout_secs()
+        primary = getattr(self, "_reconnect_watcher_task", None)
+        tasks = [primary] if isinstance(primary, asyncio.Task) and primary is not current and not primary.done() else []
+        pending = self._profile_failed_platforms
+        if isinstance(pending, dict):
+            tasks += [
+                task
+                for profile_pending in pending.values()
+                if isinstance(profile_pending, dict)
+                for task in profile_pending.values()
+                if isinstance(task, asyncio.Task) and task is not current and not task.done()
+            ]
         for task in tasks:
             task.cancel()
-        timeout = self._adapter_disconnect_timeout_secs()
         if tasks and timeout > 0:
             _done, unfinished = await asyncio.wait(tasks, timeout=timeout)
             if unfinished:
                 logger.warning(
-                    "Timed out waiting for %d secondary profile reconnect task(s) during shutdown", len(unfinished),
+                    "Timed out waiting for %d reconnect task(s) during shutdown", len(unfinished),
                 )
-        pending.clear()
+        if tasks:
+            self._reconnect_watcher_task = None
+        if isinstance(pending, dict):
+            pending.clear()
 
     def _max_boot_timeout_platform(self, platforms) -> Optional[Platform]:
         """Return the platform in ``platforms`` with the largest initial connect timeout, or None."""

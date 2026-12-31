@@ -113,10 +113,31 @@ def snapshot_shutdown_context(received_signal: Any = None) -> dict[str, Any]:
                 ctx["takeover_marker"] = raw[:300]
                 ctx["takeover_marker_for_self"] = (f'"target_pid": {pid}' in raw
                                                    or f"'target_pid': {pid}" in raw)
-            raw = _read_marker(Path(hermes_home_str) / ".gateway-planned-stop.json")
-            if raw is not None:
-                ctx["planned_stop_marker"] = raw[:300]
+            _add_planned_stop_marker(ctx, Path(hermes_home_str) / ".gateway-planned-stop.json")
     return ctx
+
+
+def _add_planned_stop_marker(ctx: dict[str, Any], path: Path) -> None:
+    """Record the planned-stop marker's identity fields while the file still exists."""
+    raw = _read_marker(path)
+    if raw is None:
+        return
+    ctx["planned_stop_marker"] = raw[:300]
+    try:
+        marker = json.loads(raw)
+    except (TypeError, ValueError):
+        return
+    if not isinstance(marker, dict):
+        return
+    for key, ctx_key in (
+        ("stopper_pid", "planned_stop_stopper_pid"),
+        ("written_at", "planned_stop_written_at"),
+        ("target_pid", "planned_stop_marker_target_pid"),
+    ):
+        if marker.get(key) is not None:
+            ctx[ctx_key] = marker[key]
+    if marker.get("restart") is True:
+        ctx["planned_stop_marker_restart"] = True
 
 
 def _async_diagnostic_script(signal_name: str, self_pid: int) -> str:
@@ -184,6 +205,11 @@ def format_context_for_log(ctx: dict[str, Any]) -> str:
         extras.append(f"takeover_marker_present={who}")
     if ctx.get("planned_stop_marker") is not None:
         extras.append("planned_stop_marker_present=yes")
+        for key in ("planned_stop_stopper_pid", "planned_stop_written_at", "planned_stop_marker_target_pid"):
+            if ctx.get(key) is not None:
+                extras.append(f"{key}={ctx[key]}")
+        if ctx.get("planned_stop_marker_restart"):
+            extras.append("planned_stop_marker_restart=yes")
     if ctx.get("tracer_pid"):
         extras.append(f"tracer_pid={ctx['tracer_pid']}")
     extras_str = (" " + " ".join(extras)) if extras else ""

@@ -693,6 +693,7 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
             ("_loop_liveness_watchdog", "stop", "stop gateway loop liveness watchdog"),
             ("_loop_floor_timer_handle", "cancel", "cancel gateway loop floor timer"),
             ("_loop_heartbeat_task", "cancel", "cancel gateway loop heartbeat task"),
+            ("_loop_lag_task", "cancel", "cancel gateway loop lag monitor"),
         ):
             guard = getattr(self, attr, None)
             setattr(self, attr, None)

@@ -376,6 +376,18 @@ def resolve_systemd_timeout_stop_sec(
     return int(max(_seconds(floor_s), max(drain, cron_budget) + _seconds(headroom_s)))
 
 
+def resolve_stop_drain_wait_budget(
+    restart_drain_timeout: float, cron_drain_timeout: float = DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT,
+    *, cap_s: float = 120.0,
+) -> float:
+    """Seconds a CLI stop waits for a draining gateway: chat budget at least 30s, or the cron drain
+    budget plus cleanup reserve and supervisor headroom, capped so a wedged process still ends."""
+    budget = max(30.0, _seconds(restart_drain_timeout))
+    if (cron := _seconds(cron_drain_timeout)) > 0.0:
+        budget = max(budget, cron + CRON_DRAIN_CLEANUP_RESERVE_S + SYSTEMD_STOP_HEADROOM_S)
+    return max(1.0, min(budget, _seconds(cap_s, 120.0)))
+
+
 def resolve_restart_exit_wait_budget(
     drain_timeout: float, after_turn_timeout: float, cron_drain_timeout: float, *, headroom: float = 15.0,
 ) -> float:

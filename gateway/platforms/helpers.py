@@ -10,6 +10,7 @@ import hmac
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -1653,3 +1654,55 @@ def consume_detached_handler_exception(task: asyncio.Task) -> None:
 def append_text(existing: Optional[str], new: Optional[str]) -> str:
     """``existing\\nnew`` when both non-empty; the non-empty one otherwise."""
     return f"{existing}\n{new}" if existing else (new or "")
+
+
+# Shared event-loop lag signal: the gateway samples the loop every half second; a tick delayed
+# past the threshold stamps a stall that consumers (the Discord health probe) can grace over.
+LOOP_STALL_THRESHOLD_S = 2.0
+_loop_lag_lock = threading.Lock()
+_loop_lag_seconds = 0.0
+_loop_stall_at: Optional[float] = None
+
+
+def record_loop_lag(lag: float) -> bool:
+    """Record a measured event-loop tick delay; True when it counts as a stall."""
+    global _loop_lag_seconds, _loop_stall_at
+    try:
+        value = float(lag)
+    except (TypeError, ValueError):
+        return False
+    if isinstance(lag, bool) or not math.isfinite(value):
+        return False
+    lag = max(0.0, value)
+    with _loop_lag_lock:
+        _loop_lag_seconds = lag
+        if lag >= LOOP_STALL_THRESHOLD_S:
+            _loop_stall_at = time.monotonic()
+            return True
+    return False
+
+
+def loop_lag_seconds() -> float:
+    """Latest measured event-loop tick delay in seconds."""
+    with _loop_lag_lock:
+        return _loop_lag_seconds
+
+
+def recent_stall_within(seconds: float) -> bool:
+    """True when a loop stall was recorded within the last *seconds*."""
+    try:
+        window = float(seconds)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(window) or window <= 0:
+        return False
+    with _loop_lag_lock:
+        return _loop_stall_at is not None and time.monotonic() - _loop_stall_at <= window
+
+
+def reset_loop_lag() -> None:
+    """Clear the recorded lag/stall state (process start, tests)."""
+    global _loop_lag_seconds, _loop_stall_at
+    with _loop_lag_lock:
+        _loop_lag_seconds = 0.0
+        _loop_stall_at = None
