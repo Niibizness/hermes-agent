@@ -698,7 +698,7 @@ describe('error card layout (Error System Overhaul)', () => {
       fireEvent.click(await screen.findByRole('button', { name: en.assistant.thread.errorOpenBillingSettings }))
       expect(openExternalLink).toHaveBeenCalledWith('https://platform.openai.com/settings/organization/billing')
     } finally {
-      clearBillingBlock()
+      clearBillingBlock('wall-session')
       $activeSessionId.set(null)
     }
   })
@@ -729,7 +729,7 @@ describe('error card layout (Error System Overhaul)', () => {
       fireEvent.click(await screen.findByRole('button', { name: en.assistant.thread.errorOpenBillingSettings }))
       expect(openExternalLink).not.toHaveBeenCalled()
     } finally {
-      clearBillingBlock()
+      clearBillingBlock('wall-session')
       $activeSessionId.set(null)
     }
   })
