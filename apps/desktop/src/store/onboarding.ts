@@ -50,7 +50,6 @@ import { $setupGuidePhase } from '@/store/onboarding-phase'
 import { afterOnboardingSurfaceClear, onboardingSurfaceOpen } from '@/store/onboarding-presence'
 import { captureOnboardingScope, type OnboardingScope } from '@/store/onboarding-scope'
 import { credentialOwnerKey, credentialScope, type CredentialOwner } from '@/store/credential-scope'
-import { $activeGatewayProfile } from '@/store/profile'
 import { requestRoute } from '@/store/recovery-requests'
 import { $connection, setModelPickerOpen } from '@/store/session'
 import { $setupGuideOnboarding } from '@/store/shell-policy'
@@ -970,6 +969,7 @@ export function completeDesktopOnboarding(connected = false) {
     reason: null,
     requested: false,
     firstRunSkipped: connected ? false : readCachedSkipped(),
+    targetScope: undefined,
     manual: false,
     localEndpoint: false,
     freeTierReady: false
