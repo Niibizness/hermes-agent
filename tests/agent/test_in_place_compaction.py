@@ -173,7 +173,7 @@ class TestInPlaceAntiGrowthGuard:
             agent.context_compressor._summary_has_user_turn = True
             agent._cached_system_prompt = "cached"
             messages = [{"role": "user", "content": f"m{i}"} for i in range(8)]
-            with patch("agent.compaction.conversation_compression._refresh_agent_tool_definitions") as refresh:
+            with patch("agent.tool_snapshot.refresh_agent_mcp_tools") as refresh:
                 compressed, _sp = compress_context(agent, messages, approx_tokens=100_000, system_message="sys")
             assert agent.context_compressor._previous_summary == "accepted"
             assert agent.context_compressor._summary_has_user_turn is True
