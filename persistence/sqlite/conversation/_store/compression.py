@@ -414,13 +414,37 @@ def publish_compression_child(
 
     See #75316, #47202.
     """
-    _execute_transcript_write(holder, lambda conn: _publish_compression_child_on_conn(holder,
-        conn, parent_session_id=parent_session_id, child_session_id=child_session_id, source=source,
-        messages=messages, model=model, model_config=model_config, system_prompt=system_prompt,
-        cwd=cwd, profile_name=profile_name, compression_lock_holder=compression_lock_holder,
-        require_compression_lease=require_compression_lease, require_lease_refresh=require_lease_refresh,
-        lease_ttl_seconds=lease_ttl_seconds, watermark=watermark, watermark_ceiling=watermark_ceiling,
-        excluded_tail_ids=excluded_tail_ids, excluded_tail_uids=excluded_tail_uids), messages)
+    from persistence.sqlite.conversation._store.compaction_stage import (
+        drop_staged_messages, should_stage_compaction, stage_compaction_messages,
+    )
+    staged = None
+    if should_stage_compaction(messages):
+        tail_preview: list[int] = []
+        if watermark is not None:
+            bounded = watermark_ceiling is not None
+            excl = sorted({int(i) for i in excluded_tail_ids}) if excluded_tail_ids else []
+            excl_uids = sorted({str(u) for u in excluded_tail_uids if u}) if excluded_tail_uids else []
+            exclude_clause = f" AND id NOT IN ({_placeholders(excl)})" if excl else ""
+            uid_clause = f" AND (message_uid IS NULL OR message_uid NOT IN ({_placeholders(excl_uids)}))" if excl_uids else ""
+            with holder._read_ctx() as rconn:
+                tail_preview = [int(row[0]) for row in rconn.execute(
+                    "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id > ?"
+                    f"{' AND id <= ?' if bounded else ''}{exclude_clause}{uid_clause} ORDER BY id",
+                    [parent_session_id, int(watermark), *([int(watermark_ceiling)] if bounded else []), *excl, *excl_uids])]
+        staged = stage_compaction_messages(
+            holder, parent_session_id, messages, watermark=watermark, staging_source=source,
+            staging_model_config=model_config, carry_parent_ts=True, parent_tail_ids=tail_preview)
+    try:
+        return _execute_transcript_write(holder, lambda conn: _publish_compression_child_on_conn(holder,
+            conn, parent_session_id=parent_session_id, child_session_id=child_session_id, source=source,
+            messages=messages, model=model, model_config=model_config, system_prompt=system_prompt,
+            cwd=cwd, profile_name=profile_name, compression_lock_holder=compression_lock_holder,
+            require_compression_lease=require_compression_lease, require_lease_refresh=require_lease_refresh,
+            lease_ttl_seconds=lease_ttl_seconds, watermark=watermark, watermark_ceiling=watermark_ceiling,
+            excluded_tail_ids=excluded_tail_ids, excluded_tail_uids=excluded_tail_uids, staged=staged), messages)
+    except BaseException:
+        drop_staged_messages(holder, staged)
+        raise
 
 
 def _publish_compression_child_on_conn(
@@ -431,7 +455,8 @@ def _publish_compression_child_on_conn(
         require_lease_refresh: bool = False, lease_ttl_seconds: float = 300.0,
         watermark: Optional[int] = None, watermark_ceiling: Optional[int] = None,
         excluded_tail_ids: Optional[Collection[int]] = None,
-        excluded_tail_uids: Optional[Collection[str]] = None) -> None:
+        excluded_tail_uids: Optional[Collection[str]] = None,
+        staged: Optional[dict[str, Any]] = None) -> None:
     """:meth:`publish_compression_child` on the caller's write transaction (never commits). The
     owner and the worker/canonical-mutation verbs share this one body so they cannot drift."""
     from persistence.sqlite._state.errors import CompressionSessionBusyError
@@ -478,7 +503,8 @@ def _publish_compression_child_on_conn(
     # Carried handoff tail rows arrive without a timestamp and would otherwise be stamped
     # `now`, breaking their _display_dedupe_key identity with the parent's durable originals
     # and duplicating them in the lineage display read (#59661).
-    _carry_parent_timestamps(holder, conn, parent_session_id, messages)
+    if staged is None:
+        _carry_parent_timestamps(holder, conn, parent_session_id, messages)
     # Clone the parent's concurrent tail into the child after the handoff;
     # originals stay in the closed parent for lineage recovery.
     tail_ids: list[int] = []
@@ -495,9 +521,13 @@ def _publish_compression_child_on_conn(
             f"{' AND id <= ?' if bounded else ''}{exclude_clause}{uid_clause} ORDER BY id",
             [parent_session_id, int(watermark), *([int(watermark_ceiling)] if bounded else []), *excl, *excl_uids])
     # The child's summary sorts with the tail it precedes, cloned tail included, not at rotation time (#156992).
-    _stamp_compaction_summary_timestamps(messages, cloned_after_ts=_min_timestamp(conn, tail_ids))
-    total_messages, total_tool_calls = _insert_message_rows(
-        holder, conn, child_session_id, messages, originals=carried_text(conn, parent_session_id, messages))
+    if staged is not None:
+        from persistence.sqlite.conversation._store.compaction_stage import install_staged_messages
+        total_messages, total_tool_calls = install_staged_messages(holder, conn, child_session_id, staged, messages)
+    else:
+        _stamp_compaction_summary_timestamps(messages, cloned_after_ts=_min_timestamp(conn, tail_ids))
+        total_messages, total_tool_calls = _insert_message_rows(
+            holder, conn, child_session_id, messages, originals=carried_text(conn, parent_session_id, messages))
     if watermark is not None:
         if tail_ids:
             _clone_message_rows(holder, conn, tail_ids, session_id=child_session_id)

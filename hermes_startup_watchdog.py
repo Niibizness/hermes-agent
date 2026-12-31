@@ -240,6 +240,12 @@ class StartupWatchdogHandle:
                 self._lease_phase = str(phase)
             self._lease_count += 1
 
+    def finish_lease(self, phase: str = "") -> None:
+        """Release the progress lease when a phase ends (only when *phase* is empty or matches)."""
+        with self._state_lock:
+            if not phase or self._lease_phase == str(phase):
+                self._lease_until = 0.0
+
     @property
     def disarmed(self) -> bool:
         return self._state == _DISARMED
@@ -501,6 +507,16 @@ def report_startup_progress(expected_s: float, phase: str = "") -> None:
     raises — safe to call unconditionally from application code.
     """
     _with_armed_handle("lease", "Failed to report startup progress", expected_s, phase)
+
+
+def finish_startup_progress(phase: str = "") -> None:
+    """Release the armed startup watchdog's phase lease once that phase finished.
+
+    Bounds the lease to the actual work: a startup path that took a lease but has no more
+    migration/repair work must not keep the watchdog from judging a later unrelated hang.
+    No-op when not armed; never raises.
+    """
+    _with_armed_handle("finish_lease", "Failed to finish startup progress", phase)
 
 
 def _reset_for_tests() -> None:

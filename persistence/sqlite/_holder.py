@@ -437,6 +437,12 @@ class StoreHolder:
         self._token_writer_thread: Optional[threading.Thread] = None
         self._token_writer_stop = self._token_writer_busy = False
         self._token_atexit_hook: Optional[Callable[[], None]] = None
+        # Off-writer PASSIVE checkpoint maintenance (single-flight daemon; see _holder_checkpoint).
+        self._checkpoint_requested = False
+        self._checkpoint_thread: Optional[threading.Thread] = None
+        self._checkpoint_wake = threading.Event()
+        self._checkpoint_lock = threading.Lock()
+        self._checkpoint_stop = False
         # (thread id, connection) while that thread applies a token batch: its writes join the batch's transaction.
         self._joined_write: Optional[tuple[int, sqlite3.Connection]] = None
         # Opened via persistence.sqlite._registry.acquire(): close() releases a refcount instead.
@@ -1096,7 +1102,8 @@ class StoreHolder:
                 # Success — periodic best-effort checkpoint + FTS merge.
                 self._write_count += 1
                 if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
-                    self._try_wal_checkpoint()
+                    from persistence.sqlite._holder_checkpoint import request_wal_checkpoint
+                    request_wal_checkpoint(self)  # off the caller's writer path: skip if writers are busy
                 if self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0:
                     _try_incremental_merge_fts(self)
                 return result
@@ -1528,36 +1535,11 @@ class StoreHolder:
         return None
 
     def _try_wal_checkpoint(self) -> None:
-        """Best-effort PASSIVE WAL checkpoint; never raises. PASSIVE never blocks writers;
-        TRUNCATE corrupted B-trees on 65K+ page databases under exclusive-lock I/O pressure.
-
-        Previous TRUNCATE strategy caused B-tree corruption on large databases (65K+ pages) due to the
-        exclusive-lock I/O pressure from checkpointing thousands of frames at once (issue #45383).
-        """
-        if self._quarantine_reason() is not None:
-            return
-        acquired = self._lock.acquire(timeout=_CHECKPOINT_LOCK_TIMEOUT_S)
-        if not acquired:
-            # Best-effort maintenance: a writer busy past the bound has work in flight, and the
-            # WAL will be checkpointed on its next attempt rather than pinning this timer thread.
-            logger.debug("WAL checkpoint (PASSIVE) skipped: the writer mutex stayed busy")
-            return
-        try:
-            if self._conn is None:
-                return  # closed underneath the timer: nothing to checkpoint, nothing to re-guard
-            if self._wal_lock_guard:
-                _lockguard.hold(self.db_path, self._wal_lock_guard)  # a -shm minted after open
-            damage = _wal_header_damage(self.db_path)
-            if damage is not None:
-                logger.warning("WAL checkpoint (PASSIVE) skipped for %s: %s", self.db_path, damage)
-                return
-            result = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-            if result and result[1] > 0:
-                logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
-        except Exception as exc:  # health: allow BLE001 -- a failed checkpoint is logged; the write has committed
-            logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
-        finally:
-            self._lock.release()
+        """Best-effort PASSIVE WAL checkpoint; never raises. PASSIVE never blocks writers.
+        TRUNCATE corrupted B-trees on 65K+ page databases under exclusive-lock I/O pressure
+        (#45383); the implementation lives in ``_holder_checkpoint``."""
+        from persistence.sqlite._holder_checkpoint import try_wal_checkpoint
+        try_wal_checkpoint(self)
 
     def __enter__(self) -> "StoreHolder":
         """``with StoreHolder(path) as holder:`` closes on exit; owners must release deterministically.
@@ -1594,6 +1576,8 @@ class StoreHolder:
             release(self)
             return
         self._stop_token_writer()
+        from persistence.sqlite._holder_checkpoint import stop_wal_checkpoint
+        stop_wal_checkpoint(self)
         hook, self._token_atexit_hook = self._token_atexit_hook, None
         if hook is not None:
             atexit.unregister(hook)

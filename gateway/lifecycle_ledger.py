@@ -287,6 +287,22 @@ def detect_unclean_exit(home: Optional[Path] = None) -> Optional[dict[str, Any]]
     return _unclean_exit_evidence(_read_json(get_lifecycle_sentinel_path(home)), home)
 
 
+def prior_life_exited_uncleanly(home: Optional[Path] = None) -> bool:
+    """Whether this home's most recent prior gateway life died without running an exit path.
+
+    Reads the durable lifecycle ledger: either the current life's claim carries the prior-life
+    verdict (``record_startup`` already claimed the sentinel), or an unclaimed ``running`` sentinel
+    still names a dead owner. ``False`` when the ledger is missing, says the last life exited
+    cleanly, or cannot be read: only a confirmed unclean exit unlocks settlement.
+    """
+    sentinel = _read_json(get_lifecycle_sentinel_path(home))
+    if not sentinel:
+        return False
+    if sentinel.get("prior_unclean_exit") is True:
+        return True
+    return _unclean_exit_evidence(sentinel, home) is not None
+
+
 def _unclean_exit_evidence(sentinel: Optional[dict[str, Any]], home: Optional[Path]) -> Optional[dict[str, Any]]:
     if not sentinel or sentinel.get("phase") != "running":
         return None

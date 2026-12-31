@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
 
-from hermes_startup_watchdog import report_startup_progress
+from hermes_startup_watchdog import report_startup_progress, finish_startup_progress
 from persistence.core.errors import StoreContention
 from utils import safe_json_loads
 from persistence.sqlite._state.common import (
@@ -1033,12 +1033,30 @@ def _index_healed_rows_for_trigram(holder: StoreHolder, cursor: sqlite3.Cursor, 
 
 # ── _init_schema ───────────────────────────────────────────────────────
 
+def _schema_lease_needed(cursor: sqlite3.Cursor) -> bool:
+    """Whether this open can do schema/FTS data work (and needs the long startup lease).
+
+    A store already at ``SCHEMA_VERSION`` with the current FTS layout and a finished uid
+    backfill runs only idempotent probes; the 600 s lease kept the startup watchdog honoring
+    it for minutes after a no-op open.
+    """
+    try:
+        row = cursor.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+    except sqlite3.OperationalError:
+        return True  # fresh/legacy store: DDL creates the version table
+    if row is None or row[0] < SCHEMA_VERSION:
+        return True
+    if _meta_row(cursor, FTS_STALE_KEY) is not None or _meta_row(cursor, "fts_rebuild_high_water") is not None:
+        return True
+    stamp = _meta_row(cursor, "fts_storage_version")
+    if stamp is None or str(stamp[0]) != str(FTS_STORAGE_VERSION): return True
+    return _meta_row(cursor, _MESSAGE_UID_BACKFILL_DONE) is None
+
+
 def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
     """Create tables and FTS if missing, reconcile columns, run data migrations. Column
     additions are declarative via _reconcile_columns(), so reordered migrations can
     never skip a column; schema_version remains for data migrations only."""
-    # I/O-bound migrations need a single bounded startup lease (OOF-298 / PR #89750).
-    report_startup_progress(600.0, phase="state_db_init_schema")
     from persistence.sqlite.conversation._store.legacy_refusal import (
         LEGACY_REFUSAL_REPAIR_DONE, advance_legacy_refusal_repair,
     )
@@ -1046,6 +1064,10 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
     if conn is None:
         raise sqlite3.ProgrammingError(f"SessionDB for {holder.db_path} is closed")
     cursor = conn.cursor()
+    lease_needed = _schema_lease_needed(cursor)
+    if lease_needed:
+        # I/O-bound migrations need a single bounded startup lease (OOF-298 / PR #89750).
+        report_startup_progress(600.0, phase="state_db_init_schema")
     cursor.executescript(SCHEMA_SQL)
     # Before the table rebuilds below: renaming a table re-parses every trigger, and the retired
     # index's triggers name a tokenizer this process cannot load.
@@ -1140,6 +1162,10 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
     conn.commit()
     # After the commit: the repair takes its own write transaction, and only once per store.
     advance_legacy_refusal_repair(holder, conn)
+    if lease_needed:
+        # The open's migration work is done; do not keep the watchdog honoring a stale lease.
+        finish_startup_progress("state_db_data_migrations")
+        finish_startup_progress("state_db_init_schema")
 
 
 def _stamp_settled_fts_layout(holder: StoreHolder, cursor: sqlite3.Cursor) -> None:
@@ -1181,8 +1207,10 @@ def _run_data_migrations(holder: StoreHolder, cursor: sqlite3.Cursor, current_ve
                          *, for_fts_repair: bool = False) -> None:
     """Version-gated chain for DATA migrations only (row backfills); column additions never
     belong here. Advances schema_version at the end unless FTS5 is unavailable."""
-    # Renew the lease: the chain can rewrite whole tables on large DBs.
-    report_startup_progress(600.0, phase="state_db_data_migrations")
+    if current_version < SCHEMA_VERSION or _meta_row(cursor, _MESSAGE_UID_BACKFILL_DONE) is None:
+        # Renew the lease only when the chain has real work: a current store with a finished uid
+        # backfill must not hold a 600 s lease for a no-op open.
+        report_startup_progress(600.0, phase="state_db_data_migrations")
     # (v10 trigram backfill and v11 inline FTS re-index were superseded by v23 and removed.)
     # v11 (SUPERSEDED by v23): re-index FTS5 tables to cover tool_name + tool_calls in inline mode
     # (#16751). v23 drops and rebuilds both FTS tables in external-content form, so running the v11

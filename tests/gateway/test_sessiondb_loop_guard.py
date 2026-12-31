@@ -152,6 +152,27 @@ def test_gateway_startup_installs_the_guard_from_config_yaml(tmp_path, monkeypat
         loop.close()
 
 
+def test_warn_mode_logs_each_site_once_and_ignores_worker_threads(tmp_path, monkeypatch, caplog):
+    """``warn`` (the live config) logs one line per call site on the loop, never for workers."""
+    import logging
+    from hermes_state import SessionDB
+    db = SessionDB(tmp_path / 'state.db')
+    guard.install('warn')
+    try:
+        async def probe():
+            for _ in range(2):
+                db.get_session('missing')
+            assert await asyncio.to_thread(db.get_session, 'missing') is None
+        with caplog.at_level(logging.WARNING, logger='hermes_state_loop_guard'):
+            asyncio.run(probe())
+        warnings = [r.getMessage() for r in caplog.records if 'event-loop thread' in r.getMessage()]
+        assert len(warnings) == 1, warnings
+        assert 'SessionDB read' in warnings[0] and 'probe' in warnings[0]
+    finally:
+        guard.uninstall()
+        db.close()
+
+
 @pytest.mark.asyncio
 async def test_cron_run_and_inbound_turn_touch_sessiondb_on_the_loop_only_where_named(
         tmp_path, monkeypatch, recording):

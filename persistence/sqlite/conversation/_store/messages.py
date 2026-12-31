@@ -771,7 +771,7 @@ def _archive_named_rows(
     holder: StoreHolder, conn, session_id: str, compacted_messages: list[dict[str, Any]], covered: list[int], *,
     tail_count: int, carried_messages: Optional[list[dict[str, Any]]], patched_model_config: Any,
     patch: bool, merged_away: set[int], originals: dict, legacy: tuple, replacements: dict[int, int],
-    display_check: Optional[DisplayCheck] = None,
+    display_check: Optional[DisplayCheck] = None, staged: Optional[dict[str, Any]] = None,
 ) -> int:
     """Archive *covered* as summarized and clone every other active row after the new set.
 
@@ -801,7 +801,8 @@ def _archive_named_rows(
     rewind_ids += [row_id for row_id in unseen if row_id not in weak_claims]
     rewind_ids = list(dict.fromkeys(rewind_ids))
     last_summarised_ts = _max_active_timestamp(conn, session_id, rewind_ids)
-    _carry_uid_timestamps(holder, conn, session_id, compacted_messages, exclude_ids=clone_ids, replacements=replacements)
+    if staged is None:
+        _carry_uid_timestamps(holder, conn, session_id, compacted_messages, exclude_ids=clone_ids, replacements=replacements)
     if rewind_ids:
         placeholders = _placeholders(rewind_ids)
         conn.execute(
@@ -809,9 +810,13 @@ def _archive_named_rows(
             f"WHERE session_id = ? AND id IN ({placeholders})",
             [session_id, *rewind_ids])
     conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
-    _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, _min_timestamp(conn, clone_ids))
-    inserted, tool_calls_total = _insert_message_rows(
-        holder, conn, session_id, compacted_messages, originals=originals, display_copies=copies)
+    if staged is not None:
+        from persistence.sqlite.conversation._store.compaction_stage import install_staged_messages
+        inserted, tool_calls_total = install_staged_messages(holder, conn, session_id, staged, compacted_messages)
+    else:
+        _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, _min_timestamp(conn, clone_ids))
+        inserted, tool_calls_total = _insert_message_rows(
+            holder, conn, session_id, compacted_messages, originals=originals, display_copies=copies)
     if clone_ids:
         _ids, unseen_tool_calls = _tail_rows_after_watermark(holder,
             conn,
@@ -867,12 +872,22 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
     original takes rewind flags (#137197).
     """
     display_check = check_display_keys(holder, session_id)  # reads the whole chat: never under the writer
-    return _execute_transcript_write(holder, lambda conn: _archive_and_compact_on_conn(holder,
-        conn, session_id, compacted_messages, model_config_patch=model_config_patch,
-        watermark=watermark, lock_holder=lock_holder, tail_count=tail_count,
-        carried_messages=carried_messages, covered_ids=covered_ids,
-        unresolved_held=unresolved_held, held_for_cas=held_for_cas, system_prompt=system_prompt,
-        display_check=display_check), compacted_messages)
+    from persistence.sqlite.conversation._store.compaction_stage import (
+        drop_staged_messages, stage_compaction_messages,
+    )
+    staged = stage_compaction_messages(
+        holder, session_id, compacted_messages, watermark=watermark, tail_count=tail_count,
+        covered_ids=covered_ids)
+    try:
+        return _execute_transcript_write(holder, lambda conn: _archive_and_compact_on_conn(holder,
+            conn, session_id, compacted_messages, model_config_patch=model_config_patch,
+            watermark=watermark, lock_holder=lock_holder, tail_count=tail_count,
+            carried_messages=carried_messages, covered_ids=covered_ids,
+            unresolved_held=unresolved_held, held_for_cas=held_for_cas, system_prompt=system_prompt,
+            display_check=display_check, staged=staged), compacted_messages)
+    except BaseException:
+        drop_staged_messages(holder, staged)
+        raise
 
 
 def _archive_and_compact_on_conn(
@@ -881,7 +896,7 @@ def _archive_and_compact_on_conn(
         lock_holder: Optional[str] = None, tail_count: int = 0,
         carried_messages: Optional[list[dict[str, Any]]] = None, covered_ids: Optional[list[int]] = None, unresolved_held: Optional[list[dict[str, Any]]] = None,
         held_for_cas: Optional[list[dict[str, Any]]] = None, system_prompt: Optional[str] = None,
-        display_check: Optional[DisplayCheck] = None) -> int:
+        display_check: Optional[DisplayCheck] = None, staged: Optional[dict[str, Any]] = None) -> int:
     """:meth:`archive_and_compact` on the caller's write transaction (never commits). The owner
     and the worker/canonical-mutation verbs share this one body so they cannot drift."""
     from persistence.sqlite._state.errors import SessionCompressionInProgressError
@@ -922,7 +937,8 @@ def _archive_and_compact_on_conn(
         return _archive_named_rows(holder,
             conn, session_id, compacted_messages, proved[0], tail_count=tail_count,
             carried_messages=carried_messages, patched_model_config=patched_model_config, patch=patch,
-            merged_away=proved[1], originals=originals, legacy=legacy, replacements=replacements, display_check=display_check)
+            merged_away=proved[1], originals=originals, legacy=legacy, replacements=replacements,
+            display_check=display_check, staged=staged)
     tail_ids: list[int] = [] if watermark is None else [int(row["id"]) for row in conn.execute(
         "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id",
         (session_id, int(watermark))).fetchall()]
@@ -951,7 +967,8 @@ def _archive_and_compact_on_conn(
     rewind_ids += [row_id for row_id in tail_ids if row_id not in weak_claims]
     rewind_ids = list(dict.fromkeys(rewind_ids))
     last_summarised_ts = _max_active_timestamp(conn, session_id, rewind_ids)
-    _carry_uid_timestamps(holder, conn, session_id, compacted_messages, exclude_ids=clone_ids, replacements=replacements)
+    if staged is None:
+        _carry_uid_timestamps(holder, conn, session_id, compacted_messages, exclude_ids=clone_ids, replacements=replacements)
     if rewind_ids:
         placeholders = _placeholders(rewind_ids)
         conn.execute("UPDATE messages SET active = 0, compacted = 0 "
@@ -959,9 +976,13 @@ def _archive_and_compact_on_conn(
         conn.execute(f"{_ARCHIVE_ACTIVE_SQL} AND id NOT IN ({placeholders})", [session_id, *rewind_ids])
     else:
         conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
-    _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, _min_timestamp(conn, clone_ids))
-    inserted, tool_calls_total = _insert_message_rows(
-        holder, conn, session_id, compacted_messages, originals=originals, display_copies=copies)
+    if staged is not None:
+        from persistence.sqlite.conversation._store.compaction_stage import install_staged_messages
+        inserted, tool_calls_total = install_staged_messages(holder, conn, session_id, staged, compacted_messages)
+    else:
+        _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, _min_timestamp(conn, clone_ids))
+        inserted, tool_calls_total = _insert_message_rows(
+            holder, conn, session_id, compacted_messages, originals=originals, display_copies=copies)
     if clone_ids:
         _clone_message_rows(holder, conn, clone_ids)
         inserted += len(clone_ids)

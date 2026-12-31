@@ -78,6 +78,19 @@ def _notice(group):
     return AUTOMATION_INTERRUPTED_NOTICE if all(map(_untold, group)) else LOST_CHAT_TURN_NOTICE
 
 
+def _prior_life_unclean(store) -> bool:
+    """Ledger-confirmed unclean prior gateway exit for this store's profile/process home."""
+    from gateway.lifecycle_ledger import prior_life_exited_uncleanly
+    try:
+        if prior_life_exited_uncleanly():
+            return True
+        home = getattr(getattr(store, 'scope', None), 'profile_dir', None)
+        return bool(home is not None and prior_life_exited_uncleanly(home))
+    except Exception:  # health: allow BLE001 -- a ledger read failure preserves uncertainty (no settle)
+        logger.warning('Could not read lifecycle ledger to confirm prior unclean exit', exc_info=True)
+        return False
+
+
 def _self_settling_unknown(records):
     """``(head row, notice)`` per lost execution that settles itself."""
     from gateway.session_authority import admission_row
@@ -89,6 +102,25 @@ def _self_settling_unknown(records):
             key = record.target_session_id, record.owner_epoch, record.generation
             groups.setdefault(key, []).append(admission_row(record))
     return [(group[0], _notice(group)) for group in groups.values() if all(map(_settles_itself, group))]
+
+
+def _unclean_exit_unknown(records, epoch) -> list:
+    """``(head row, notice)`` per Desktop/TUI/API lost execution the ledger proves was killed
+    with its owner (unclean exit). Chat messages stay on their later drain settlement so the
+    connected adapter can tell the chat; automations/rooms already settle themselves."""
+    from agent.turn_failure_copy import LOST_CHAT_TURN_NOTICE
+    from gateway.session_authority import admission_row
+    groups = {}
+    for record in records:
+        if record.status == 'unknown':
+            key = record.target_session_id, record.owner_epoch, record.generation
+            groups.setdefault(key, []).append(admission_row(record))
+    found = []
+    for group in groups.values():
+        if any(map(_settles_itself, group)) or any(row.get('owner_epoch') == epoch for row in group):
+            continue
+        found.append((group[0], LOST_CHAT_TURN_NOTICE))
+    return found
 
 
 def _end_cron_run_session(store, session_id: str, outcome: str | None) -> None:
@@ -121,8 +153,17 @@ def settle_recovered_unattended(store, epoch) -> int:
     held_executions = {(r.target_session_id, r.owner_epoch, r.generation) for r in records if r.admission_id in held}
     records = [r for r in records if (r.target_session_id, r.owner_epoch, r.generation) not in held_executions]
     found = _self_settling_unknown(records)
-    unattended = [row for row, notice in found if notice == AUTOMATION_INTERRUPTED_NOTICE]
-    executions = {(row['target_session_id'], row['owner_epoch'], row['generation']) for row, _notice in found}
+    to_settle = [(row, AUTOMATION_INTERRUPTED_NOTICE) for row, notice in found
+                 if notice == AUTOMATION_INTERRUPTED_NOTICE]
+    if _prior_life_unclean(store):
+        # The lifecycle ledger proves the dead owner's exit path never ran (kill/OOM/VM death):
+        # Desktop/TUI/API turns it owned are unfinished, never replayable, so settle them
+        # interrupted with the Hermes transcript notice instead of a silent pause. Clean exits and
+        # a missing ledger keep their uncertainty (the explicit pause / Discard path). Chat messages
+        # stay on the drain settlement so the connected adapter can tell the chat.
+        to_settle += _unclean_exit_unknown(records, epoch)
+    executions = {(row['target_session_id'], row['owner_epoch'], row['generation'])
+                  for row, _n in found + to_settle}
     for record in records:
         if (record.target_session_id, record.owner_epoch, record.generation) not in executions:
             logger.warning('Session %s admission %s (profile=%s) remains unknown_execution; queued input is '
@@ -130,21 +171,25 @@ def settle_recovered_unattended(store, epoch) -> int:
                            'lost turn, or /reset', record.target_session_id, record.admission_id,
                            store.scope.hermes_home_key)
     settled = 0
-    for row in unattended:
+    for row, notice in to_settle:
         try:
             resolved = store.admissions.resolve_unknown(
                 epoch=epoch, admission_id=row['admission_id'],
-                generation=row['generation'], notice=AUTOMATION_INTERRUPTED_NOTICE,
+                generation=row['generation'], notice=notice,
             )
         except AuthorityRefusal as exc:
-            logger.warning('Lost automation admission %s left unknown: %s', row['admission_id'], exc.reason)
+            logger.warning('Lost admission %s left unknown: %s', row['admission_id'], exc.reason)
             continue
         if row.get('principal_id') == CRON_PRINCIPAL_ID:
             _end_cron_run_session(store, row['target_session_id'], resolved.outcome)
         release_admission_media(store, row['admission_id'])
         settled += 1
-        logger.info('Lost automation admission %s on session %s settled interrupted (not replayed)',
-                    row['admission_id'], row['target_session_id'])
+        if notice == AUTOMATION_INTERRUPTED_NOTICE:
+            logger.info('Lost automation admission %s on session %s settled interrupted (not replayed)',
+                        row['admission_id'], row['target_session_id'])
+        else:
+            logger.info('Lost turn admission %s on session %s settled interrupted after an unclean gateway exit '
+                        '(not replayed)', row['admission_id'], row['target_session_id'])
     return settled
 
 

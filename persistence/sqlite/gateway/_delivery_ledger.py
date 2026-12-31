@@ -25,8 +25,12 @@ __all__ = ["LEDGER_PATIENCE_S", "DeliveryObligationVerbs"]
 
 T = TypeVar("T")
 
-# The lock wait, in seconds, of every write and read on the obligations table.
-LEDGER_PATIENCE_S = 10.0
+# The lock wait, in seconds, of every write and read on the obligations table. Compression
+# transcript writes can hold the store writer mutex 15-36 s on large chats; a 10 s wait turned
+# those holds into repeated "Could not replay async completions" sweep failures and missed
+# delivery receipts. The wait stays bounded above the observed hold, inside the transcript
+# patience (60 s), and the write retry loop still backs off with jitter.
+LEDGER_PATIENCE_S = 45.0
 
 
 # Creates the obligations table and adds ``adapter_profile`` to a table that predates it.

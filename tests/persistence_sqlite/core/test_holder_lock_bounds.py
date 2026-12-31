@@ -68,3 +68,25 @@ def test_read_degraded_to_the_writer_connection_refuses_contention(holder, monke
     # The mutex is free again, so the ordinary read path still works (the refusal is not sticky).
     with holder._read_ctx() as conn:
         assert conn.execute("SELECT 1").fetchone()[0] == 1
+
+
+def test_periodic_checkpoint_does_not_run_on_the_writers_thread(holder):
+    """The 50-write checkpoint request returns while the checkpoint worker is still busy."""
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def slow_checkpoint():
+        started.set()
+        release.wait(10)
+        finished.set()
+
+    holder._try_wal_checkpoint = slow_checkpoint
+    n = holder._CHECKPOINT_EVERY_N_WRITES
+
+    for i in range(n):
+        holder._execute_write(lambda conn, _i=i: conn.execute(
+            "INSERT INTO sessions (id, source, started_at) VALUES (?, ?, ?)",
+            (f"probe_{_i}", "test", 1.0)))
+    assert started.wait(5), "off-thread checkpoint never started"
+    assert not finished.is_set(), "the triggering write waited for the checkpoint to finish"
+    release.set()
+    assert finished.wait(5)

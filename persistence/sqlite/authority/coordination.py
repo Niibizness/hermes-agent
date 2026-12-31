@@ -186,7 +186,7 @@ def _claim_pending_delivery(conn, delegation_id: str, claim_id: str, attempts: i
 class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs):
     """Compression lock, turn lease, hygiene streak, handoffs and the two ledgers of the bound profile's
     ``state.db``, the delegation ledger with its subagent records. The ledger verbs run through the registered writer
-    with the ledgers' 10 s lock wait."""
+    with the ledgers' bounded lock wait (``LEDGER_PATIENCE_S``)."""
 
     def __init__(self, store: SQLiteStore) -> None:
         self._store = store

@@ -205,12 +205,15 @@ class TestCheckpointFrequency:
     """Checkpoint triggers every N writes."""
 
     def test_checkpoint_triggers_at_interval(self, db):
-        """_try_wal_checkpoint is called every _CHECKPOINT_EVERY_N_WRITES writes."""
+        """_try_wal_checkpoint is requested off the writer path every _CHECKPOINT_EVERY_N_WRITES writes."""
+        from tests.waiting import wait_until
         call_count = [0]
+        ran = __import__("threading").Event()
         original = db._try_wal_checkpoint
 
         def counting_checkpoint():
             call_count[0] += 1
+            ran.set()
             original()
 
         db._try_wal_checkpoint = counting_checkpoint
@@ -224,6 +227,7 @@ class TestCheckpointFrequency:
                 (f"sess_{_i}", "test", _time.time()),
             ))
 
+        wait_until(lambda: ran.is_set(), timeout=5.0, what="the off-thread checkpoint")
         assert call_count[0] == 1, (
             f"Expected 1 checkpoint after {n} writes, got {call_count[0]}"
         )
