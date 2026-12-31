@@ -2729,6 +2729,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     exportProfile: string
     exportMenu: string
     imported: string
+    /** Title over the config.yaml settings an import did not keep. */
+    importLeftOut: string
     exported: string
     failedImport: string
     failedExport: string
@@ -4022,6 +4024,12 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       offDescription: string
       unread: string
       unreadDescription: string
+      managedDescription: string
+      notSaved: string
+      yoloDescription: string
+      unchangedTitle: string
+      unchangedMessage: (mode: string) => string
+      updateFailed: (mode: string) => string
     }
     statusbar: {
       unknown: string
