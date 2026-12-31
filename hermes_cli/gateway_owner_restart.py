@@ -21,7 +21,7 @@ _TRANSIENT_OWNER_STATES = frozenset({'draining', 'starting'})
 # stale instance. Unsafe nodes or peers, a refused authorization, a bad pointer or a failed start
 # stay final.
 _RESTART_CONTROL_REASONS = frozenset({'invalid_control_peer', 'incomplete_control_response',
-                                      'invalid_control_response'})
+                                      'invalid_control_response', 'stale_runtime_instance'})
 
 
 def owner_restarting(exc) -> bool:

@@ -368,10 +368,10 @@ const NON_STRUCTURAL_STALE_MESSAGES = new Set([
   'Gateway ticket channel answered with an unknown hello.'
 ])
 
-// Python runtime bridge reasons: the script maps stale-owner/identity failures to
-// `ticket_failed` (stale owner: forget/re-ensure), Python-side control/pipe stalls to
-// `ticket_transient` (retried, never stale), and DiscoveryError refusals keep their own
-// immutable reason (never stale, never retried).
+// Python runtime bridge reasons: the script maps stale-owner/identity failures (including the
+// owner's `stale_runtime_instance` refusal) to `ticket_failed` (stale owner: forget/re-ensure),
+// Python-side control/pipe stalls to `ticket_transient` (retried, never stale), and remaining
+// DiscoveryError refusals keep their own immutable reason (never stale, never retried).
 const STALE_OWNER_TICKET_REASONS = new Set(['ticket_failed'])
 const TRANSIENT_TICKET_REASONS = new Set(['ticket_transient'])
 
@@ -918,7 +918,12 @@ export async function mintLocalGatewayTicket(endpoint: GatewayEndpoint, purpose:
     throw error
   }
 
-  return new Promise((resolve, reject) => {
+  const { retryGatewayTicketMint } = await import('./local-gateway-python')
+
+  // The same transient budget the Python bridge applies: a stalled or reset control-socket
+  // attempt surfaces as bare 'Gateway ticket bootstrap failed', which is retried; structural
+  // refusals/closed channels keep their own messages and are not retried here.
+  return retryGatewayTicketMint(() => new Promise<string>((resolve, reject) => {
     const socket = net.createConnection(socketPath)
     let buffer = ''
     const deadline = setTimeout(() => socket.destroy(new Error('Gateway ticket deadline')), 5000)
@@ -950,5 +955,5 @@ export async function mintLocalGatewayTicket(endpoint: GatewayEndpoint, purpose:
 
       socket.destroy()
     })
-  })
+  }))
 }

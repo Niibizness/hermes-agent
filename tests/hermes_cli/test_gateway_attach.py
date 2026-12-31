@@ -134,3 +134,32 @@ def test_a_ticket_for_a_profile_the_owner_does_not_serve_is_refused_by_name(tmp_
         mint(parked)
     assert refused.value.reason == "ticket_binding_rejected"
     assert mint(primary)
+
+
+def test_a_replaced_owner_refusing_a_stale_instance_is_named_distinctly(tmp_path, monkeypatch):
+    """The real control-socket reply for a cached stale instance (``handle_request_line``
+    serializes ``PermissionError: stale runtime instance``) is the owner's replaced-instance
+    verdict, not a malformed ``invalid_control_response``: callers waiting out a restart and
+    Desktop's ticket bridge both key on this reason."""
+    from types import SimpleNamespace
+
+    from hermes_cli import gateway_client
+    from hermes_cli.gateway_runtime_discovery import DiscoveryError
+
+    profile = str(tmp_path)
+    control = GatewayControlServer(tmp_path)
+    control.ticket_store = TicketStore("new-owner", [profile])
+    monkeypatch.setattr(gateway_client, "private_control_query",
+                        lambda home, request, timeout=5: control.handle_request_line(request, "uid:test"))
+
+    stale = SimpleNamespace(profile_id=profile, instance_id="old-owner", control_home=None)
+    with pytest.raises(DiscoveryError) as refused:
+        gateway_client._session_ticket(Path(profile), stale, scope="host")
+    assert refused.value.reason == "stale_runtime_instance"
+
+    # An unrelated refusal on the same path stays the generic invalid-reply verdict, never stale.
+    control.ticket_store = None
+    current = SimpleNamespace(profile_id=profile, instance_id="new-owner", control_home=None)
+    with pytest.raises(DiscoveryError) as unavailable:
+        gateway_client._session_ticket(Path(profile), current, scope="host")
+    assert unavailable.value.reason == "invalid_control_response"

@@ -45,7 +45,11 @@ while True:
                                      scope='host' if request['purpose'] == 'interactive' else None)
         reply = {'id': request['id'], 'ticket': ticket}
     except DiscoveryError as exc:
-        reply = {'id': request['id'], 'error': exc.reason}
+        # The owner serving another instance than the cached one ('stale_runtime_instance') is
+        # the same dead-owner condition as the identity-changed/refusal mapping below: the redial
+        # forgets the descriptor and re-ensures. Other DiscoveryError reasons stay their own.
+        reply = {'id': request['id'],
+                 'error': 'ticket_failed' if exc.reason == 'stale_runtime_instance' else exc.reason}
     except PermissionError:
         # The owner refused this instance/parameters (e.g. 'stale runtime instance'): a
         # stale-owner failure, cleared by the redial, never a transient retry.

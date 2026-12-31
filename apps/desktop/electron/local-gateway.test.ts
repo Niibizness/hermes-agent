@@ -565,6 +565,42 @@ test.skipIf(process.platform === 'win32')('a stopped gateway that unlinked its c
   }
 })
 
+test.skipIf(process.platform === 'win32')('a transient POSIX control-socket timeout is retried, not surfaced as a dead owner', async () => {
+  const fs = await import('node:fs/promises')
+  const path = await import('node:path')
+  const net = await import('node:net')
+  const { mintLocalGatewayTicket } = await import('./local-gateway')
+  const home = await shortSocketTmpDir('desktop-timeout-retry-')
+  const socketPath = path.join(home, 'gateway.sock')
+  const endpoint = { profile_id: home, instance_id: 'owner', authority_epoch: 1, runtime_protocol: 1, api_origin: 'http://127.0.0.1:1234', capabilities: ['session-authority-v1'], supervisor: 'none' }
+  const sockets: Array<InstanceType<typeof net.Socket>> = []
+  let connections = 0
+  const server = net.createServer(socket => {
+    sockets.push(socket)
+    socket.on('error', () => undefined)
+    connections += 1
+
+    if (connections === 1) { return } // first attempt stalls past the 5 s deadline
+
+    socket.once('data', chunk => {
+      const request = JSON.parse(chunk.toString())
+      socket.end(JSON.stringify({ protocol: 1, id: 1, ok: true, result: { profile_id: request.params.profile_id, instance_id: 'owner', runtime_protocol: 1, ticket: 'grant-after-timeout-retry' } }) + '\n')
+    })
+  })
+
+  await new Promise<void>(resolve => server.listen(socketPath, resolve))
+  await fs.chmod(socketPath, 0o600)
+
+  try {
+    expect(await mintLocalGatewayTicket(endpoint)).toBe('grant-after-timeout-retry')
+    expect(connections).toBe(2)
+  } finally {
+    for (const socket of sockets) {socket.destroy()}
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await fs.rm(home, { recursive: true, force: true })
+  }
+}, 20_000)
+
 // The owner rewrites `gateway.sock.path` (O_TRUNC, then write) when it rebinds its fallback socket:
 // a dial landing mid-rewrite, or on a pointer an earlier owner left, must re-ensure like any other
 // stale owner instead of surfacing a raw error the renderer's reconnect backoff repeats forever.

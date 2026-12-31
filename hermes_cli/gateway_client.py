@@ -327,6 +327,11 @@ def private_control_query(home: Path, request: bytes, timeout: float = 5) -> byt
 _UNKNOWN_TICKET_PARAMS = "PermissionError: invalid bootstrap parameters"
 # ``TicketStore.mint`` refusing a profile the owner does not serve.
 _BINDING_REJECTED = "PermissionError: bootstrap binding rejected"
+# ``GatewayControlServer._session_ticket`` refusing an instance other than its own: the stale
+# descriptor's owner was replaced or restarted. ``handle_request_line`` serializes the refusal
+# with the exception class name; accept the bare message too for clients of older/other servers.
+_STALE_RUNTIME_INSTANCE_ERRORS = frozenset({"PermissionError: stale runtime instance",
+                                            "stale runtime instance"})
 
 
 def _session_ticket(home: Path, endpoint, *, purpose="interactive", scope=None, subject=None,
@@ -367,6 +372,11 @@ def _session_ticket(home: Path, endpoint, *, purpose="interactive", scope=None, 
         # The owner does not serve this profile (a parked or standalone one): its final answer,
         # never a restarting owner's reset reply, so no caller re-ensures the owner over it.
         raise DiscoveryError("ticket_binding_rejected")
+    if isinstance(reply, dict) and reply.get("error") in _STALE_RUNTIME_INSTANCE_ERRORS:
+        # The owner is serving another instance than this endpoint cached: a replaced/restarted
+        # owner, distinct from a malformed control reply (``invalid_control_response``). Callers
+        # that wait out a restart and Desktop's ticket bridge both need to recognise this refusal.
+        raise DiscoveryError("stale_runtime_instance")
     grant = _identify_response(answer)
     if any(grant.get(k) != v for k, v in {
         "profile_id": endpoint.profile_id, "instance_id": endpoint.instance_id, "runtime_protocol": 1,
