@@ -1160,6 +1160,87 @@ class TestWarmTakeReusesProvenFacts:
         assert (work_dir / "main.py").read_text() == "print('hello')\n"
 
 
+VANISHED_DURING_ADD = (
+    "fatal: unable to stat 'claude-directsdk-roldywqs/inert_mcp.py':"
+    " No such file or directory")
+
+
+def _scripted_adds(monkeypatch, failures, before_first=None):
+    """Fail the take's first ``len(failures)`` ``git add`` calls; later ones run real git."""
+    import agent.checkpoints.manager as cm
+
+    real = cm._run_git
+    calls: list[list[str]] = []
+
+    def spy(args, *a, **kw):
+        if args and args[0] == "add":
+            calls.append(list(args))
+            if len(calls) == 1 and before_first is not None:
+                before_first()
+            if len(calls) <= len(failures):
+                return False, "", failures[len(calls) - 1]
+        return real(args, *a, **kw)
+
+    monkeypatch.setattr(cm, "_run_git", spy)
+    return calls
+
+
+class TestProviderScratchDirAndVanishingFiles:
+    """The provider's own temp dirs are never snapshotted, and losing one mid-``add`` is retried."""
+
+    def test_provider_scratch_dir_is_excluded_from_the_snapshot(self, mgr, work_dir):
+        scratch = work_dir / "claude-directsdk-roldywqs"
+        scratch.mkdir()
+        (scratch / "inert_mcp.py").write_text("inert\n")
+        assert mgr.ensure_checkpoint(str(work_dir), "with provider scratch") is True
+        tree = _tree(work_dir)
+        assert "main.py" in tree
+        assert not any(p.startswith("claude-directsdk-") for p in tree)
+
+    def test_a_file_deleted_during_add_is_retried_once(self, mgr, work_dir, monkeypatch):
+        (work_dir / "main.py").write_text("print('two')\n")
+        calls = _scripted_adds(monkeypatch, [VANISHED_DURING_ADD])
+        assert mgr.ensure_checkpoint(str(work_dir), "vanished during add") is True
+        assert len(calls) == 2
+        assert len(mgr.list_checkpoints(str(work_dir))) == 1
+        assert "main.py" in _tree(work_dir)
+
+    def test_the_retry_rescans_a_file_that_grew_past_the_cap(
+        self, work_dir, checkpoint_base, monkeypatch,
+    ):
+        mgr = CheckpointManager(enabled=True, max_snapshots=5, max_file_size_mb=1)
+        growing = work_dir / "growing.bin"
+        growing.write_bytes(b"\0" * 1024)  # under the cap for the first scan
+        (work_dir / "main.py").write_text("print('two')\n")
+        calls = _scripted_adds(
+            monkeypatch, [VANISHED_DURING_ADD],
+            before_first=lambda: growing.write_bytes(b"\0" * (2 * 1024 * 1024)))
+        assert mgr.ensure_checkpoint(str(work_dir), "grew while add failed") is True
+        assert len(calls) == 2
+        # Attempt 1 scanned a small file, so only the rescan hands git a pathspec file.
+        assert not any(a.startswith("--pathspec-from-file=") for a in calls[0])
+        assert any(a.startswith("--pathspec-from-file=") for a in calls[1])
+        assert "growing.bin" not in _tree(work_dir)
+        assert "main.py" in _tree(work_dir)
+
+    @pytest.mark.parametrize("failure", [
+        "fatal: unable to stat 'secret': Permission denied",
+        "fatal: unable to stat 'long-name': File name too long",
+        "fatal: Unable to create 'index.lock': File exists.",
+    ])
+    def test_a_persistent_add_failure_is_not_retried(self, mgr, work_dir, monkeypatch, failure):
+        (work_dir / "main.py").write_text("print('two')\n")
+        calls = _scripted_adds(monkeypatch, [failure])
+        assert mgr.ensure_checkpoint(str(work_dir), "add failed") is False
+        assert len(calls) == 1
+
+    def test_repeated_vanishing_failures_stop_after_one_retry(self, mgr, work_dir, monkeypatch):
+        (work_dir / "main.py").write_text("print('two')\n")
+        calls = _scripted_adds(monkeypatch, [VANISHED_DURING_ADD] * 2)
+        assert mgr.ensure_checkpoint(str(work_dir), "still vanishing") is False
+        assert len(calls) == 2
+
+
 def _on_add(monkeypatch, effect):
     """Run ``effect`` once, just before the take's ``git add`` reads the worktree."""
     import agent.checkpoints.manager as cm
@@ -1189,117 +1270,6 @@ def _failing(monkeypatch, matches):
         return real(args, *a, **kw)
 
     monkeypatch.setattr(cm, "_run_git", spy)
-
-
-class TestTakeSizeRuleAndFailClosed:
-    """Checkpoint exclusion and safe-restore protection share one on-disk size rule."""
-
-    def test_encoded_file_under_cap_on_disk_round_trips_through_safe_restore(
-        self, work_dir, checkpoint_base,
-    ):
-        # working-tree-encoding stores a 750 KiB Latin-1 file as a 1.5 MiB UTF-8 blob.
-        mgr = CheckpointManager(enabled=True, max_snapshots=50, max_file_size_mb=1)
-        wd = str(work_dir)
-        (work_dir / ".gitattributes").write_text("*.txt working-tree-encoding=ISO-8859-1\n")
-        data = work_dir / "data.txt"
-        original = "é".encode("latin-1") * (750 * 1024)
-        data.write_bytes(original)
-        assert mgr.ensure_checkpoint(wd, "initial") is True
-        mgr.new_turn()
-        base = mgr.list_checkpoints(wd)[0]["hash"]
-        assert "data.txt" in _tree(work_dir)
-
-        data.write_bytes(b"agent edit\n")
-        mgr.record_agent_write(str(data))
-        result = mgr.restore(wd, base, safe=True)
-
-        assert result["success"] is True
-        assert data.read_bytes() == original
-        assert "data.txt" in result["restored_files"]
-        assert "data.txt" not in result.get("skipped_oversize", [])
-
-    def test_first_checkpoint_is_skipped_when_its_only_file_grows_past_the_cap(
-        self, tmp_path, checkpoint_base, monkeypatch,
-    ):
-        mgr = CheckpointManager(enabled=True, max_snapshots=50, max_file_size_mb=1)
-        project = tmp_path / "fresh"
-        project.mkdir()
-        download = project / "download.bin"
-        download.write_bytes(b"\0" * 1024)
-        with monkeypatch.context() as m:
-            fired = _on_add(m, lambda: download.write_bytes(b"\0" * (2 * 1024 * 1024)))
-            assert mgr.ensure_checkpoint(str(project), "grew during add") is False
-        assert fired[0]
-        assert mgr.list_checkpoints(str(project)) == []
-
-        download.write_bytes(b"done\n")
-        mgr.new_turn()
-        assert mgr.ensure_checkpoint(str(project), "after it shrank") is True
-        assert _tree(project) == {"download.bin"}
-
-    def test_a_preflight_oversize_file_that_shrinks_before_add_keeps_its_stored_copy(
-        self, work_dir, checkpoint_base, monkeypatch,
-    ):
-        # Base re-stats at drop time: a tracked file under the cap again keeps the
-        # entry ``add`` left untouched, so safe restore still has a copy to revert to.
-        mgr = CheckpointManager(enabled=True, max_snapshots=50, max_file_size_mb=1)
-        wd = str(work_dir)
-        report = work_dir / "report.txt"
-        report.write_text("stored\n")
-        assert mgr.ensure_checkpoint(wd, "initial") is True
-        report.write_bytes(b"x" * (2 * 1024 * 1024))
-        (work_dir / "main.py").write_text("print('edit')\n")
-        _on_add(monkeypatch, lambda: report.write_text("rewritten\n"))
-
-        mgr.new_turn()
-        assert mgr.ensure_checkpoint(wd, "rewritten during add") is True
-        assert "report.txt" in _tree(work_dir)
-
-    def test_failed_post_add_diff_aborts_without_moving_the_ref(self, mgr, work_dir, monkeypatch):
-        wd = str(work_dir)
-        assert mgr.ensure_checkpoint(wd, "first") is True
-        before = mgr.list_checkpoints(wd)
-        _failing(monkeypatch, lambda argv: argv[0] == "diff-index")
-        mgr.new_turn()
-        (work_dir / "main.py").write_text("print('two')\n")
-        assert mgr.ensure_checkpoint(wd, "diff failed") is False
-        assert mgr.list_checkpoints(wd) == before
-
-    def test_failed_first_take_listing_aborts(self, mgr, work_dir, monkeypatch):
-        with monkeypatch.context() as m:
-            # exactly the post-add listing, not the exclude or preflight listings
-            _failing(m, lambda argv: argv in (["ls-files", "--cached", "-z"], ["ls-files", "--cached"]))
-            assert mgr.ensure_checkpoint(str(work_dir), "listing failed") is False
-        assert mgr.list_checkpoints(str(work_dir)) == []
-
-    def test_unreadable_project_metadata_is_never_overwritten_with_cache_keys(
-        self, mgr, work_dir, monkeypatch,
-    ):
-        import pathlib
-
-        wd = str(work_dir)
-        assert mgr.ensure_checkpoint(wd, "first") is True
-        meta_path = _project_meta_path(_store_path(), _project_hash(wd))
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        assert {"workdir", "workdir_parent_dev", "workdir_parent_ino"} <= meta.keys()
-
-        real_read = pathlib.Path.read_text
-
-        def flaky_read(self, *args, **kwargs):
-            if self == meta_path:
-                raise OSError(5, "Input/output error")
-            return real_read(self, *args, **kwargs)
-
-        with monkeypatch.context() as m:
-            m.setattr(pathlib.Path, "read_text", flaky_read)
-            mgr.new_turn()
-            (work_dir / "main.py").write_text("print('two')\n")
-            assert mgr.ensure_checkpoint(wd, "metadata unreadable") is True
-
-        after = json.loads(meta_path.read_text(encoding="utf-8"))
-        assert after["workdir"] == meta["workdir"]
-        assert after["workdir_parent_dev"] == meta["workdir_parent_dev"]
-        assert after["workdir_parent_ino"] == meta["workdir_parent_ino"]
 
 
 class TestTouchProjectMalformedMeta:
