@@ -14,6 +14,14 @@ from agent.custom_entry_pool import SNAPSHOT_OWNER_KEY, runtime_entry_owner
 from hermes_cli.route_identity import normalize_route_base_url
 
 
+def explicit_credential_route(agent) -> bool:
+    """Whether the route's credential is the caller's own key and no pool serves it: resolution sent
+    that key and attached no pool, so a restore after a fallback must make the same choice rather than
+    reselect a stored pool entry over it (#180741)."""
+    return (str(getattr(agent, "credential_source", "") or "").strip().lower() == "explicit"
+            and getattr(agent, "_credential_pool", None) is None)
+
+
 def _snapshot_primary_runtime(agent):
     agent._primary_runtime = _build_primary_runtime_snapshot(agent, agent.api_mode)
 
@@ -41,6 +49,8 @@ def live_pool_entry(agent, rt: dict[str, Any]) -> Any:
     was taken; None when nothing rotated or the bound pool is not the primary's. A custom route's
     pool is matched against the owner the snapshot saved, never the live config, so an entry edited
     or removed after the rotation doesn't resend the rotated-out key."""
+    if rt.get("explicit_credential"):
+        return None  # the route's own key: no pool entry of it to carry across a rebuild
     pool, entry_id = getattr(agent, "_credential_pool", None), getattr(agent, "_credential_pool_entry_id", None)
     if pool is None or not entry_id or getattr(agent, "api_key", None) == rt.get("api_key"):
         return None
@@ -70,6 +80,9 @@ def _build_primary_runtime_snapshot(agent, api_mode) -> dict[str, Any]:
         "client_kwargs": dict(agent._client_kwargs),
         "use_prompt_caching": agent._use_prompt_caching,
         "use_native_cache_layout": agent._use_native_cache_layout,
+        # Provenance rides with the route: a provider switch resets it (that key is resolved from
+        # config), a same-provider re-pick keeps the session's own.
+        "explicit_credential": explicit_credential_route(agent),
         "reasoning_config": dict(reasoning) if reasoning is not None else None,
         "reasoning_echo_flag": getattr(agent, "_reasoning_echo_flag", False),
         # Overrides must travel with the switched-to identity or a later recovery/restore resurrects
