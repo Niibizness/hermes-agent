@@ -153,3 +153,35 @@ def test_worker_checkpoint_runs_off_the_writer_mutex_via_dedicated_connection(ho
     finally:
         holder._lock.release()
     holder.close()
+
+
+def test_close_waits_for_a_slow_checkpoint_worker(tmp_path):
+    """A >5 s checkpoint cannot leave a live worker touching the DB after close() returns."""
+    from persistence.sqlite._holder_checkpoint import request_wal_checkpoint
+
+    holder = StoreHolder(tmp_path / "state.db")
+    started, release = threading.Event(), threading.Event()
+
+    def slow_checkpoint():
+        started.set()
+        release.wait(15)
+
+    holder._try_wal_checkpoint = slow_checkpoint
+    request_wal_checkpoint(holder)
+    thread = holder._checkpoint_thread
+    try:
+        assert thread is not None and started.wait(5), "the checkpoint worker never started"
+        # Longer than the old bounded join timeout: close() must still retire the worker.
+        timer = threading.Timer(5.4, release.set)
+        timer.start()
+        try:
+            holder.close()
+        finally:
+            timer.cancel()
+        assert not thread.is_alive(), "close() returned with the checkpoint worker still alive"
+    finally:
+        release.set()
+        try:
+            holder.close()
+        except Exception:
+            pass

@@ -31,6 +31,9 @@ def _checkpoint_on_dedicated_conn(holder) -> None:
         from persistence.sqlite._state.dbfile import _connect_tracked_db
         conn = _connect_tracked_db(str(holder.db_path), check_same_thread=False, timeout=1.0,
                                    isolation_level=None)
+        # Let close() interrupt a long checkpoint instead of waiting on unbounded I/O.
+        conn.set_progress_handler(
+            lambda _steps: 1 if getattr(holder, "_checkpoint_stop", False) else 0, 1000)
         if holder._wal_lock_guard:
             holder_module._lockguard.hold(holder.db_path, holder._wal_lock_guard)
         damage = holder_module._wal_header_damage(holder.db_path)
@@ -41,7 +44,10 @@ def _checkpoint_on_dedicated_conn(holder) -> None:
         if result and result[1] > 0:
             logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
     except Exception as exc:  # health: allow BLE001 -- a failed checkpoint is logged; the write has committed
-        logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
+        if getattr(holder, "_checkpoint_stop", False) and "interrupt" in str(exc).lower():
+            logger.debug("WAL checkpoint (PASSIVE) interrupted by shutdown: %s", exc)
+        else:
+            logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
     finally:
         if conn is not None:
             try:
@@ -125,6 +131,19 @@ def request_wal_checkpoint(holder) -> None:
             thread.start()
 
 
+def _join_checkpoint_worker(thread) -> None:
+    """Block until the maintenance worker has exited.
+
+    ``close()`` must not return while the worker can still use a connection or the WAL guard: a
+    reachable worker is never detached at a fixed timeout. Callers hold no lock the worker needs
+    while joining (the worker never takes ``_checkpoint_lock``), and a worker closing its own
+    holder skips the join.
+    """
+    if thread is None or thread is threading.current_thread() or thread.ident is None:
+        return
+    thread.join()
+
+
 def stop_wal_checkpoint(holder) -> None:
     """Wake and retire the checkpoint worker (called from ``StoreHolder.close``)."""
     lock = getattr(holder, "_checkpoint_lock", None)
@@ -134,10 +153,10 @@ def stop_wal_checkpoint(holder) -> None:
         holder._checkpoint_stop = True
         holder._checkpoint_wake.set()
         thread = getattr(holder, "_checkpoint_thread", None)
-    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-        thread.join(timeout=5.0)
+    _join_checkpoint_worker(thread)
     with lock:
-        if thread is not None and not thread.is_alive() and getattr(holder, "_checkpoint_thread", None) is thread:
+        if thread is not None and (thread is threading.current_thread() or not thread.is_alive()) and \
+                getattr(holder, "_checkpoint_thread", None) is thread:
             holder._checkpoint_thread = None
 
 
@@ -149,8 +168,8 @@ def reset_wal_checkpoint(holder) -> None:
     with lock:
         thread = getattr(holder, "_checkpoint_thread", None)
         stopping = getattr(holder, "_checkpoint_stop", False)
-    if thread is not None and thread.is_alive() and stopping and thread is not threading.current_thread():
-        thread.join(timeout=5.0)  # a close() raced this reopen; let the old worker retire first
+    if thread is not None and stopping:
+        _join_checkpoint_worker(thread)  # a close() raced this reopen; let the old worker retire first
     with lock:
         thread = getattr(holder, "_checkpoint_thread", None)
         if thread is None or not thread.is_alive():

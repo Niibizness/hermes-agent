@@ -7,7 +7,56 @@ calls them).
 
 from __future__ import annotations
 
+import functools
+import re
 import sqlite3
+
+_CREATE_OBJECT = re.compile(
+    r"CREATE\s+(?:UNIQUE\s+)?(TABLE|INDEX|TRIGGER)\s+IF\s+NOT\s+EXISTS\s+"
+    r"[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?",
+    re.IGNORECASE,
+)
+
+
+@functools.cache
+def _expected_schema_objects() -> frozenset[tuple[str, str]]:
+    """Every ``(type, name)`` object the open's ``CREATE ... IF NOT EXISTS`` DDL recreates."""
+    from persistence.sqlite._schema_ddl import (
+        DEFERRED_INDEX_SQL, LOCAL_LINEAGE_INDEX_SQL, LOCAL_POLICY_TARGET_INDEX_SQL,
+        LOCAL_RECEIPT_TARGET_INDEX_SQL, SCHEMA_SQL, SESSIONS_LIST_REVISION_SQL,
+    )
+    scripts = (
+        SCHEMA_SQL, SESSIONS_LIST_REVISION_SQL, DEFERRED_INDEX_SQL,
+        LOCAL_LINEAGE_INDEX_SQL, LOCAL_POLICY_TARGET_INDEX_SQL, LOCAL_RECEIPT_TARGET_INDEX_SQL,
+    )
+    expected = {(kind.lower(), name) for ddl in scripts for kind, name in _CREATE_OBJECT.findall(ddl)}
+    # Created by direct statements in _init_schema/_ensure_unique_title_index, not in a DDL script.
+    expected.update({("index", "idx_messages_platform_msg_id"), ("index", "idx_sessions_title_unique")})
+    return frozenset(expected)
+
+
+def _schema_objects_needed(cursor: sqlite3.Cursor) -> bool:
+    """Whether the open would recreate a missing table/index/trigger or add a missing column."""
+    from persistence.sqlite._schema_ddl import declared_columns
+    try:
+        live = {
+            (kind.lower(), name)
+            for kind, name in cursor.execute(
+                "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')")
+            if not name.startswith("sqlite_")
+        }
+        if any(obj not in live for obj in _expected_schema_objects()):
+            return True
+        for table, columns in declared_columns().items():
+            info = cursor.execute(f'PRAGMA table_info("{table}")').fetchall()
+            if not info:
+                return True  # expected table is missing
+            live_cols = {row[1] for row in info}
+            if any(column not in live_cols for column in columns):
+                return True
+    except sqlite3.OperationalError:
+        return True
+    return False
 
 
 def _fts_startup_work_needed(cursor: sqlite3.Cursor) -> bool:
@@ -95,4 +144,4 @@ def schema_lease_needed(cursor: sqlite3.Cursor) -> bool:
         return True
     if _meta_row(cursor, LEGACY_REFUSAL_REPAIR_DONE) is None:
         return True
-    return _schema_repairs_needed(cursor) or _fts_startup_work_needed(cursor)
+    return _schema_repairs_needed(cursor) or _schema_objects_needed(cursor) or _fts_startup_work_needed(cursor)

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 import hermes_startup_watchdog as sw
 from persistence.sqlite._holder import StoreHolder
 
@@ -48,5 +50,31 @@ def test_missing_fts_trigger_open_takes_and_releases_startup_lease(tmp_path, mon
             trigger = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='messages_fts_insert'").fetchone()
         assert trigger is not None, "the missing FTS trigger was not repaired"
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("kind,name", [
+    ("index", "idx_messages_platform_msg_id"),  # created directly by _init_schema
+    ("index", "idx_sessions_started"),          # from SCHEMA_SQL
+    ("index", "idx_messages_display_page"),     # from DEFERRED_INDEX_SQL
+    ("trigger", "messages_display_order_insert"),
+    ("table", "gateway_hygiene_state"),
+])
+def test_any_missing_schema_object_open_takes_and_releases_startup_lease(tmp_path, monkeypatch, kind, name):
+    """A dropped table/index/trigger is a schema repair: the open must own the startup lease."""
+    path = tmp_path / "state.db"
+    holder = StoreHolder(db_path=path)
+    holder._execute_write(lambda conn: conn.execute(f"DROP {kind.upper()} {name}"))
+    holder.close()
+    handle = _threadless_handle(monkeypatch)
+    reopened = StoreHolder(db_path=path)
+    try:
+        assert handle._lease_count > 0
+        assert handle._lease_until <= time.monotonic()
+        with reopened._read_ctx() as conn:
+            found = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?", (kind, name)).fetchone()
+        assert found is not None, f"the missing {kind} {name} was not repaired"
     finally:
         reopened.close()

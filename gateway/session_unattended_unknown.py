@@ -87,22 +87,45 @@ def _notice(group):
 
 
 def _prior_life_unclean(store) -> bool:
-    """Ledger-confirmed unclean prior gateway exit for this store's profile home (no wrong-home fallback)."""
+    """Ledger-confirmed unclean prior gateway exit for the ledger covering this store's profile."""
     return _prior_life_scope(store) is not None
 
 
-def _prior_life_scope(store):
-    """The dead prior life's scope from this store's own profile ledger, else ``None``.
+def _served_profile_root(profile_dir):
+    """The shared Hermes root whose process-level ledger covers a served named profile, or None.
 
-    The store's own profile directory is authoritative: a served profile must not settle its
-    unknowns from the process-level sentinel of a different profile.
+    A served profile lives at ``<root>/profiles/<name>`` and shares the gateway process (and its
+    one root lifecycle sentinel); only the profile home itself is accepted here, not any named
+    profile ancestor a scratch/test directory may happen to sit under.
     """
-    from gateway.lifecycle_ledger import prior_life_exit_scope
+    from pathlib import Path
+    from hermes_constants import named_profile_home
+    home = Path(profile_dir)
+    named = named_profile_home(home)
+    if named is None or named != home:
+        return None
+    return named.parent.parent
+
+
+def _prior_life_scope(store):
+    """The dead prior life's scope from the ledger covering this store's profile, else ``None``.
+
+    A per-profile sentinel is authoritative when it exists: a profile-owned gateway must not
+    settle from another profile's process-level ledger. When it is absent, a served named
+    profile shares the gateway process and its single root sentinel, so the root ledger is read;
+    settlement is still restricted to this store's own admissions and owner epochs.
+    """
+    from gateway.lifecycle_ledger import get_lifecycle_sentinel_path, prior_life_exit_scope
     try:
         home = getattr(getattr(store, 'scope', None), 'profile_dir', None)
-        if home is not None:
+        if home is None:
+            return prior_life_exit_scope()
+        if get_lifecycle_sentinel_path(home).exists():
             return prior_life_exit_scope(home)
-        return prior_life_exit_scope()
+        root = _served_profile_root(home)
+        if root is not None:
+            return prior_life_exit_scope(root)
+        return None
     except Exception:  # health: allow BLE001 -- a ledger read failure preserves uncertainty (no settle)
         logger.warning('Could not read lifecycle ledger to confirm prior unclean exit', exc_info=True)
         return None
@@ -138,23 +161,24 @@ def _unclean_exit_unknown(records, epoch, scope) -> list:
     with its owner (unclean exit). Chat messages stay on their later drain settlement so the
     connected adapter can tell the chat; automations/rooms already settle themselves.
 
-    Only rows owned by the dead prior life settle: the immediately preceding owner epoch, whose
-    claim timestamp falls inside the dead life's window (not an older cleanly-paused unknown and
-    not one admitted by this live process before an in-process authority re-init)."""
+    Only rows owned by a dead prior life settle: any owner epoch before this live epoch whose
+    admission timestamp falls inside the dead life's window (so an older cleanly-paused unknown
+    and one admitted by this live process are excluded; an intervening startup that bumped the
+    epoch before dying does not hide the dead life's own unknowns).
+    """
     from agent.turn_failure_copy import LOST_CHAT_TURN_NOTICE
     from gateway.session_authority import admission_row
     dead_start = scope.get('dead_start') if isinstance(scope, dict) else None
     claimed_start = scope.get('claimed_start') if isinstance(scope, dict) else None
-    dead_epoch = epoch - 1
 
     def belongs(row) -> bool:
         owner_epoch = row.get('owner_epoch')
-        if type(owner_epoch) is not int or owner_epoch != dead_epoch:
+        if type(owner_epoch) is not int or owner_epoch >= epoch:
             return False
         started = row.get('started_at')
         if type(started) not in (int, float):
             return False
-        if dead_start is not None and started < dead_start - 1.0:
+        if dead_start is not None and started < dead_start:
             return False
         if claimed_start is not None and started >= claimed_start:
             return False

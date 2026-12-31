@@ -263,3 +263,106 @@ async def test_missing_unclean_ledger_keeps_desktop_unknown_paused(tmp_path, mon
         assert _status_of(db, 's', head_id) == ('terminal', 'interrupted')
     finally:
         store.close_all_db_handles()
+
+
+async def _authority_on(runner, instance_id, persistence):
+    authority = await initialize_session_authority(
+        runner, profile_id='p', instance_id=instance_id, persistence=persistence, register=False)
+    authority._schedule = lambda ref: None
+    return authority
+
+
+def _mark_dead_life(tmp_path, sentinel):
+    """Leave an unclaimed running sentinel for the life that just claimed it."""
+    path = lifecycle_ledger.get_lifecycle_sentinel_path(tmp_path)
+    dead_payload = {'phase': 'running', 'pid': 999_999_999, 'start_time': sentinel['start_time'],
+                    'started_at': sentinel['started_at'], 'pidns': sentinel.get('pidns')}
+    path.write_text(json.dumps(dead_payload), encoding='utf-8')
+
+
+@pytest.mark.asyncio
+async def test_served_profile_uses_root_ledger_for_dead_life_unknown(tmp_path, monkeypatch):
+    """A served profile with no per-profile sentinel settles its dead-life unknown from the root ledger."""
+    from persistence_assembly import open_persistence, profile_scope
+
+    executed = []
+    store, runner = _runner(tmp_path, monkeypatch, executed)
+    served = tmp_path / 'profiles' / 'venice-chat'
+    served.mkdir(parents=True)
+    serving = open_persistence(profile_scope(home=served))
+    try:
+        seed_session(serving, 'dead', 'local')
+        lifecycle_ledger.record_startup(tmp_path)  # process-level sentinel lives at the root
+        first = await _authority_on(runner, 'owner-served-1', serving)
+        head = await _desktop_unknown(serving, first, 'dead', 'dead-head', 'SERVED DESKTOP WORK')
+        sentinel = json.loads(
+            lifecycle_ledger.get_lifecycle_sentinel_path(tmp_path).read_text(encoding='utf-8'))
+        _mark_dead_life(tmp_path, sentinel)
+        assert lifecycle_ledger.record_startup(tmp_path) is not None
+        assert not lifecycle_ledger.get_lifecycle_sentinel_path(served).exists()
+        await _authority_on(runner, 'owner-served-2', serving)
+        assert _status_of(serving, 'dead', head) == ('terminal', 'interrupted')
+        notices = [m for m in transcript_rows(serving, 'dead') if m.get('display_kind') == 'failed_turn']
+        assert notices and 'interrupted' in notices[0]['content']
+    finally:
+        serving.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_served_profile_own_clean_sentinel_wins_over_unclean_root_ledger(tmp_path, monkeypatch):
+    """A profile-owned sentinel is authoritative; it must not settle from an unrelated root ledger."""
+    from persistence_assembly import open_persistence, profile_scope
+
+    executed = []
+    store, runner = _runner(tmp_path, monkeypatch, executed)
+    served = tmp_path / 'profiles' / 'venice-chat'
+    served.mkdir(parents=True)
+    serving = open_persistence(profile_scope(home=served))
+    try:
+        seed_session(serving, 'kept', 'local')
+        lifecycle_ledger.record_startup(tmp_path)
+        first = await _authority_on(runner, 'owner-served-1', serving)
+        head = await _desktop_unknown(serving, first, 'kept', 'kept-head', 'CLEAN PROFILE WORK')
+        # The served profile's own gateway exited cleanly.
+        profile_sentinel = lifecycle_ledger.get_lifecycle_sentinel_path(served)
+        profile_sentinel.parent.mkdir(parents=True, exist_ok=True)
+        profile_sentinel.write_text(json.dumps(
+            {'phase': 'exited', 'pid': 999_999_999, 'exit_code': 0, 'exit_reason': 'graceful_shutdown'}),
+            encoding='utf-8')
+        sentinel = json.loads(
+            lifecycle_ledger.get_lifecycle_sentinel_path(tmp_path).read_text(encoding='utf-8'))
+        _mark_dead_life(tmp_path, sentinel)
+        assert lifecycle_ledger.record_startup(tmp_path) is not None  # root is unclean
+        await _authority_on(runner, 'owner-served-2', serving)
+        assert _status_of(serving, 'kept', head) == ('unknown', None)
+    finally:
+        serving.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_dead_life_unknown_survives_intervening_epoch_bump_before_unclean_boot(tmp_path, monkeypatch):
+    """A startup that bumps the epoch and dies before settling must not hide the dead life's unknown."""
+    executed = []
+    store, runner = _runner(tmp_path, monkeypatch, executed)
+    try:
+        db = store.persistence
+        seed_session(db, 'dead', 'local')
+        lifecycle_ledger.record_startup(tmp_path)
+        first = await _authority(runner, 'owner-1')
+        head = await _desktop_unknown(db, first, 'dead', 'dead-head', 'DEAD DESKTOP WORK')
+        sentinel = json.loads(
+            lifecycle_ledger.get_lifecycle_sentinel_path(tmp_path).read_text(encoding='utf-8'))
+        _mark_dead_life(tmp_path, sentinel)
+        # An intervening startup bumps the store epoch, then dies before settle_recovered_unattended.
+        bumped = await db.aio.runtime.begin_epoch(instance_id='crashed-startup')
+        assert bumped == first.epoch + 1
+        assert lifecycle_ledger.record_startup(tmp_path) is not None
+        third = await _authority(runner, 'owner-3')
+        assert third.epoch == bumped + 1
+        assert _status_of(db, 'dead', head) == ('terminal', 'interrupted')
+        notices = [m for m in transcript_rows(db, 'dead') if m.get('display_kind') == 'failed_turn']
+        assert notices and 'interrupted' in notices[0]['content']
+    finally:
+        store.close_all_db_handles()
