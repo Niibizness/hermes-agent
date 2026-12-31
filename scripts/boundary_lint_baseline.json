@@ -659,7 +659,7 @@
     "agent/context_compressor_summary.py getattr": 7,
     "agent/conversation_compression.py getattr": 1,
     "agent/conversation_compression_reply_anchor.py getattr": 3,
-    "agent/conversation_loop.py getattr": 62,
+    "agent/conversation_loop.py getattr": 63,
     "agent/image_eviction_policy.py getattr": 2,
     "agent/interrupt_control.py getattr": 25,
     "agent/native_compaction.py getattr": 5,
