@@ -10,18 +10,69 @@ import { useI18n } from '@/i18n'
 import { parseFrontmatter } from '@/lib/frontmatter'
 import { Lock, LockOpen } from '@/lib/icons'
 import { queryClient } from '@/lib/query-client'
+import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
-import { notifyError } from '@/store/notifications'
+import { confirm } from '@/store/confirm'
+import {
+  $hubChanges,
+  hubChangeRunning,
+  notifyHubActionFailed,
+  uninstallHubSkill,
+  updateHubSkill
+} from '@/store/hub-actions'
+import { notify, notifyError } from '@/store/notifications'
 import { usePortalShell } from '@/store/shell-variant'
 import type { SkillInfo } from '@/types/hermes'
 
+import type { HubInstall } from '../catalog/skill-catalog-data'
+
 import { isEditableProvenance } from './skill-provenance'
 import { skillsQueryKey } from './skills-data'
+
+/** A hub skill's own lifecycle. The declared name is only shown; the recorded one is what gets acted on. */
+function useHubSkillControls(skill: SkillInfo, profile: ProfileScope | undefined) {
+  const { t } = useI18n()
+  const h = t.skills.hub
+  const { name } = skill
+
+  const busy = useStoreSelector($hubChanges, changes => hubChangeRunning(changes, profile))
+
+  const update = (identifier: string, hubName: string) => {
+    notify({ kind: 'success', title: h.updateSkillStarted(name), message: h.actionLog })
+    void updateHubSkill(identifier, hubName, profile)
+      .then(() => queryClient.invalidateQueries({ queryKey: ['skill-content', name, profileScopeKey(profile)] }))
+      .catch(err => notifyHubActionFailed(err, h.actionFailed, name))
+  }
+
+  const remove = async (hubName: string) => {
+    const ok = await confirm({
+      confirmLabel: t.common.remove,
+      description: h.uninstallConfirmBody(name),
+      destructive: true,
+      title: h.uninstallConfirmTitle(name)
+    })
+
+    if (!ok) {
+      return
+    }
+
+    notify({ kind: 'success', title: h.uninstallStarted(name), message: h.actionLog })
+
+    try {
+      await uninstallHubSkill(hubName, hubName, profile)
+    } catch (err) {
+      notifyError(err, h.actionFailed)
+    }
+  }
+
+  return { busy, remove, update }
+}
 
 export function SkillDetail({
   editing = false,
   editLoading = false,
   editor,
+  hub,
   onArchive,
   onEdit,
   profile,
@@ -31,6 +82,8 @@ export function SkillDetail({
   editLoading?: boolean
   /** Inline editor surface (dialog views): replaces the read-only SKILL.md body right below the action row. */
   editor?: ReactNode
+  /** Present for a hub install this gateway can act on. */
+  hub?: HubInstall
   onArchive: () => void
   onEdit: () => void
   profile?: ProfileScope
@@ -45,11 +98,10 @@ export function SkillDetail({
   // The FULL skill — frontmatter metadata + complete SKILL.md body — for any
   // provenance, scoped to the Capabilities profile selector. The row list only
   // carries name/description; the pane shows the whole thing.
-  const sourcePath = skill.path
+  const folder = skill.path
   const contentQuery = useQuery({
-    queryKey: ['skill-content', skill.name, profileScopeKey(profile), sourcePath ?? null],
-    queryFn: () =>
-      sourcePath !== undefined ? getSkillContent(skill.name, profile, sourcePath) : getSkillContent(skill.name, profile),
+    queryKey: ['skill-content', skill.name, profileScopeKey(profile), folder],
+    queryFn: () => getSkillContent(skill.name, profile, folder),
     staleTime: 60_000
   })
 
@@ -58,11 +110,9 @@ export function SkillDetail({
   const locked = Boolean(skill.locked)
   const [lockPending, setLockPending] = useState(false)
 
-  const setLocked = (name: string, next: boolean, path?: string) =>
+  const setLocked = (next: boolean) =>
     queryClient.setQueryData<SkillInfo[]>(skillsQueryKey(profile), current =>
-      current?.map(row =>
-        row.name === name && (path === undefined || row.path === path) ? { ...row, locked: next } : row
-      )
+      current?.map(row => row.name === skill.name && row.path === folder ? { ...row, locked: next } : row)
     )
 
   const toggleLock = async () => {
@@ -74,20 +124,20 @@ export function SkillDetail({
     const next = !locked
     setLockPending(true)
     await queryClient.cancelQueries({ queryKey: skillsQueryKey(profile), exact: true })
-    setLocked(name, next, sourcePath)
+    setLocked(next)
 
     try {
-      await (sourcePath !== undefined
-        ? setSkillLocked(name, next, profile, sourcePath)
-        : setSkillLocked(name, next, profile))
+      await (folder !== undefined ? setSkillLocked(name, next, profile, folder) : setSkillLocked(name, next, profile))
     } catch (err) {
-      setLocked(name, !next, sourcePath)
+      setLocked(!next)
       notifyError(err, t.skills.failedToUpdate(name))
     } finally {
       setLockPending(false)
       void queryClient.invalidateQueries({ queryKey: skillsQueryKey(profile), exact: true })
     }
   }
+
+  const controls = useHubSkillControls(skill, profile)
 
   const parsed = useMemo(
     () => (contentQuery.data ? parseFrontmatter(contentQuery.data.content) : null),
@@ -114,6 +164,29 @@ export function SkillDetail({
                 {t.skills.archive}
               </Button>
             </>
+          )}
+          {hub?.updateIdentifier && !skill.revoked && (
+            <Button
+              aria-label={`${t.common.update}: ${skill.name}`}
+              disabled={controls.busy}
+              onClick={() => controls.update(hub.updateIdentifier!, hub.name)}
+              size="xs"
+              variant="secondary"
+            >
+              {t.common.update}
+            </Button>
+          )}
+          {hub && (
+            <Button
+              aria-label={`${t.common.remove}: ${skill.name}`}
+              className="text-destructive hover:text-destructive"
+              disabled={controls.busy}
+              onClick={() => void controls.remove(hub.name)}
+              size="xs"
+              variant="text"
+            >
+              {t.common.remove}
+            </Button>
           )}
           <Button
             aria-pressed={locked}

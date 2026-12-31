@@ -80,7 +80,7 @@ function ScopedSkillsTab({
   const saving = useRef(false)
   const [busy, setBusy] = useState(false)
   const [editorLoading, setEditorLoading] = useState(false)
-  const [skillEditor, setSkillEditor] = useState<null | { name: string; original: string; path?: string }>(null)
+  const [skillEditor, setSkillEditor] = useState<null | { name: string; original: string; folder?: string }>(null)
   const [skillDraft, setSkillDraft] = useState('')
   const [skillSaving, setSkillSaving] = useState(false)
   const [archiveTarget, setArchiveTarget] = useState<null | string>(null)
@@ -212,15 +212,14 @@ function ScopedSkillsTab({
   }, [skillEditor])
 
   const openSkillEditor = async (skill: SkillInfo, inDialog: boolean) => {
-    const name = skill.name
-    const path = skill.path
-    const key = `${name}\0${path ?? ''}`
+    const { name, path: folder } = skill
+    const key = `${name}\0${folder ?? ''}`
 
     if (saving.current) {
       return
     }
 
-    if (skillEditor?.name === name && skillEditor?.path === path) {
+    if (skillEditor?.name === name && skillEditor.folder === folder) {
       focusSkillEditor(inDialog)
 
       return
@@ -235,33 +234,20 @@ function ScopedSkillsTab({
     setEditorLoading(true)
 
     try {
-      if (path !== undefined) {
-        const node = await getSkillContent(name, profile, path)
+      const node = folder !== undefined
+        ? await getSkillContent(name, profile, folder)
+        : await getLearningNode(name, profile)
 
-        if (!mounted.current || request !== editorRequest.current) {
-          return
-        }
-
-        if (!inDialog) {
-          expandSkillPaneIfCollapsed()
-        }
-
-        setSkillEditor({ name, path, original: node.content })
-        setSkillDraft(node.content)
-      } else {
-        const node = await getLearningNode(name, profile)
-
-        if (!mounted.current || request !== editorRequest.current) {
-          return
-        }
-
-        if (!inDialog) {
-          expandSkillPaneIfCollapsed()
-        }
-
-        setSkillEditor({ name, original: node.content })
-        setSkillDraft(node.content)
+      if (!mounted.current || request !== editorRequest.current) {
+        return
       }
+
+      if (!inDialog) {
+        expandSkillPaneIfCollapsed()
+      }
+
+      setSkillEditor({ name, folder, original: node.content })
+      setSkillDraft(node.content)
     } catch (err) {
       if (mounted.current && request === editorRequest.current) {
         notifyError(err, name)
@@ -303,8 +289,8 @@ function ScopedSkillsTab({
     setSkillSaving(true)
 
     try {
-      if (editor.path !== undefined) {
-        const result = await updateSkillContent(editor.name, skillDraft, profile, editor.path)
+      if (editor.folder !== undefined) {
+        const result = await updateSkillContent(editor.name, skillDraft, profile, editor.folder)
 
         if (result.success === false || result.ok === false) {
           throw new Error(result.error ?? result.message ?? 'Failed to update skill.')
@@ -407,7 +393,7 @@ function ScopedSkillsTab({
         profile={profile}
         query={query}
         renderDetailPane={skill =>
-          skillEditor?.name === skill.name && skillEditor?.path === skill.path ? (
+          skillEditor?.name === skill.name && skillEditor.folder === skill.path ? (
             <SkillEditor
               apiRef={editorApi}
               draft={skillDraft}
@@ -447,8 +433,8 @@ function ScopedSkillsTab({
             </span>
           )
         }}
-        renderInstalledDetail={(skill, inDialog) => {
-          const editing = skillEditor?.name === skill.name && skillEditor?.path === skill.path
+        renderInstalledDetail={(skill, inDialog, hub) => {
+          const editing = skillEditor?.name === skill.name && skillEditor.folder === skill.path
 
           const inlineEditor =
             inDialog && editing ? (
@@ -475,6 +461,7 @@ function ScopedSkillsTab({
                 editing={editing}
                 editLoading={editorLoading}
                 editor={inlineEditor}
+                hub={hub}
                 onArchive={() => {
                   if (!saving.current) {
                     setArchiveTarget(skill.name)

@@ -17,9 +17,10 @@ export function getSkills(profile?: ProfileScope): Promise<SkillInfo[]> {
 export function getSkillContent(
   name: string,
   profile?: ProfileScope,
-  path?: string
+  /** The row's own folder: the name alone may resolve to another skill. */
+  folder?: string
 ): Promise<{ content: string; name: string; path: string }> {
-  const pathParam = path !== undefined ? `&path=${encodeURIComponent(path)}` : ''
+  const pathParam = folder !== undefined ? `&path=${encodeURIComponent(folder)}` : ''
 
   return window.hermesDesktop.api<{ content: string; name: string; path: string }>({
     ...capabilityScoped(profile),
@@ -27,18 +28,18 @@ export function getSkillContent(
   })
 }
 
-/** Replace a skill's SKILL.md by exact catalog folder when path is known. */
+/** Replace SKILL.md in the selected catalog folder when available. */
 export function updateSkillContent(
   name: string,
   content: string,
   profile?: ProfileScope,
-  path?: string
+  folder?: string
 ): Promise<{ error?: string; message?: string; ok?: boolean; success?: boolean }> {
   return window.hermesDesktop.api<{ error?: string; message?: string; ok?: boolean; success?: boolean }>({
     ...capabilityScoped(profile),
     path: '/api/skills/content',
     method: 'PUT',
-    body: { name, content, ...(path !== undefined ? { path } : {}) }
+    body: { name, content, ...(folder !== undefined ? { path: folder } : {}) }
   })
 }
 
@@ -60,13 +61,13 @@ export function setSkillLocked(
   name: string,
   locked: boolean,
   profile?: ProfileScope,
-  path?: string
+  folder?: string
 ): Promise<{ ok: boolean; name: string; locked: boolean }> {
   return window.hermesDesktop.api<{ ok: boolean; name: string; locked: boolean }>({
     ...capabilityScoped(profile),
     path: '/api/skills/lock',
     method: 'PUT',
-    body: { name, locked, ...(path !== undefined ? { path } : {}) }
+    body: { name, locked, ...(folder !== undefined ? { path: folder } : {}) }
   })
 }
 
@@ -223,5 +224,15 @@ export function updateSkillsFromHub(profile?: ProfileScope): Promise<ActionRespo
     path: '/api/skills/hub/update',
     method: 'POST',
     body: {}
+  })
+}
+
+/** Update the one hub skill recorded under `name`. An older Hermes has no such route and refuses. */
+export function updateSkillFromHub(name: string, profile?: ProfileScope): Promise<ActionResponse> {
+  return window.hermesDesktop.api<ActionResponse>({
+    ...capabilityScoped(profile),
+    path: '/api/skills/hub/update-one',
+    method: 'POST',
+    body: { name }
   })
 }
