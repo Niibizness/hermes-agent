@@ -417,8 +417,8 @@ def _progress_tool_progress(sid, name, preview, kw):
 def _progress_output_risk(sid, name, preview, kw):
     # A risk badge on a tool row: tool chrome, so it follows display.tool_progress.
     metadata = kw.get("risk_metadata")
-    if isinstance(metadata, dict) and _tool_progress_enabled(sid):
-        _emit("tool.output_risk", sid, {
+    if isinstance(metadata, dict) and _tool_progress_enabled(sid):  # ty: ignore[unresolved-reference] -- bound from server.py
+        _emit("tool.output_risk", sid, {  # ty: ignore[unresolved-reference] -- bound from server.py
             "tool_id": str(kw.get("tool_call_id") or ""), "name": str(name), "risk": str(metadata.get("risk") or "low"),
             "findings": [str(item) for item in metadata.get("findings", [])], "redacted": bool(metadata.get("redacted", False)),
         })
