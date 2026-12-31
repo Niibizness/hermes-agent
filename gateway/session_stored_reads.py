@@ -61,8 +61,155 @@ def handlers(connection):
     return {'session.transcript': partial(transcript, connection)}
 
 
+def _prepare_segment_owner(authority, actor, ref):
+    from gateway.session_local_migration import prepare_local_segment_owner
+    return prepare_local_segment_owner(authority, actor, ref)
+
+
+def _prepare_cold_restore(authority, actor, ref):
+    """Worker-safe preparation of the session ``authorize`` would cold-restore for *ref*.
+
+    Returns ``(kind, payload)``: ``missing`` / ``error`` (exception to re-raise on the loop if the
+    session is still absent) / ``local`` (prepared receipt) / ``routed`` (mount plan) / ``history``
+    (binding for require_history_access) / ``api`` (restore runs on the loop). Reads only; never
+    publishes into ``authority`` or creates tasks.
+    """
+    sid = ref.session_id
+    store = authority_persistence(authority)
+    row = store.sessions.get(sid)
+    if row is None:
+        return 'missing', None
+    marks = store.bindings.binding_marks(sid)
+    if marks.policy or marks.legacy or str(row.chat_id or '').startswith('local-'):
+        from gateway.session_local_recovery import prepare_local_session
+        try:
+            return 'local', prepare_local_session(authority, sid)
+        except Exception as exc:  # health: allow BLE001 -- worker prep error is re-raised on the owner loop if still missing
+            return 'error', exc
+    from gateway.session_route_recovery import prepare_routed_session
+    try:
+        plan = prepare_routed_session(authority, sid)
+    except Exception as exc:  # health: allow BLE001 -- worker prep error is re-raised on the owner loop if still missing
+        return 'error', exc
+    if plan is not None:
+        return 'routed', plan
+    from gateway.session_history_mount import prepare_history_mount
+    try:
+        eligible, binding = prepare_history_mount(authority, actor, sid)
+    except Exception as exc:  # health: allow BLE001 -- worker prep error is re-raised on the owner loop if still missing
+        return 'error', exc
+    return ('history', binding) if eligible else ('api', None)
+
+
+def _apply_cold_restore(authority, actor, ref, prepared_plan):
+    """Apply a worker-prepared cold restore on the owner loop; True when the restore was needed."""
+    sid = ref.session_id
+    if sid in authority.sessions:
+        return False
+    from gateway.session_authorize_checks import check_authorize_actor
+    check_authorize_actor(authority, actor, ref, 'session:read')
+    kind, payload = prepared_plan
+    if kind == 'missing':
+        return True
+    if kind == 'error':
+        raise payload
+    if kind == 'local':
+        from gateway.session_local_recovery import publish_local_session
+        publish_local_session(authority, sid, payload)
+    elif kind == 'routed':
+        from gateway.session_route_recovery import publish_routed_session
+        publish_routed_session(authority, sid, payload)
+    elif kind == 'history':
+        from gateway.session_history_mount import publish_history_mount
+        publish_history_mount(authority, sid, True)
+    else:
+        from gateway.session_api import restore_api_session
+        restore_api_session(authority, sid)
+    return True
+
+
+def _prepare_local_target(authority, ref, live):
+    """Worker: prepare a local restore and return ``(prepared, target)``; non-local reads the target."""
+    from gateway.config import Platform
+    from gateway.session_local_recovery import prepare_local_session, stored_transcript_target
+    if live.source is not None and live.source.platform == Platform.LOCAL:
+        prepared = prepare_local_session(authority, ref.session_id)
+        return prepared, stored_transcript_target(authority, ref, live)
+    return None, stored_transcript_target(authority, ref, live)
+
+
+def _legacy_fallback(authority, actor, ref):
+    """Worker: ``_readable_target``'s old-local-row fallback when authorize answered not_found."""
+    store = authority_persistence(authority)
+    tip = store.lineage.tip(ref.session_id)
+    from gateway.session_listing import legacy_readable
+    return tip if legacy_readable(authority, actor, tip) else None
+
+
+async def readable_target(connection, ref, params):
+    """``_readable_target`` with SessionDB reads in workers and authorization/publication on the
+    owner loop. Publication (``publish_local_session``/route mount) and task scheduling stay on the
+    loop; only blocking store reads/preparation run in ``asyncio.to_thread``."""
+    import asyncio
+    authority = connection.authority
+    actor = connection.actor
+    from gateway.session_authorize_checks import check_authorize_actor
+    check_authorize_actor(authority, actor, ref, 'session:read')
+    read_ref, plan = await asyncio.to_thread(_prepare_segment_owner, authority, actor, ref)
+    if plan is not None:
+        check_authorize_actor(authority, actor, read_ref, 'session:read')
+        kind = plan[0]
+        if kind == 'error':
+            if read_ref.session_id not in authority.sessions:
+                raise plan[1]
+        elif kind == 'local':
+            if read_ref.session_id not in authority.sessions:
+                from gateway.session_local_recovery import publish_local_session
+                publish_local_session(authority, read_ref.session_id, plan[1])
+        elif kind == 'adopt_legacy':
+            from gateway.session_local_migration import adopt_legacy_session
+            read_ref = adopt_legacy_session(authority, actor, plan[1])
+
+    cold_allowed = True
+    try:
+        if read_ref.session_id not in authority.sessions:
+            cold_allowed = False
+            cold_plan = await asyncio.to_thread(_prepare_cold_restore, authority, actor, read_ref)
+            _apply_cold_restore(authority, actor, read_ref, cold_plan)
+        # A live history mount's require_history_access reads its import binding: prefetch it so
+        # authorize stays in-memory on the owner loop.
+        from gateway.session_history_mount import LISTED_BINDINGS, is_history_mount
+        live = authority.sessions.get(read_ref.session_id)
+        binding = None
+        is_history = live is not None and is_history_mount(live)
+        if is_history:
+            store = authority_persistence(authority)
+            binding = await asyncio.to_thread(store.bindings.history_binding, read_ref.session_id)
+        token = LISTED_BINDINGS.set({read_ref.session_id: binding}) if is_history else None
+        try:
+            authorize(connection, read_ref, params, 'session:read', allow_cold_restore=cold_allowed)
+        finally:
+            if token is not None:
+                LISTED_BINDINGS.reset(token)
+    except AuthorityRefusal as exc:
+        if exc.reason != 'not_found':
+            raise
+        fallback = await asyncio.to_thread(_legacy_fallback, authority, actor, ref)
+        if fallback is None:
+            raise
+        return fallback
+
+    live = authority.sessions[read_ref.session_id]
+    prepared, target = await asyncio.to_thread(_prepare_local_target, authority, read_ref, live)
+    if prepared is not None:
+        from gateway.session_local_recovery import publish_local_session
+        publish_local_session(authority, read_ref.session_id, prepared)
+    return target
+
+
 def _readable_target(connection, ref, params):
-    """The current physical segment of the conversation *ref* names, once the caller may read it.
+    """Sync ``session.transcript``'s check (kept for synchronous callers/tests; handlers use
+    :func:`readable_target` so store reads stay off the owner loop).
 
     The check is ``session.resume``'s (``SessionAuthority.authorize`` for ``session:read``: profile,
     owner or operator, read-only history mounts). Like ``session.info`` and ``session.history``, it
@@ -498,10 +645,13 @@ async def transcript(connection, ref, params):
         from gateway.session_transcript_subagent import subagent_transcript
         return await subagent_transcript(connection, ref, params, binding, held, limit, inline_images)
 
+    target = await readable_target(connection, ref, params)
+    authority = connection.authority
+    profile_home = authority.profile_id
+
     def read():
-        target = _readable_target(connection, ref, params)
-        store = authority_persistence(connection.authority)
+        store = authority_persistence(authority)
         return {'session_id': ref.session_id, **read_transcript(
             store, target, store.lineage.resume_lineage_ids(target), binding, held, limit,
-            profile_home=connection.authority.profile_id, inline_images=inline_images)}
+            profile_home=profile_home, inline_images=inline_images)}
     return await asyncio.to_thread(read)

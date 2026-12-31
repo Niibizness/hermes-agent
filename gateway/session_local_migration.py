@@ -75,24 +75,69 @@ def local_segment_owner(authority, actor, ref):
     *ref* and is never adopted. A row outside the owner's receipt lineage is still refused by name
     (``storage_unavailable``) inside :func:`resolve_local_target`.
     """
+    read_ref, plan = prepare_local_segment_owner(authority, actor, ref)
+    if plan is not None:
+        kind = plan[0]
+        from gateway.session_authorize_checks import check_authorize_actor
+        check_authorize_actor(authority, actor, read_ref, 'session:read')
+        if kind == 'error':
+            raise plan[1]
+        if kind == 'local':
+            from gateway.session_local_recovery import publish_local_session
+            publish_local_session(authority, read_ref.session_id, plan[1])
+            authority.authorize(actor, read_ref, 'session:read')
+            return read_ref
+        if kind == 'adopt_legacy':
+            return adopt_legacy_session(authority, actor, plan[1])
+    return read_ref
+
+
+def prepare_local_segment_owner(authority, actor, ref):
+    """Worker-safe read-only half of :func:`local_segment_owner`: ``(read_ref, plan)``.
+
+    ``plan`` is None (use *read_ref* as-is), ``('local', prepared)`` (publish the prepared receipt on
+    the owner loop), ``('error', exc)`` (a refusal to re-raise on the owner loop only if the session is
+    still missing) or ``('adopt_legacy', row)``. Never authorizes or mutates live authority state.
+    """
     from gateway.config import Platform
     from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
     store = authority_persistence(authority)
     sid = store.lineage.tip(ref.session_id)
     row = store.sessions.get(sid)
     if row is None:
-        return ref
+        return ref, None
     chat_id = str(row.chat_id or '')
     if not (row.source in LEGACY_LOCAL_SOURCES | {Platform.LOCAL.value} or chat_id.startswith('local-')):
-        return ref
+        return ref, None
     if chat_id and ref.session_id == chat_id:
         # The caller already names the owner: a compression tip outside its receipt's lineage is still
         # the read's own business (``transcript_target``/``_context_id``), as before this mapping.
-        return ref
+        return ref, None
     marks = store.bindings.binding_marks(row.chat_id or sid, lineage_of=sid if row.chat_id else None)
     if not (marks.policy or marks.legacy or chat_id.startswith('local-')):
-        return ref  # an unbound legacy row: read paths never adopt it
-    return resolve_local_target(authority, actor, sid)
+        return ref, None  # an unbound legacy row: read paths never adopt it
+    # resolve_local_target's read-only checks (gateway/session_local_migration.py).
+    row = store.sessions.get(sid)
+    if row is None:
+        return ref, ('error', AuthorityRefusal('not_found'))
+    marks = store.bindings.binding_marks(row.chat_id or sid, lineage_of=sid if row.chat_id else None)
+    bound = marks.policy or marks.legacy
+    if bound and row.chat_id and marks.lineage_owner != row.chat_id:
+        return ref, ('error', AuthorityRefusal('storage_unavailable'))
+    if bound or str(row.chat_id or '').startswith('local-'):
+        owner_ref = SessionRef(authority.profile_id, row.chat_id)
+        if not bound:
+            return owner_ref, None
+        from gateway.session_local_recovery import prepare_local_session
+        try:
+            prepared = prepare_local_session(authority, owner_ref.session_id)
+        except AuthorityRefusal as exc:
+            return owner_ref, ('error', exc)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            # prepare_local_session already translates these into _ReceiptRefused; keep the refusal.
+            raise
+        return owner_ref, ('local', prepared)
+    return ref, ('adopt_legacy', row)
 
 
 def _adoptable_cwd(row, value):

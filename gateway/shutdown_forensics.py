@@ -8,6 +8,7 @@ subprocess. Anything that waits belongs in the async helper, never in the probe.
 
 from __future__ import annotations
 
+from datetime import datetime, UTC
 import json
 import os
 import shutil
@@ -20,6 +21,10 @@ from typing import Any, Dict, List, Optional
 
 from gateway.restart import DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, launchd_job_label, resolve_systemd_timeout_stop_sec
 import contextlib
+
+# Mirrors gateway.status._PLANNED_STOP_MARKER_TTL_S (kept literal: this module is import-light for
+# the signal handler path).
+_PLANNED_STOP_MARKER_TTL_S = 60.0
 
 _SIGNAL_NAME_BY_NUM: dict[int, str] = {
     int(getattr(signal, _name)): _name
@@ -117,8 +122,18 @@ def snapshot_shutdown_context(received_signal: Any = None) -> dict[str, Any]:
     return ctx
 
 
+def _planned_stop_marker_fresh(written_at: Any) -> bool:
+    try:
+        age = datetime.now(UTC) - datetime.fromisoformat(written_at)
+        return age.total_seconds() <= _PLANNED_STOP_MARKER_TTL_S
+    except (TypeError, ValueError):
+        return False
+
+
 def _add_planned_stop_marker(ctx: dict[str, Any], path: Path) -> None:
-    """Record the planned-stop marker's identity fields while the file still exists."""
+    """Record the planned-stop marker's identity fields while the file still exists, with the
+    TTL/self-target validation consumers apply so a stale or foreign marker is not attributed as
+    this process's planned stop."""
     raw = _read_marker(path)
     if raw is None:
         return
@@ -126,8 +141,12 @@ def _add_planned_stop_marker(ctx: dict[str, Any], path: Path) -> None:
     try:
         marker = json.loads(raw)
     except (TypeError, ValueError):
+        ctx["planned_stop_marker_fresh"] = False
+        ctx["planned_stop_marker_for_self"] = False
         return
     if not isinstance(marker, dict):
+        ctx["planned_stop_marker_fresh"] = False
+        ctx["planned_stop_marker_for_self"] = False
         return
     for key, ctx_key in (
         ("stopper_pid", "planned_stop_stopper_pid"),
@@ -138,6 +157,10 @@ def _add_planned_stop_marker(ctx: dict[str, Any], path: Path) -> None:
             ctx[ctx_key] = marker[key]
     if marker.get("restart") is True:
         ctx["planned_stop_marker_restart"] = True
+    fresh = _planned_stop_marker_fresh(marker.get("written_at"))
+    target_pid = marker.get("target_pid")
+    ctx["planned_stop_marker_fresh"] = fresh
+    ctx["planned_stop_marker_for_self"] = bool(fresh and isinstance(target_pid, int) and target_pid == os.getpid())
 
 
 def _async_diagnostic_script(signal_name: str, self_pid: int) -> str:
@@ -208,6 +231,10 @@ def format_context_for_log(ctx: dict[str, Any]) -> str:
         for key in ("planned_stop_stopper_pid", "planned_stop_written_at", "planned_stop_marker_target_pid"):
             if ctx.get(key) is not None:
                 extras.append(f"{key}={ctx[key]}")
+        if "planned_stop_marker_for_self" in ctx:
+            extras.append(f"planned_stop_marker_for_self={'yes' if ctx['planned_stop_marker_for_self'] else 'no'}")
+        if "planned_stop_marker_fresh" in ctx:
+            extras.append(f"planned_stop_marker_fresh={'yes' if ctx['planned_stop_marker_fresh'] else 'no'}")
         if ctx.get("planned_stop_marker_restart"):
             extras.append("planned_stop_marker_restart=yes")
     if ctx.get("tracer_pid"):

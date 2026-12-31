@@ -34,6 +34,30 @@ def test_windows_stop_drain_timeout_covers_cron_drain_budget(monkeypatch):
     assert gateway_windows._windows_stop_drain_timeout() == 30.0
 
 
+def test_windows_stop_drain_timeout_covers_cleanup_margin_when_cron_disabled(monkeypatch):
+    """A configured chat drain >30s with cron disabled still gets cleanup/unwind/adapter margin."""
+    from hermes_cli import gateway as cli_gateway
+
+    monkeypatch.setattr(cli_gateway, "_get_restart_drain_timeout", lambda: 60.0)
+    monkeypatch.setattr(cli_gateway, "_get_cron_drain_timeout", lambda: 0.0)
+    assert gateway_windows._windows_stop_drain_timeout() == 100.0
+
+    monkeypatch.setattr(cli_gateway, "_get_restart_drain_timeout", lambda: 55.0)
+    monkeypatch.setattr(cli_gateway, "_get_cron_drain_timeout", lambda: 0.0)
+    assert gateway_windows._windows_stop_drain_timeout() == 95.0
+
+
+def test_windows_stop_drain_timeout_warns_when_cron_drain_exceeds_cap(monkeypatch, caplog):
+    """The 120s cap is documented and warned about when it truncates a longer configured drain."""
+    from hermes_cli import gateway as cli_gateway
+
+    monkeypatch.setattr(cli_gateway, "_get_restart_drain_timeout", lambda: 0.0)
+    monkeypatch.setattr(cli_gateway, "_get_cron_drain_timeout", lambda: 600.0)
+    with caplog.at_level("WARNING", logger="hermes_cli.gateway_windows"):
+        assert gateway_windows._windows_stop_drain_timeout() == 120.0
+    assert any("capped at 120s" in r.getMessage() and "force-terminated" in r.getMessage() for r in caplog.records)
+
+
 def test_exec_schtasks_decodes_ansi_output_under_utf8_mode(monkeypatch):
     """schtasks emits the ANSI code page even when Python runs in UTF-8 mode; a non-ASCII account
     path in the task XML must survive `_exec_schtasks` intact or `scheduled_task_drift` reports

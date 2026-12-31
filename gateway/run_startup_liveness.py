@@ -18,9 +18,12 @@ def start_loop_liveness_guards(self, loop: asyncio.AbstractEventLoop) -> None:
     See #69089.
     """
     from gateway.shutdown_watchdog import _arm_loop_floor_timer, start_loop_liveness_watchdog
+    from gateway.platforms.helpers import reset_loop_lag
     from gateway.run import _load_gateway_config
     from hermes_state_loop_guard import install_from_config
     install_from_config(_load_gateway_config())  # gateway.sessiondb_loop_guard (debug, default off)
+    # An in-process restart/recreation must not carry a previous run's stall state into a new adapter.
+    reset_loop_lag()
     with _log_suppressed(logging.DEBUG, "Failed to start event-loop lag monitor", exc_info=True):
         start_loop_lag_monitor(self, loop)
     config = getattr(self, "config", None)

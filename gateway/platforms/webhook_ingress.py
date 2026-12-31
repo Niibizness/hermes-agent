@@ -398,7 +398,18 @@ def finalize_webhook(authority, receipt):
 
 
 async def recover_webhook_finalizations(authority):
-    """Close settled original webhooks only after current route authorization succeeds."""
+    """Close settled original webhooks only after current route authorization succeeds.
+
+    One recovery pass per authority at a time: a second/cancelled concurrent pass waits on the lock
+    instead of racing the same admission finalization (the durable finalizer is also idempotent)."""
+    lock = getattr(authority, '_webhook_finalization_lock', None)
+    if lock is None:
+        lock = authority._webhook_finalization_lock = asyncio.Lock()
+    async with lock:
+        return await _recover_webhook_finalizations(authority)
+
+
+async def _recover_webhook_finalizations(authority):
     from gateway.session_envelope import check_native_route
     from gateway.session_contract import SessionRef
 

@@ -1280,3 +1280,127 @@ async def test_cancelled_reconnect_disposes_the_unused_adapter(monkeypatch):
 
     assert disposed == [True]
     assert adapter.connect_calls == [True]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_connect_unwinds_before_unused_adapter_dispose(monkeypatch):
+    """Cancellation during connect waits for the cooperative connect unwind before disconnect()."""
+    runner = _make_runner()
+    runner._sync_voice_mode_state_to_adapter = MagicMock()
+    runner._wire_adapter_handlers = MagicMock()
+    adapter = StubAdapter(succeed=True)
+    started = asyncio.Event()
+    state = {"connect_cancelled": False, "connect_unwound": False, "disconnect_calls": 0,
+             "overlap": False}
+
+    async def hanging_connect(*, is_reconnect=False):
+        adapter.connect_calls.append(is_reconnect)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            state["connect_cancelled"] = True
+            try:
+                await asyncio.sleep(0.05)  # health: allow HX013 -- modelled connect cleanup window
+            finally:
+                state["connect_unwound"] = True
+            raise
+
+    async def disconnect():
+        state["disconnect_calls"] += 1
+        if not state["connect_unwound"]:
+            state["overlap"] = True
+
+    monkeypatch.setattr(adapter, "connect", hanging_connect)
+    monkeypatch.setattr(adapter, "disconnect", disconnect)
+    runner._failed_platforms[Platform.TELEGRAM] = {
+        "config": PlatformConfig(enabled=True, token="test"),
+        "attempts": 1,
+        "next_retry": time.monotonic() - 1,
+    }
+    monkeypatch.setattr(runner, "_create_adapter_off_loop_probed", AsyncMock(return_value=(adapter, True)))
+
+    task = asyncio.create_task(runner._reconnect_failed_platform(Platform.TELEGRAM, time.monotonic() + 1))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert state["connect_cancelled"] is True
+    assert state["connect_unwound"] is True, "disconnect ran while the cancelled connect was still unwinding"
+    assert state["disconnect_calls"] == 1
+    assert state["overlap"] is False
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_failed_connect_dispose_disposes_the_adapter_once(monkeypatch):
+    """Cancellation racing an in-progress unused-adapter dispose must not call disconnect twice."""
+    runner = _make_runner()
+    runner._sync_voice_mode_state_to_adapter = MagicMock()
+    runner._wire_adapter_handlers = MagicMock()
+    adapter = StubAdapter(succeed=False, fatal_retryable=True)
+    dispose_started = asyncio.Event()
+    release_dispose = asyncio.Event()
+    calls = []
+
+    async def disconnect():
+        calls.append(True)
+        dispose_started.set()
+        await release_dispose.wait()
+
+    monkeypatch.setattr(adapter, "disconnect", disconnect)
+    runner._failed_platforms[Platform.TELEGRAM] = {
+        "config": PlatformConfig(enabled=True, token="test"),
+        "attempts": 1,
+        "next_retry": time.monotonic() - 1,
+    }
+    monkeypatch.setattr(runner, "_create_adapter_off_loop_probed", AsyncMock(return_value=(adapter, True)))
+
+    task = asyncio.create_task(runner._reconnect_failed_platform(Platform.TELEGRAM, time.monotonic() + 1))
+    await asyncio.wait_for(dispose_started.wait(), timeout=1.0)
+    assert calls == [True]
+    task.cancel()
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert calls == [True]
+    assert not task.done()
+    release_dispose.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == [True]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_paused_slot_dispose_disposes_the_adapter_once(monkeypatch):
+    """The candidate-allowed/superseded-slot dispose path is also at-most-once under cancellation."""
+    runner = _make_runner()
+    adapter = StubAdapter(succeed=True)
+    dispose_started = asyncio.Event()
+    release_dispose = asyncio.Event()
+    calls = []
+
+    async def disconnect():
+        calls.append(True)
+        dispose_started.set()
+        await release_dispose.wait()
+
+    monkeypatch.setattr(adapter, "disconnect", disconnect)
+    info = {"paused": True}
+    runner._failed_platforms[Platform.TELEGRAM] = info
+    runner._wire_adapter_handlers = MagicMock()
+
+    async def run_candidate():
+        return await runner._reconnect_candidate_allowed(Platform.TELEGRAM, info, adapter)
+
+    task = asyncio.create_task(run_candidate())
+    await asyncio.wait_for(dispose_started.wait(), timeout=1.0)
+    task.cancel()
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert calls == [True]
+    release_dispose.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # A later retry joins/observes the one disposal rather than disposing again.
+    assert await runner._reconnect_candidate_allowed(Platform.TELEGRAM, info, adapter) is False
+    assert calls == [True]

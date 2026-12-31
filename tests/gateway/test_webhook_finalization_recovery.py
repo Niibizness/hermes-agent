@@ -284,3 +284,82 @@ async def test_restart_webhook_finalization_does_not_block_the_event_loop(monkey
         assert beats_while_stalled and beats_while_stalled[0] > beats_before + 2, (
             "the event loop stopped ticking while the webhook admission scan was stalled"
         )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_webhook_recovery_passes_are_serialized(monkeypatch):
+    """A second concurrent recovery pass waits for the first instead of racing the finalizer."""
+    import threading
+    import time
+    from gateway.platforms import webhook_ingress
+    async with settled_before_finalizer() as (_client, _body, _headers, runner, authority, row):
+        from gateway.session_authority import initialize_session_authority
+        restarted = await initialize_session_authority(
+            runner, profile_id=authority.profile_id, instance_id="replacement-owner",
+            persistence=authority.persistence,
+        )
+        restarted._schedule = lambda *_args: None
+        real_finalize = webhook_ingress.finalize_webhook
+        guard = threading.Lock()
+        state = {"active": 0, "max_active": 0, "calls": 0}
+
+        def slow_finalize(auth, receipt):
+            with guard:
+                state["active"] += 1
+                state["calls"] += 1
+                state["max_active"] = max(state["max_active"], state["active"])
+            try:
+                time.sleep(0.05)  # health: allow HX013 -- widens the overlap window under test
+                return real_finalize(auth, receipt)
+            finally:
+                with guard:
+                    state["active"] -= 1
+
+        monkeypatch.setattr(webhook_ingress, "finalize_webhook", slow_finalize)
+        first, second = await asyncio.gather(
+            webhook_ingress.recover_webhook_finalizations(restarted),
+            webhook_ingress.recover_webhook_finalizations(restarted),
+        )
+        assert state["max_active"] == 1
+        assert state["calls"] == 1
+        finalized = [r for r in (first, second) if r]
+        assert finalized == [{row["target_session_id"]: "finalized"}]
+        assert authority.persistence.sessions.get(row["target_session_id"]).end_reason == "webhook_complete"
+        assert authority.persistence.admissions.unfinalized_webhook_admissions() == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_webhook_recovery_releases_the_lock_and_finalizes(monkeypatch):
+    """Cancellation mid-loop propagates, releases the per-authority pass lock, and leaves no half-state."""
+    import threading
+    from gateway.platforms import webhook_ingress
+    async with settled_before_finalizer() as (_client, _body, _headers, runner, authority, row):
+        from gateway.session_authority import initialize_session_authority
+        restarted = await initialize_session_authority(
+            runner, profile_id=authority.profile_id, instance_id="replacement-owner",
+            persistence=authority.persistence,
+        )
+        restarted._schedule = lambda *_args: None
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        real_finalize = webhook_ingress.finalize_webhook
+
+        def blocking_finalize(auth, receipt):
+            entered.set()
+            release.wait(5)
+            try:
+                return real_finalize(auth, receipt)
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(webhook_ingress, "finalize_webhook", blocking_finalize)
+        task = asyncio.create_task(webhook_ingress.recover_webhook_finalizations(restarted))
+        await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        await asyncio.to_thread(finished.wait, 5)
+        assert not restarted._webhook_finalization_lock.locked()
+        assert authority.persistence.sessions.get(row["target_session_id"]).end_reason == "webhook_complete"
+        # A later pass sees nothing left to finalize and does not error.
+        assert await webhook_ingress.recover_webhook_finalizations(restarted) == {}

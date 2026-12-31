@@ -34,6 +34,22 @@ _ONE_PER_WAVE_PLATFORMS = frozenset({Platform.WHATSAPP})
 _MAX_PLUGIN_LOAD_REARMS = 3  # per queued platform: transient load failures heal, a broken plugin stops re-importing
 
 
+async def unwind_cancelled_connect(task: asyncio.Future, timeout_s: float) -> None:
+    """Let a cooperative cancelled connect observe cancellation and unwind before the caller's
+    dispose path runs ``adapter.disconnect()`` (no concurrent connect/disconnect misuse)."""
+    task.cancel()
+    wait_s = min(timeout_s, 2.0) if timeout_s > 0 else 2.0
+    try:
+        await asyncio.wait({task}, timeout=wait_s)
+    except asyncio.CancelledError:
+        task.add_done_callback(consume_detached_task_result)
+        raise
+    if task.done():
+        consume_detached_task_result(task)
+    else:
+        task.add_done_callback(consume_detached_task_result)
+
+
 def _adapter_unavailable_message(platform: Platform, *, retrying: bool = True) -> str:
     """Actionable ``adapter_unavailable`` status text, shared by startup and the reconnect watchers so
     ``hermes status`` keeps the plugin/deps/credentials hint after the first retry."""

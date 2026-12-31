@@ -13,7 +13,7 @@ import os
 from persistence.core.errors import AuthorityRefusal
 
 from gateway.session_persistence import authority_persistence
-from gateway.session_stored_reads import _readable_target
+from gateway.session_stored_reads import readable_target
 
 
 def handlers(connection):
@@ -23,14 +23,11 @@ def handlers(connection):
 async def session_worktrees(connection, ref, params):
     if set(params) - {'session_id', 'profile'} or not isinstance(ref.session_id, str) or not ref.session_id:
         raise AuthorityRefusal('invalid_params')
-    # session.transcript's check: a stored conversation not loaded yet is readable too. Resolution
-    # reads SQLite (receipts, lineage, route), so it joins the read in the worker thread: a slow
-    # store must not stall the gateway loop (Discord heartbeats, desktop RPCs).
-    return await asyncio.to_thread(_request_read, connection, ref, params)
-
-
-def _request_read(connection, ref, params):
-    return _read(connection.authority, _readable_target(connection, ref, params))
+    # session.transcript's check: a stored conversation not loaded yet is readable too. The target
+    # resolution reads SQLite (receipts, lineage, route) in workers while authorization/publication
+    # stay on the owner loop (gateway/session_stored_reads.py).
+    target = await readable_target(connection, ref, params)
+    return await asyncio.to_thread(_read, connection.authority, target)
 
 
 def _read(authority, target):

@@ -165,3 +165,97 @@ async def test_startup_resume_candidate_ledger_probe_does_not_block_the_event_lo
 
     assert await _beat_while_stalled(work, beats_while_stalled=beats) == []
     assert beats
+
+
+@pytest.mark.asyncio
+async def test_stop_during_offloaded_startup_enumeration_schedules_no_resume(tmp_path, monkeypatch):
+    """A drain that begins while candidate enumeration is off-loop must schedule no resume tasks."""
+    from gateway.config import Platform
+    runner, entry, _ledger = _resume_runner(tmp_path, monkeypatch)
+    started, release = asyncio.Event(), threading.Event()
+
+    async def stalled_enumeration(platform=None):
+        started.set()
+        await asyncio.to_thread(release.wait, 5)
+        return [entry]
+
+    monkeypatch.setattr(runner, "_resume_pending_candidates_async", stalled_enumeration)
+    schedule = []
+    monkeypatch.setattr(runner, "_schedule_resume_pending_sessions", lambda **kw: schedule.append(kw) or 1)
+    task = asyncio.create_task(runner._schedule_resume_pending_sessions_async(platform=Platform.TELEGRAM))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    runner._draining = True
+    release.set()
+    assert await task == 0
+    assert schedule == []
+    assert getattr(runner, "_resume_interruption_claims", None) in (None, {})
+
+
+@pytest.mark.asyncio
+async def test_startup_resume_admission_probe_reads_off_the_event_loop(tmp_path, monkeypatch, recording):
+    """The per-candidate holds_admission SessionDB probe runs in a worker, not on the owner loop."""
+    import threading
+    import gateway.session_authorities as authorities
+    runner, entry, _ledger = _resume_runner(tmp_path, monkeypatch)
+    seen = []
+    monkeypatch.setattr(authorities, "all_authorities", lambda _runner: [object()])
+    monkeypatch.setattr(authorities, "holds_admission",
+                        lambda authority, sid: seen.append(threading.current_thread() is threading.main_thread()) or True)
+    recording.clear()
+    assert await runner._schedule_resume_pending_sessions_async(candidates=[entry]) == 0
+    assert seen == [False]
+    assert recording.recorded() == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_restore_completions_offers_nothing_after_stop_begins(tmp_path, monkeypatch):
+    """The off-loop completion restore worker cannot be cancelled; a stop predicate keeps its offers out."""
+    import json
+    import sqlite3
+    import threading
+    from contextlib import closing
+    from persistence_assembly import profile_scope, store_location
+    from agent.subagents import background as ad
+    monkeypatch.setattr(ad, "_scope", lambda: profile_scope(home=tmp_path))
+    with ad._ledger() as store:
+        store.ready()
+    evt = {"type": "async_delegation", "delegation_id": "deleg_fresh",
+           "session_key": "agent:main:telegram:dm:chat", "status": "completed"}
+    now = datetime.now().timestamp()
+    with ad._DB_LOCK, closing(sqlite3.connect(store_location(ad._scope()))) as conn, conn:
+        conn.execute(
+            "INSERT INTO async_delegations (delegation_id, origin_session, origin_ui_session_id,"
+            " parent_session_id, state, dispatched_at, completed_at, delivery_state, event_json, updated_at)"
+            " VALUES (?, ?, '', ?, 'completed', ?, ?, 'pending', ?, ?)",
+            ("deleg_fresh", "agent:main:telegram:dm:chat", "parent-1", now, now, json.dumps(evt), now))
+    entered, release = threading.Event(), threading.Event()
+    real_ledger_exists = ad._ledger_exists
+    calls = []
+
+    def stalled_ledger_exists(home=None):
+        calls.append(True)
+        if len(calls) == 1:
+            entered.set()
+            release.wait(5)
+        return real_ledger_exists(home)
+
+    monkeypatch.setattr(ad, "_ledger_exists", stalled_ledger_exists)
+    q = queue.Queue()
+    stop = [False]
+    stopped = threading.Event()
+
+    def should_stop():
+        if stop[0]:
+            stopped.set()
+            return True
+        return False
+
+    task = asyncio.create_task(ad.restore_undelivered_completions_async(q, should_stop=should_stop))
+    await asyncio.to_thread(entered.wait, 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    stop[0] = True  # drain begins while the uncancellable worker is still running
+    release.set()
+    await asyncio.to_thread(stopped.wait, 5)
+    assert q.empty(), "a completion was offered after the stop began"

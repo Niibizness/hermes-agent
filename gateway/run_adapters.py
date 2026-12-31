@@ -230,8 +230,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                     shutdown_wait.cancel()
                 shutdown_wait.add_done_callback(consume_detached_task_result)
             if not task.done():
-                task.cancel()
-                task.add_done_callback(consume_detached_task_result)
+                from gateway.run_adapters_recovery import unwind_cancelled_connect
+                await unwind_cancelled_connect(task, self._adapter_disconnect_timeout_secs())
 
     def _extend_systemd_boot_for(self, platform) -> None:
         """Push systemd's Type=notify start deadline past the next secondary-profile step (#137995).
@@ -850,7 +850,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 or getattr(self, "_failed_platforms", {}).get(platform) is not info or info.get("paused")):
             if adapter is not None:
                 from gateway.run import _dispose_unused_adapter
-                await _dispose_unused_adapter(adapter)
+                await asyncio.shield(_dispose_unused_adapter(adapter))
             return False
         return True
 

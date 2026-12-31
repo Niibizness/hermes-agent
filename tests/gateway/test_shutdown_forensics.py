@@ -47,6 +47,50 @@ class TestSnapshotShutdownContext:
         assert "planned_stop_written_at=2026-12-31T05:00:00+00:00" in line
         assert "planned_stop_marker_target_pid=4242" in line
         assert "planned_stop_marker_restart=yes" in line
+        assert "planned_stop_marker_for_self=no" in line  # foreign target_pid
+        assert "planned_stop_marker_fresh=" in line
+
+    def test_planned_stop_marker_ttl_and_self_target_validation(self, tmp_path, monkeypatch):
+        from datetime import datetime, timedelta, UTC
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        marker = tmp_path / ".gateway-planned-stop.json"
+        now = datetime.now(UTC).isoformat()
+        old = (datetime.now(UTC) - timedelta(seconds=120)).isoformat()
+
+        # A fresh marker naming this PID is the only one counted as ours.
+        marker.write_text(
+            f'{{"target_pid": {os.getpid()}, "stopper_pid": 999, "written_at": "{now}"}}',
+            encoding="utf-8",
+        )
+        ctx = sf.snapshot_shutdown_context(None)
+        assert ctx["planned_stop_marker_fresh"] is True
+        assert ctx["planned_stop_marker_for_self"] is True
+        line = sf.format_context_for_log(ctx)
+        assert "planned_stop_marker_for_self=yes" in line
+        assert "planned_stop_marker_fresh=yes" in line
+
+        # A stale marker naming this PID is not fresh and not attributed as ours.
+        marker.write_text(
+            f'{{"target_pid": {os.getpid()}, "stopper_pid": 999, "written_at": "{old}"}}',
+            encoding="utf-8",
+        )
+        ctx = sf.snapshot_shutdown_context(None)
+        assert ctx["planned_stop_marker_fresh"] is False
+        assert ctx["planned_stop_marker_for_self"] is False
+        line = sf.format_context_for_log(ctx)
+        assert "planned_stop_marker_for_self=no" in line
+        assert "planned_stop_marker_fresh=no" in line
+
+        # A fresh marker naming another PID is foreign.
+        marker.write_text(
+            f'{{"target_pid": {os.getpid() + 1}, "stopper_pid": 999, "written_at": "{now}"}}',
+            encoding="utf-8",
+        )
+        ctx = sf.snapshot_shutdown_context(None)
+        assert ctx["planned_stop_marker_fresh"] is True
+        assert ctx["planned_stop_marker_for_self"] is False
+        line = sf.format_context_for_log(ctx)
+        assert "planned_stop_marker_for_self=no" in line
 
     @pytest.mark.parametrize("env, expected", [
         ({}, "under_systemd=no supervisor=none"),  # a macOS launchd orphan: ppid 1, nothing revives it

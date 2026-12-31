@@ -1657,29 +1657,77 @@ def append_text(existing: Optional[str], new: Optional[str]) -> str:
 
 
 # Shared event-loop lag signal: the gateway samples the loop every half second; a tick delayed
-# past the threshold stamps a stall that consumers (the Discord health probe) can grace over.
+# past the threshold starts a stall episode/state that consumers (the Discord health probe) can
+# use for a one-strike grace. A later stable sample clears the grace eligibility, and each episode
+# can be graced at most once, so an unrelated old lag cannot grace a dead socket and continuous lag
+# cannot suppress escalation indefinitely.
 LOOP_STALL_THRESHOLD_S = 2.0
 _loop_lag_lock = threading.Lock()
 _loop_lag_seconds = 0.0
 _loop_stall_at: Optional[float] = None
+_loop_stall_active = False
+_loop_stall_stable = False
+_loop_stall_episode = 0
+_loop_stall_samples = 0
+_loop_stall_probe_started = False
+_loop_stall_grace_episode = 0
+
+
+def _valid_lag(lag: float) -> Optional[float]:
+    try:
+        value = float(lag)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(lag, bool) or not math.isfinite(value):
+        return None
+    return max(0.0, value)
+
+
+def _record_locked(lag: float, *, stalled: bool, source: str = 'monitor') -> bool:
+    global _loop_lag_seconds, _loop_stall_at, _loop_stall_active, _loop_stall_stable
+    global _loop_stall_episode, _loop_stall_samples, _loop_stall_probe_started
+    _loop_lag_seconds = lag
+    if stalled:
+        if not _loop_stall_active or _loop_stall_episode == 0:
+            _loop_stall_episode += 1
+            _loop_stall_at = time.monotonic()
+            _loop_stall_samples = 1
+            _loop_stall_probe_started = source == 'probe'
+        elif source == 'probe':
+            _loop_stall_samples += 1
+            _loop_stall_probe_started = False
+        elif _loop_stall_probe_started and _loop_stall_samples == 1:
+            # The probe's own late-wake observation and the monitor's first sample describe the same
+            # stall; do not count them as two (continuous-lag) samples.
+            _loop_stall_probe_started = False
+        else:
+            _loop_stall_samples += 1
+        # A continuous stall stays in the same episode: its timestamp is not refreshed and it does
+        # not get a fresh one-shot grace on every sample.
+        _loop_stall_active = True
+        _loop_stall_stable = False
+        return True
+    if _loop_stall_active or _loop_stall_episode:
+        _loop_stall_active = False
+        _loop_stall_stable = True
+    return False
 
 
 def record_loop_lag(lag: float) -> bool:
     """Record a measured event-loop tick delay; True when it counts as a stall."""
-    global _loop_lag_seconds, _loop_stall_at
-    try:
-        value = float(lag)
-    except (TypeError, ValueError):
+    value = _valid_lag(lag)
+    if value is None:
         return False
-    if isinstance(lag, bool) or not math.isfinite(value):
-        return False
-    lag = max(0.0, value)
     with _loop_lag_lock:
-        _loop_lag_seconds = lag
-        if lag >= LOOP_STALL_THRESHOLD_S:
-            _loop_stall_at = time.monotonic()
-            return True
-    return False
+        return _record_locked(value, stalled=value >= LOOP_STALL_THRESHOLD_S)
+
+
+def record_loop_stall() -> bool:
+    """Record an observed stall from a consumer that woke late itself (closes the monitor-ordering
+    hole: the probe may run before the lag monitor's sample)."""
+    with _loop_lag_lock:
+        value = max(_loop_lag_seconds, LOOP_STALL_THRESHOLD_S)
+        return _record_locked(value, stalled=True, source='probe')
 
 
 def loop_lag_seconds() -> float:
@@ -1700,9 +1748,43 @@ def recent_stall_within(seconds: float) -> bool:
         return _loop_stall_at is not None and time.monotonic() - _loop_stall_at <= window
 
 
+def begin_loop_stall_grace(seconds: float) -> bool:
+    """One-shot grace for a suspicious terminal sample after a loop stall.
+
+    True only while a recent stall episode has not yet been confirmed stable by a later loop sample,
+    the grace window has not elapsed, and no earlier sample already consumed this episode's grace.
+    """
+    try:
+        window = float(seconds)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(window) or window <= 0:
+        return False
+    global _loop_stall_grace_episode
+    now = time.monotonic()
+    with _loop_lag_lock:
+        if _loop_stall_episode == 0 or _loop_stall_at is None:
+            return False
+        if not _loop_stall_active and _loop_stall_stable:
+            return False  # the loop was observed stable after the stall: confirmation sample
+        if now - _loop_stall_at > window:
+            return False  # stale stall, not the sample the grace is for
+        if _loop_stall_samples >= 2 and _loop_stall_grace_episode == _loop_stall_episode:
+            return False  # continuous lag: the one-shot grace for this episode is spent
+        _loop_stall_grace_episode = _loop_stall_episode
+        return True
+
+
 def reset_loop_lag() -> None:
-    """Clear the recorded lag/stall state (process start, tests)."""
-    global _loop_lag_seconds, _loop_stall_at
+    """Clear the recorded lag/stall state (process start/stop, in-process restarts, tests)."""
+    global _loop_lag_seconds, _loop_stall_at, _loop_stall_active, _loop_stall_stable
+    global _loop_stall_episode, _loop_stall_samples, _loop_stall_probe_started, _loop_stall_grace_episode
     with _loop_lag_lock:
         _loop_lag_seconds = 0.0
         _loop_stall_at = None
+        _loop_stall_active = False
+        _loop_stall_stable = False
+        _loop_stall_episode = 0
+        _loop_stall_samples = 0
+        _loop_stall_probe_started = False
+        _loop_stall_grace_episode = 0

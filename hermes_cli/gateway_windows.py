@@ -1835,15 +1835,8 @@ def _drain_gateway_pid(pid: int, drain_timeout: float, *, restart: bool = False)
 
 
 def _windows_stop_drain_timeout() -> float:
-    """Bounded stop grace covering the gateway's cron drain budget, not a 30s cap."""
-    try:
-        from gateway.restart import resolve_stop_drain_wait_budget
-        from hermes_cli.gateway import _get_cron_drain_timeout, _get_restart_drain_timeout
-        restart, cron = _get_restart_drain_timeout(), _get_cron_drain_timeout()
-    except Exception:
-        from gateway.restart import resolve_stop_drain_wait_budget
-        restart, cron = 0.0, 30.0
-    return resolve_stop_drain_wait_budget(restart, cron)
+    from hermes_cli.gateway_windows_stop import windows_stop_drain_timeout
+    return windows_stop_drain_timeout()
 
 
 def _gateway_pid_identities(pids: list[int]) -> dict[int, int | None]:
@@ -1916,6 +1909,8 @@ def stop(*, restart: bool = False) -> None:
     # Fingerprint before the drain: the kill below must refuse a PID recycled during the wait.
     identities = _gateway_pid_identities(stop_pids)
     drained = pid is not None and _drain_gateway_pid(pid, _windows_stop_drain_timeout(), restart=restart)
+    if pid is not None and not drained:
+        logger.warning("Gateway PID %s did not exit within the stop drain deadline; force-terminating", pid)
 
     stopped_any = drained
     if is_task_registered():

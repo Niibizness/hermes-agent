@@ -44,26 +44,50 @@ def _reader(authority, actor, sid):
             or getattr(authority, '_native_legacy_transports', {}).get(actor.transport_id) == actor)
 
 
-def mount_history(authority, actor, sid):
-    """Mount *sid* read-only for its owner; False when another loader owns it or the actor may not."""
+def prepare_history_mount(authority, actor, sid):
+    """Worker-safe read-only plan for :func:`mount_history`: ``(eligible, binding)`` where *binding*
+    is the history import-binding text ``require_history_access`` should see on the loop."""
     from gateway.session_persistence import authority_persistence
     from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
     from persistence_assembly import store_owner_name
     store = authority_persistence(authority)
     row = store.sessions.get(sid)
+    if row is None:
+        return False, None
+    binding = store.bindings.history_binding(sid)
+    def reader():
+        if binding is not None:
+            from session_rules.legacy_local import binding_names
+            from gateway.session_persistence import owner_rule
+            return binding_names(binding, actor.subject, owner_rule())
+        return ('session:operator' in actor.capabilities
+                or getattr(authority, '_native_legacy_transports', {}).get(actor.transport_id) == actor)
     if (row.source in LEGACY_LOCAL_SOURCES | {'local'}
             or row.profile_name not in (None, '', store_owner_name(store.scope.profile_dir) or 'default')
-            or not _reader(authority, actor, sid)):
-        return False
+            or not reader()):
+        return False, binding
     try:
         if store.bindings.api_binding(sid) is not None:
-            return False  # restore_api_session's
+            return False, binding  # restore_api_session's
     except ValueError:
-        return False  # a stored binding that does not decode is still restore_api_session's
-    authority._require_admission_open()
+        return False, binding  # a stored binding that does not decode is still restore_api_session's
+    return True, binding
+
+
+def publish_history_mount(authority, sid, eligible):
+    """Publish a prepared history mount on the owner loop; False keeps the API restore's turn."""
+    if not eligible:
+        return False
     from gateway.session_authority import LiveSession
+    authority._require_admission_open()
     authority.sessions.setdefault(sid, LiveSession(None, _ROUTE_PREFIX + sid))
     return True
+
+
+def mount_history(authority, actor, sid):
+    """Mount *sid* read-only for its owner; False when another loader owns it or the actor may not."""
+    eligible, _binding = prepare_history_mount(authority, actor, sid)
+    return publish_history_mount(authority, sid, eligible)
 
 
 def is_history_mount(live):

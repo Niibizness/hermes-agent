@@ -548,7 +548,7 @@ class GatewayAuthorizationMixin:
                 if (src := self._restored_source(e)) is None or self._authorization_home_for_source(src) not in failed_homes
             ] if failed_homes else candidates
             if runnable:
-                self._schedule_resume_pending_sessions(candidates=runnable, started=tasks)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                await self._schedule_resume_pending_sessions_async(candidates=runnable, started=tasks)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         await asyncio.gather(*tasks, return_exceptions=True)
 
     def _authorization_home_for_source(self, source: SessionSource):

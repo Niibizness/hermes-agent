@@ -380,12 +380,21 @@ def resolve_stop_drain_wait_budget(
     restart_drain_timeout: float, cron_drain_timeout: float = DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT,
     *, cap_s: float = 120.0,
 ) -> float:
-    """Seconds a CLI stop waits for a draining gateway: chat budget at least 30s, or the cron drain
-    budget plus cleanup reserve and supervisor headroom, capped so a wedged process still ends."""
-    budget = max(30.0, _seconds(restart_drain_timeout))
-    if (cron := _seconds(cron_drain_timeout)) > 0.0:
-        budget = max(budget, cron + CRON_DRAIN_CLEANUP_RESERVE_S + SYSTEMD_STOP_HEADROOM_S)
-    return max(1.0, min(budget, _seconds(cap_s, 120.0)))
+    """Seconds a CLI stop waits for a draining gateway: the chat drain budget (at least 30s) or the
+    configured cron drain, whichever is longer, plus the stop-path cleanup/unwind/adapter reserve and
+    supervisor headroom whenever a non-default drain is configured. Capped at ``cap_s`` (120s default)
+    so a wedged process still ends; a configured drain longer than the cap (e.g. cron_drain_timeout
+    > 80s) can outlive this wait — ``_windows_stop_drain_timeout`` warns when the cap truncates it."""
+    restart = _seconds(restart_drain_timeout)
+    cron = _seconds(cron_drain_timeout)
+    base = max(30.0, restart)
+    if cron > 0.0:
+        base = max(base, cron)
+    # A configured chat drain above the 30s floor (with cron disabled) still needs the cleanup/
+    # unwind/adapter margin after the chat drain, as the cron budget path always did.
+    if restart > 30.0 or cron > 0.0:
+        base += CRON_DRAIN_CLEANUP_RESERVE_S + SYSTEMD_STOP_HEADROOM_S
+    return max(1.0, min(base, _seconds(cap_s, 120.0)))
 
 
 def resolve_restart_exit_wait_budget(

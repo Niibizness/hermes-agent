@@ -492,6 +492,129 @@ def test_loop_lag_stall_signal_only_marks_real_stalls():
         helpers.reset_loop_lag()
 
 
+def test_stable_loop_sample_cancels_loop_stall_grace():
+    """A stall followed by a stable sample is already confirmed: no grace for a later closed socket."""
+    from gateway.platforms import helpers
+
+    helpers.reset_loop_lag()
+    try:
+        helpers.record_loop_lag(5.0)
+        assert helpers.begin_loop_stall_grace(15.0) is True  # same episode, first terminal strike
+        helpers.record_loop_lag(0.05)  # later stable-loop confirmation sample
+        assert helpers.begin_loop_stall_grace(15.0) is False
+        # A fresh stall episode can be graced again once.
+        helpers.record_loop_lag(4.0)
+        assert helpers.begin_loop_stall_grace(15.0) is True
+    finally:
+        helpers.reset_loop_lag()
+
+
+def test_continuous_loop_lag_does_not_suppress_forever():
+    """Repeated stalled samples spend the one-shot grace; escalation is not suppressed indefinitely."""
+    from gateway.platforms import helpers
+
+    helpers.reset_loop_lag()
+    try:
+        helpers.record_loop_lag(5.0)
+        helpers.record_loop_lag(5.0)  # continuous lag: same episode, still stalled
+        helpers.record_loop_lag(4.5)
+        assert helpers.begin_loop_stall_grace(15.0) is True
+        assert helpers.begin_loop_stall_grace(15.0) is False
+    finally:
+        helpers.reset_loop_lag()
+
+
+def test_probe_late_wake_preceding_lag_monitor_is_the_same_stall():
+    """Probe's own late wake records the stall before the monitor's sample; the monitor's next
+    sample describes the same stall, not a second continuous-lag sample."""
+    from gateway.platforms import helpers
+
+    helpers.reset_loop_lag()
+    try:
+        helpers.record_loop_stall()  # probe woke late; monitor has not sampled yet
+        assert helpers.begin_loop_stall_grace(15.0) is True
+        helpers.record_loop_lag(5.0)  # monitor's sample for that same stall
+        assert helpers.begin_loop_stall_grace(15.0) is True  # still one episode/sample
+        helpers.record_loop_lag(0.01)  # stable confirmation sample
+        assert helpers.begin_loop_stall_grace(15.0) is False
+    finally:
+        helpers.reset_loop_lag()
+
+
+@pytest.mark.asyncio
+async def test_liveness_probe_records_its_own_late_wake_when_monitor_has_not_sampled(monkeypatch):
+    """Timer ordering: the probe sampling before the lag monitor must still apply the one-stall grace."""
+    from gateway.platforms import helpers
+
+    adapter = _make_adapter(monkeypatch, interval=0.02, threshold=1)
+    adapter._liveness_loop_stall_grace_seconds = 60.0
+    handler = AsyncMock()
+    adapter.set_fatal_error_handler(handler)
+    calls = 0
+    real_sleep = discord_platform._sleep_until_liveness_tick
+
+    def _probe(client):
+        nonlocal calls
+        calls += 1
+        return False, "socket_closed"
+
+    async def delayed_first_tick(loop, expected):
+        nonlocal calls
+        if calls == 0:
+            await asyncio.sleep(0.09)  # health: allow HX013 -- simulates the late wake that is under test
+        else:
+            # Simulate the loop ticking stably before the next probe sample.
+            helpers.record_loop_lag(0.001)
+            await real_sleep(loop, expected)
+
+    monkeypatch.setattr(adapter, "_read_websocket_health", _probe)
+    monkeypatch.setattr(discord_platform, "LOOP_STALL_THRESHOLD_S", 0.05)
+    monkeypatch.setattr(discord_platform, "_sleep_until_liveness_tick", delayed_first_tick)
+    bot = _LiveBot(intents=SimpleNamespace(
+        message_content=False, dm_messages=False, guild_messages=False, members=False, voice_states=False))
+    bot.fetch_user = AsyncMock()
+    adapter._client = bot
+    adapter._running = True
+    helpers.reset_loop_lag()
+    try:
+        adapter._start_liveness_probe()
+        await _wait_until(lambda: calls >= 1, "probe never took a sample")
+        await _wait_until(lambda: handler.called, "confirmed socket_closed never escalated")
+        assert calls == 2, "the first closed sample after the probe-observed stall was not graced"
+    finally:
+        helpers.reset_loop_lag()
+        adapter._running = False
+        await adapter._cancel_liveness_task()
+
+
+@pytest.mark.asyncio
+async def test_in_process_restart_resets_loop_lag_state(monkeypatch):
+    """start/stop of the liveness guards clears a previous run's stall state."""
+    from types import SimpleNamespace
+    from gateway.platforms import helpers
+
+    helpers.reset_loop_lag()
+    helpers.record_loop_lag(5.0)
+    assert helpers.recent_stall_within(15) is True
+    from gateway.run_startup_liveness import start_loop_liveness_guards
+    from gateway.run_startup import GatewayStartupMixin
+    monkeypatch.setattr("gateway.run._load_gateway_config", lambda: {})
+    owner = SimpleNamespace(config=SimpleNamespace(loop_watchdog=False))
+    try:
+        start_loop_liveness_guards(owner, asyncio.get_running_loop())
+        assert helpers.recent_stall_within(15) is False
+        helpers.record_loop_lag(5.0)
+        GatewayStartupMixin._stop_loop_liveness_guards(owner)
+        assert helpers.recent_stall_within(15) is False
+    finally:
+        helpers.reset_loop_lag()
+        task = getattr(owner, "_loop_lag_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+
 @pytest.mark.asyncio
 async def test_socket_closed_right_after_loop_lag_waits_for_confirmation(monkeypatch, caplog):
     """A socket_closed sample right after loop lag is graced, not fatal on strike one (#118487)."""

@@ -110,28 +110,43 @@ def _mount_plan(authority, sid):
     return None if entry is None else (route, entry, routed)
 
 
-def restore_routed_session(authority, sid):
-    """Publish *sid* as its lane would after a restart; None when this row is not one a route or a
-    messaging-platform row can stand for."""
-    from gateway.session_authority import LiveSession
-    from gateway.session_contract import SessionRef
+def prepare_routed_session(authority, sid):
+    """Worker-safe read-only plan for :func:`restore_routed_session`: ``(route, entry, routed, detach)``
+    or None. Reads the store only; never publishes into the live authority."""
     plan = _mount_plan(authority, sid)
     if plan is None:
         return None
     route, entry, routed = plan
+    detach_needed = routed is None and _names_another_conversation(authority, sid, route)
+    return route, entry, routed, detach_needed
+
+
+def publish_routed_session(authority, sid, plan):
+    """Publish *plan* on the owner loop (authority.sessions, detach, detached resumes)."""
+    from gateway.session_authority import LiveSession
+    from gateway.session_contract import SessionRef
+    if plan is None:
+        return None
+    route, entry, _routed, detach_needed = plan
     authority._require_admission_open()
     # Re-pin the persisted receiving bot so delivery after a restart goes through it or nowhere,
     # never the default bot by heuristic (gateway/AGENTS.md § Identity survives the process).
     source = authority.runner._restored_source(entry)
     if sid not in authority.sessions:
         live = authority.sessions[sid] = LiveSession(source, route)
-        if routed is None and _names_another_conversation(authority, sid, route):
+        if detach_needed:
             from gateway.session_detached import detach
             detach(authority, live, sid)  # the lane moved past it: its turns stay off the chat
     if sid in getattr(authority, 'detached_resume_slots', ()):
         from gateway.run_runtime import _start_detached_resumes
         _start_detached_resumes(authority.runner, authority)
     return SessionRef(authority.profile_id, sid)
+
+
+def restore_routed_session(authority, sid):
+    """Publish *sid* as its lane would after a restart; None when this row is not one a route or a
+    messaging-platform row can stand for."""
+    return publish_routed_session(authority, sid, prepare_routed_session(authority, sid))
 
 
 def mountable(authority, sid):

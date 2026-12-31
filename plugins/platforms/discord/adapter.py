@@ -303,9 +303,9 @@ from gateway.config import Platform, PlatformConfig, discord_channel_id_from_lin
 from gateway.approval_actor import clarify_refusal, refusal_text, slash_confirm_refusal
 
 from gateway.platforms.helpers import (
-    MessageDeduplicator, ThreadParticipationTracker, cancel_task, convert_table_to_bullets, inline_document_text,
-    is_discord_channel_obfuscated, numbered_clarify_choices, recent_stall_within, skipped_attachment_notice,
-    tag_safe_display_name)
+    LOOP_STALL_THRESHOLD_S, MessageDeduplicator, ThreadParticipationTracker, begin_loop_stall_grace, cancel_task,
+    convert_table_to_bullets, inline_document_text, is_discord_channel_obfuscated, numbered_clarify_choices,
+    record_loop_stall, skipped_attachment_notice, tag_safe_display_name)
 from gateway.session import neutralize_untrusted_inline_text
 from utils import atomic_json_write, env_float
 from gateway.platforms.base import (
@@ -664,6 +664,10 @@ from plugins.platforms.discord.adapter_voice_info import DiscordVoiceInfoMixin
 from plugins.platforms.discord.voice.grok_voice import DiscordVoiceCallTransport
 from plugins.platforms.discord.adapter_reactions import DiscordReactionsMixin
 from plugins.platforms.discord.adapter_vault_code import DiscordVaultCodeMixin, build_vault_code_view
+
+
+async def _sleep_until_liveness_tick(loop, expected):
+    await asyncio.sleep(max(0.0, expected - loop.time()))
 
 
 class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
@@ -1449,11 +1453,17 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         threshold = self._liveness_failure_threshold
         failures = 0
         loop_stall_graced = False
+        loop = asyncio.get_running_loop()
         while self._running:
+            expected = loop.time() + interval
             try:
-                await asyncio.sleep(interval)
+                await _sleep_until_liveness_tick(loop, expected)
             except asyncio.CancelledError:
                 return
+            # The probe may wake before the lag monitor samples the same stall; its own late wake is
+            # then the stall evidence, so the grace below applies regardless of task ordering.
+            if loop.time() - expected >= LOOP_STALL_THRESHOLD_S:
+                record_loop_stall()
             client = self._client
             if not self._running or client is None or self._disconnecting:
                 # The probe must never disappear silently (#118487): an exit here leaves the
@@ -1489,12 +1499,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             # A closed transport is a confirmed death, not a suspicion: escalate on the
             # first strike; soft signals keep the threshold (#118487).
             terminal = reason in self._TERMINAL_HEALTH_REASONS
-            if terminal and recent_stall_within(self._liveness_loop_stall_grace_seconds):
+            if terminal and begin_loop_stall_grace(self._liveness_loop_stall_grace_seconds):
                 if not loop_stall_graced:
                     loop_stall_graced = True
                     logger.warning(
                         "[%s] Discord Gateway WebSocket %s follows event-loop lag — loop_stall_grace, "
-                        "waiting for a confirmation sample", self.name, reason,
+                        "waiting for a stable-loop confirmation sample", self.name, reason,
                     )
                 continue
             if failures < threshold and not terminal:

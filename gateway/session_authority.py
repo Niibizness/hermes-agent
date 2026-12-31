@@ -296,17 +296,16 @@ class SessionAuthority:
         self._inventory_cache = collections.OrderedDict()
         self._inventory_inflight = {}
 
-    def authorize(self, actor, ref, capability):
+    def authorize(self, actor, ref, capability, *, allow_cold_restore=True):
         """Every handler calls this first, so a later ``self.sessions[ref.session_id]`` is
         safe: a deleted/evicted live entry surfaces here as ``not_found``, not as a KeyError
-        deeper in the handler."""
-        from gateway.session_authorities import require_serving
-        require_serving(self)
-        if actor.profile_id != self.profile_id or ref.profile_id != self.profile_id:
-            raise AuthorityRefusal('profile_mismatch')
-        if capability not in actor.capabilities:
-            raise AuthorityRefusal('permission_denied')
+        deeper in the handler. ``allow_cold_restore=False``: the caller already prepared/applied
+        the cold restore off the loop; a still-missing session refuses ``not_found``."""
+        from gateway.session_authorize_checks import check_authorize_actor
+        check_authorize_actor(self, actor, ref, capability)
         if ref.session_id not in self.sessions:
+            if not allow_cold_restore:
+                raise AuthorityRefusal('not_found')
             store = authority_persistence(self)
             row = store.sessions.get(ref.session_id)
             if row is None:

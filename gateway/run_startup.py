@@ -603,12 +603,15 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
             logger.warning("Skipping auto-resume for %s: authorization check failed: %s", session_key, exc)
         return False
 
-    def _schedule_resume_pending_sessions(self, platform=None, *, candidates=None, started=None) -> int:
+    def _schedule_resume_pending_sessions(self, platform=None, *, candidates=None, started=None, admitted=None) -> int:
         """Auto-continue fresh restart-interrupted sessions: synthesize an empty-text turn (the
         ``_is_resume_pending`` injection path owns the wording). Sessions whose adapter is offline stay
         ``resume_pending`` for the reconnect watcher, which re-calls this scoped to that ``platform``;
         sessions with a running agent are skipped so none is resumed twice. *candidates* / *started*: the
         deferred pass over an already-selected list, collecting the resume tasks it starts."""
+        from gateway.run_common import startup_should_abort
+        if startup_should_abort(self):
+            return 0  # stop/drain began while startup enumeration was off-loop: schedule nothing
         if candidates is None and (candidates := self._resume_pending_candidates(platform)) is None:
             return 0
         from gateway.run import _AGENT_PENDING_SENTINEL, _auto_continue_freshness_window
@@ -620,7 +623,9 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         ready = [
             (e, r) for e in candidates
             if claims.get(e.session_key) != resume_interruption_token(e)
-            and (r := resumable(self, e, window, recheck=started is not None))
+            and (r := resumable(
+                self, e, window, recheck=started is not None,
+                admitted=None if admitted is None else admitted.get(e.session_id, False)))
         ]
         # Cold/reloading owner allowlists of resumable entries: those wait off the loop, the rest go now (#152902).
         if started is None and (homes := self._unready_authorization_homes(r[0] for _, r in ready)):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
@@ -662,15 +667,23 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         return scheduled
 
     async def _schedule_resume_pending_sessions_async(self, platform=None, *, candidates=None, started=None) -> int:
-        """``_schedule_resume_pending_sessions`` with candidate enumeration off the event loop: the
-        ledger probe and store load are synchronous SessionDB reads, so they run in a worker thread,
-        then the synchronous claim pass schedules the same way."""
-        if candidates is None:
-            candidates = await self._resume_pending_candidates_async(platform)
-            if candidates is None:
-                return 0
+        """Enumeration + per-candidate SessionDB admission probes in workers; claims on the loop."""
+        from gateway.run_common import startup_should_abort
+        if startup_should_abort(self):
+            return 0
+        if candidates is None and (candidates := await self._resume_pending_candidates_async(platform)) is None:
+            return 0
+        if startup_should_abort(self):
+            return 0
+        if not candidates:
+            return self._schedule_resume_pending_sessions(platform=platform, candidates=candidates, started=started)
+        from gateway.run_restored_delivery import admitted_sessions
+        from gateway.session_authorities import all_authorities
+        admitted = await asyncio.to_thread(admitted_sessions, all_authorities(self), [e.session_id for e in candidates])
+        if startup_should_abort(self):
+            return 0
         return self._schedule_resume_pending_sessions(
-            platform=platform, candidates=candidates, started=started)
+            platform=platform, candidates=candidates, started=started, admitted=admitted)
 
     def _startup_should_abort(self) -> bool:
         from gateway.run_common import startup_should_abort
@@ -715,6 +728,8 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
             if guard is not None:
                 with _log_suppressed(logging.DEBUG, "Failed to %s", what, exc_info=True):
                     getattr(guard, method)()
+        from gateway.platforms.helpers import reset_loop_lag
+        reset_loop_lag()
 
     async def _consume_clean_shutdown_marker(self, marker_path) -> int:
         """Discard orphan turn markers before consuming a clean-exit receipt. Raises (fail closed):
@@ -1205,7 +1220,10 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         # process never delivered. Explicit here, never at tools import (clients).
         with _log_suppressed(logging.WARNING, "Could not restore async delegation completions: %s"):
             from agent.subagents.background import restore_undelivered_completions_async
-            await restore_undelivered_completions_async(process_registry.completion_queue)
+            await restore_undelivered_completions_async(
+                process_registry.completion_queue, should_stop=self._startup_should_abort)
+        if self._startup_should_abort():
+            return  # stop began during the off-loaded completion recovery; do not continue boot work
         # Recover the turns the last process left marked (in flight, or reply not yet ledgered).
         # SKIP after a clean exit — the previous process already drained.
         _clean_marker = _hermes_home / ".clean_shutdown"
@@ -1708,6 +1726,8 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         if self._start_check_access_policy():
             return True
         await self._start_recover_previous_run()
+        if self._startup_should_abort():
+            return True
         # Serialize startup restore against inbound: adapters receive as soon as they connect, so inbound
         # queues until every synthetic resume turn has finished.
         self._startup_restore_in_progress = True

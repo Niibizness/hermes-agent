@@ -407,7 +407,11 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, 
     return recoveries, promised_ids
 
 
-def restore_undelivered_completions(target_queue) -> int:
+_RESTORE_STOP_CHECK: contextvars.ContextVar = contextvars.ContextVar(
+    'delegation_restore_stop_check', default=None)
+
+
+def restore_undelivered_completions(target_queue, *, should_stop=None) -> int:
     """Enqueue durable pending completions as fresh turns after process start.
 
     Past the replay window, leave a live claim to its consumer and drop other pending events.
@@ -418,35 +422,57 @@ def restore_undelivered_completions(target_queue) -> int:
     legacy single-session behavior) must leave them queued for a consumer that can positively prove
     ownership, otherwise a brand-new session adopts a dead session's delegation results seconds after boot
     (#64484).
+
+    ``should_stop``: optional predicate checked before each offer (and before the recovery write) so a
+    startup stop/drain that begins while this runs in a worker does not offer post-drain completions.
     """
     from agent.runtime_session_store import is_worker_process
+    if should_stop is None:
+        should_stop = _RESTORE_STOP_CHECK.get()
+    if should_stop is not None and should_stop():
+        return 0
     if is_worker_process():
         # The ordinary owner restores delivery-only results; a compute import
         # must neither reap that owner's ledger nor steal its delivery queue.
         return 0
     if not _ledger_exists():
         return 0  # nothing to replay; a replay must not create (or migrate) the ledger (#123265)
+    if should_stop is not None and should_stop():
+        return 0
     recover_abandoned_delegations()
+    if should_stop is not None and should_stop():
+        return 0
     with _ledger_reader() as reader:
         if not reader.coordination.has_replayable_completions():
             return 0
     with _DB_LOCK, _ledger() as store:
-        return _offer_pending(store.coordination.take_replayable_completions(), target_queue, startup=True)
+        return _offer_pending(store.coordination.take_replayable_completions(), target_queue, startup=True,
+                              should_stop=should_stop)
 
 
-async def restore_undelivered_completions_async(target_queue) -> int:
+async def restore_undelivered_completions_async(target_queue, *, should_stop=None) -> int:
     """``restore_undelivered_completions`` for the event loop: its ledger reads and recovery write are
-    synchronous SessionDB storage calls, so they run on a worker thread instead of parking the loop."""
-    return await asyncio.to_thread(restore_undelivered_completions, target_queue)
+    synchronous SessionDB storage calls, so they run on a worker thread instead of parking the loop.
+    The worker cannot be cancelled, so *should_stop* is carried in the copied context and checked
+    before offers once a drain begins."""
+    if should_stop is None:
+        return await asyncio.to_thread(restore_undelivered_completions, target_queue)
+    token = _RESTORE_STOP_CHECK.set(should_stop)
+    try:
+        return await asyncio.to_thread(restore_undelivered_completions, target_queue)
+    finally:
+        _RESTORE_STOP_CHECK.reset(token)
 
 
-def _offer_pending(completions, target_queue, *, startup: bool = False) -> int:
+def _offer_pending(completions, target_queue, *, startup: bool = False, should_stop=None) -> int:
     """Put each pending completion's event on ``target_queue`` stamped ``restored``.
 
     Records the offer so the orphan sweep skips the row until the copy is handed back (``return_completion_offer``).
     """
     home, restored = hermes_home_key(get_hermes_home()), 0
     for completion in completions:
+        if should_stop is not None and should_stop():
+            break
         delegation_id = completion.delegation_id
         with _orphan_lock:
             if (home, delegation_id) in _offered:

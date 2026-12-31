@@ -113,18 +113,30 @@ async def resume_pending_candidates_async(runner: Any, platform: Optional[Platfo
     return _record_restart_loop_boot(runner, candidates)
 
 
-def resumable(runner: Any, entry: Any, window: float, *, recheck: bool = False) -> Optional[tuple]:
+def admitted_sessions(authorities: list, session_ids) -> dict[str, bool]:
+    """Worker: ``{session_id: holds_admission}`` for *session_ids* across *authorities* (SessionDB
+    probes, so callers run this off the owner event loop)."""
+    from gateway.session_authorities import holds_admission
+    return {sid: any(holds_admission(authority, sid) for authority in authorities)
+            for sid in dict.fromkeys(session_ids)}
+
+
+def resumable(runner: Any, entry: Any, window: float, *, recheck: bool = False,
+              admitted: Optional[bool] = None) -> Optional[tuple]:
     """``(source, adapter)`` when *entry* may be auto-resumed now, else ``None``. *recheck*: a deferred
-    pass re-reads the live entry first, since a turn may have answered (or a /new replaced) it meanwhile."""
+    pass re-reads the live entry first, since a turn may have answered (or a /new replaced) it meanwhile.
+    *admitted*: precomputed ``holds_admission`` probe result for async callers that ran it in a worker."""
     from gateway.run import _is_fresh_gateway_interruption
-    from gateway.session_authorities import all_authorities, holds_admission
     if recheck:
         live = runner.session_store.lookup_by_session_key(entry.session_key)
         if live is None or live.session_id != entry.session_id or not live.resume_pending or live.suspended:
             return None
     # Canonical admissions own restart decisions, including unknown pauses: legacy synthetic resume must
     # not race their restored FIFO.
-    if any(holds_admission(authority, entry.session_id) for authority in all_authorities(runner)):
+    if admitted is None:
+        from gateway.session_authorities import all_authorities, holds_admission
+        admitted = any(holds_admission(authority, entry.session_id) for authority in all_authorities(runner))
+    if admitted:
         return None
     # Epoch math: the marker was stamped naive-local by the previous process, possibly on the other side
     # of a DST change; wall-clock subtraction is off by the shift.
