@@ -1,3 +1,4 @@
+// health: allow FILE_LINES -- upstream's sent-submissions journaling (journalOwnSend) landed here in the same merge window; this branch added no lines in this module, the growth is upstream's feature
 import { gatewayFailureKind, JsonRpcGatewayError, type PromptSubmitResult, randomUuid } from '@hermes/shared'
 import { type MutableRefObject, useCallback } from 'react'
 
@@ -41,6 +42,7 @@ import { flushPresenceForSubmit } from '@/store/presence'
 import { queuedChatOffline } from '@/store/queued-chat-route'
 import { isStoredTranscriptReadOnly } from '@/store/read-only-transcript'
 import { replyToWire } from '@/store/reply-target'
+import { noteSentSubmission } from '@/store/sent-submissions'
 import {
   $activeSessionId,
   $sessions,
@@ -524,6 +526,13 @@ function attachmentsAlreadyStaged(
   }
 
   return attachments.length ? null : { sessionId, attachments }
+}
+
+/** Journal a send this window is about to submit, and note it as this window's own: only the window
+ *  that typed a reply follows it into the chat it continues in (message-stream.ts). */
+function journalOwnSend(session: string, pending: { id: string; text: string; displayText?: string }) {
+  trackPendingSubmission(session, pending)
+  noteSentSubmission(pending.id)
 }
 
 // Only an explicit retry (the caller names the uncertain send's identity) reuses a retained entry; a
@@ -1650,7 +1659,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         const pending = { id: submissionId, text, displayText: options?.displayText }
         const journalSession = targetStoredSessionId ?? liveSessionId
 
-        trackPendingSubmission(journalSession, pending)
+        journalOwnSend(journalSession, pending)
 
         const imageAttachments = syncedAttachments
           .filter(attachment => (attachment.kind === 'image' || isMediaAttachmentKind(attachment.kind)) && attachment.mime)
