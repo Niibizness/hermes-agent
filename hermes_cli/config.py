@@ -2837,13 +2837,14 @@ def _print_unknown_key_notice(key: str, suggestion: Optional[str]) -> None:
 
 def _dropped_shadow_notes(user_config: dict, key: str, legacy_key, drop_legacy_disabled) -> list[str]:
     """Drop what would shadow the key ``config set`` just wrote, one note per drop: a legacy
-    gateway-platforms duplicate, and a legacy MCP ``disabled`` that would keep the server off."""
+    gateway-platforms duplicate, a legacy MCP ``disabled``, a tool's legacy ``use_gateway: true``."""
     notes = []
     if legacy_key and _unset_nested(user_config, legacy_key):
         notes.append(f"  (removed the shadowed {legacy_key} duplicate)")
     if drop_legacy_disabled(_locate_nested(user_config, _split_key_path(key))):
         notes.append("  (removed the legacy `disabled` key, which would keep the server off)")
-    return notes
+    from tools.tool_backend_helpers import drop_gateway_flag_for_set
+    return notes + drop_gateway_flag_for_set(user_config, _split_key_path(key))
 
 
 def set_config_value(key: str, value: str, force: bool = False):
@@ -2888,8 +2889,7 @@ def set_config_value(key: str, value: str, force: bool = False):
         return
 
     # An explicit set replaces the canonical value. Only YAML loading treats aliases as fallbacks.
-    api_base_alias = key.strip().lower() in ("model.api_base", "api_base")
-    if api_base_alias:
+    if api_base_alias := key.strip().lower() in ("model.api_base", "api_base"):
         key = "model.base_url"
         _exit_if_key_managed(key, "set")
         print("  (note: 'api_base' is an alias — saved as model.base_url)")
