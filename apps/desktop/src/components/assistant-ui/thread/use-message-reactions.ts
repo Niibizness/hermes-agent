@@ -152,6 +152,8 @@ export function useMessageReactions(
     return custom.rowId
   })
 
+  const reactionRowId = useAuiState(s => (s.message.metadata?.custom as { reactionRowId?: number })?.reactionRowId)
+
   const enabled = useStore($reactionsEnabled)
   const localAll = useStore($localReactions)
   const agentAll = useStore($agentReactions)
@@ -161,8 +163,8 @@ export function useMessageReactions(
   return {
     enabled,
     react: useCallback(
-      (emoji: null | string) => void commitReaction(messageId, role, rowId, reactions, emoji, target),
-      [messageId, reactions, role, rowId, target]
+      (emoji: null | string) => void commitReaction(messageId, role, reactionRowId ?? rowId, reactions, emoji, target),
+      [messageId, reactionRowId, reactions, role, rowId, target]
     ),
     reactions: mergeReactions(reactions, localAll[target.key], agentLive)
   }
@@ -197,6 +199,7 @@ export function useTapbackDoubleClick(
       triggerHaptic('selection')
 
       const custom = (messageRuntime.getState().metadata?.custom ?? {}) as {
+        reactionRowId?: number
         reactions?: MessageReaction[]
         rowId?: number
       }
@@ -211,7 +214,7 @@ export function useTapbackDoubleClick(
       void commitReaction(
         messageId,
         role,
-        custom.rowId,
+        custom.reactionRowId ?? custom.rowId,
         reactions,
         mine?.emoji === DOUBLE_CLICK_REACTION ? null : DOUBLE_CLICK_REACTION,
         target

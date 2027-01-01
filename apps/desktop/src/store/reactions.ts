@@ -30,23 +30,61 @@ export function applyReaction(
   return [...without, { emoji, author, at: Date.now() / 1000 }]
 }
 
-export function writeReactions(sessionId: string, messageId: string, result: MessageReactResponse) {
-  const update = (messages: ChatMessage[]) =>
-    messages.map(message =>
-      message.rowId === result.row_id || (message.rowId === undefined && message.id === messageId)
-        ? { ...message, reactions: result.reactions, rowId: result.row_id }
-        : message
+/** The gateway answers with ONE row's reactions. On a reply joined from several rows, the other
+ *  author's may be stored on another row, so what is shown of theirs stays. */
+function rowAnswer(
+  message: ChatMessage,
+  { reactions, row_id }: MessageReactResponse,
+  author: MessageReaction['author']
+): MessageReaction[] {
+  const joined = message.rowId !== undefined && (message.reactionRowId !== undefined || row_id !== message.rowId)
+
+  if (!joined) {
+    return reactions
+  }
+
+  const answered = new Set([author, ...reactions.map(reaction => reaction.author)])
+
+  return [...(message.reactions ?? []).filter(reaction => !answered.has(reaction.author)), ...reactions]
+}
+
+function reactionUpdate(messageId: string, result: MessageReactResponse, author: MessageReaction['author']) {
+  const rowId = result.row_id
+
+  return (messages: ChatMessage[]) => {
+    // Resume can replace the renderer id. A live reply may still know only that id.
+    const target =
+      messages.find(message => message.rowId === rowId || message.reactionRowId === rowId) ??
+      messages.find(message => message.id === messageId)
+
+    if (!target) {
+      return messages
+    }
+
+    // A joined reply keeps its first row's identity even when the answer lands on another row.
+    const row = target.rowId === undefined ? { rowId } : { reactionRowId: rowId }
+    const reactions = rowAnswer(target, result, author)
+
+    return messages.map(message =>
+      message === target ? { ...message, reactions, ...(rowId === message.rowId ? {} : row) } : message
     )
+  }
+}
+
+const currentSessionId = () => $activeSessionId.get() ?? $selectedStoredSessionId.get()
+
+export function writeReactions(sessionId: string, messageId: string, result: MessageReactResponse) {
+  const update = reactionUpdate(messageId, result, 'user')
 
   if ($sessionStates.get()[sessionId]) {
     writeSessionState(sessionId, state => ({ ...state, messages: update(state.messages) }))
-  } else if (($activeSessionId.get() ?? $selectedStoredSessionId.get()) === sessionId) {
+  } else if (currentSessionId() === sessionId) {
     // During resume the selected transcript can still live in the draft mirror.
     setMessages(update)
   }
 }
 
-/** The caller reconciles each acknowledgement with later optimistic clicks. */
+/** Callers with an explicit session reconcile acknowledgements with later optimistic clicks. */
 export async function toggleMessageReaction(
   message: ChatMessage,
   emoji: null | string,
@@ -64,8 +102,7 @@ export async function toggleMessageReaction(
   // the mounted transcript is still owned by the selected stored session.
   // Use that durable identity as the routing fallback instead of treating a
   // visible conversation as a draft. A genuinely new draft has neither id.
-  const sessionId =
-    sessionIdOverride === undefined ? ($activeSessionId.get() ?? $selectedStoredSessionId.get()) : sessionIdOverride
+  const sessionId = sessionIdOverride === undefined ? currentSessionId() : sessionIdOverride
 
   const gateway = $gateway.get()
 
@@ -91,12 +128,18 @@ export async function toggleMessageReaction(
     // setups where the owner cannot be named. The selected stored-id fallback
     // above matters here too: owner lookup can resolve the stored id even
     // while the runtime binding is still being rebuilt.
-    return await requestForOwnedSession<MessageReactResponse>(sessionId, ambientRequest, 'message.react', {
+    const result = await requestForOwnedSession<MessageReactResponse>(sessionId, ambientRequest, 'message.react', {
       session_id: sessionId,
       ...(rowId === undefined ? { newest_role: message.role } : { row_id: rowId }),
       emoji,
       author
     })
+
+    if (sessionIdOverride === undefined && result && currentSessionId() === sessionId) {
+      setMessages(reactionUpdate(message.id, result, author))
+    }
+
+    return result
   } catch (err) {
     notifyError(err, 'Could not react')
 
