@@ -36,7 +36,7 @@ import { noteSentMessage } from '@/store/ia-first-result'
 import { noteDesktopChatSession } from '@/store/native-notifications'
 import { clearNotifications, diskFullNotificationKey, isDiskFullError, notify, notifyError } from '@/store/notifications'
 import { consumePendingCredentialWarning, requestDesktopOnboarding } from '@/store/onboarding'
-import { trackPendingSubmission } from '@/store/pending-submissions'
+import { toSentAttachments, trackPendingSubmission } from '@/store/pending-submissions'
 import { draftProjectSettled } from '@/store/portal-project-draft'
 import { flushPresenceForSubmit } from '@/store/presence'
 import { queuedChatOffline } from '@/store/queued-chat-route'
@@ -1654,7 +1654,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // No pre-send stale-transcript guard (removed on main, fcfc5c66ede):
         // windows on one backend share the live session and turns are
         // serialized, so a send from a window behind its chat cannot fork it.
-        const pending = { id: submissionId, text, displayText: options?.displayText }
+        const pending = { id: submissionId, text, displayText: options?.displayText, sentAttachments: toSentAttachments(syncedAttachments) }
         const journalSession = targetStoredSessionId ?? liveSessionId
 
         journalOwnSend(journalSession, pending)

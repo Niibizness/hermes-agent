@@ -34,7 +34,8 @@ import {
   ownPluginRequest,
   recordCanonicalOwner,
   RewindRecoveryError,
-  splitRewindSubmit
+  splitRewindSubmit,
+  withJobFrame
 } from './canonical-protocol'
 import { DialReadiness, GATEWAY_NOT_CONNECTED_MESSAGE, remainingRequestBudget } from './dial-readiness'
 import {
@@ -1164,23 +1165,21 @@ export class HermesGateway extends JsonRpcGatewayClient {
 
     if (rewind) {
       return (async () => {
-        if (rewind.rewind) {
-          await this.request('session.rewind', rewind.rewind, remainingRequestBudget(deadline, signal), signal)
-        }
+        const receipt = rewind.rewind && (await this.request('session.rewind', rewind.rewind, remainingRequestBudget(deadline, signal), signal))
 
-        let receipt: T & { voice_stopped?: boolean }
+        let submitted: T & { voice_stopped?: boolean }
         try {
-          receipt = await this.request('prompt.submit', rewind.submit, remainingRequestBudget(deadline, signal), signal)
+          submitted = await this.request('prompt.submit', withJobFrame(rewind.submit, receipt), remainingRequestBudget(deadline, signal), signal)
         } catch (error) {
           if (rewind.rewind) {
             throw new RewindRecoveryError('committed', error)
           }
           throw error
         }
-        if (rewind.rewind && receipt?.voice_stopped === true) {
-          throw new RewindRecoveryError('committed', receipt)
+        if (rewind.rewind && submitted?.voice_stopped === true) {
+          throw new RewindRecoveryError('committed', submitted)
         }
-        return receipt
+        return submitted
       })()
     }
 
