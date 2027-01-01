@@ -5,8 +5,9 @@ import { useStore } from '@nanostores/react'
 import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
 
 import { RewindRecoveryError } from '@/api/canonical-protocol'
+import { transcribeVoiceClip } from '@/app/chat/composer/transcribe-voice-clip'
 import { libraryChipSource } from '@/app/library/library-attach'
-import { type ResolvedOwner, transcribeAudio } from '@/hermes'
+import type { ResolvedOwner } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { attachmentPathNeedsUpload } from '@/lib/attachment-upload-policy'
 import { type ChatMessage, textPart } from '@/lib/chat-messages'
@@ -16,10 +17,8 @@ import { rejectsSlashAttachments } from '@/lib/desktop-slash-commands'
 import { triggerHaptic } from '@/lib/haptics'
 import { isGatewayStagedKind, isMediaAttachmentKind } from '@/lib/media-attachments'
 import { setMutableRef } from '@/lib/mutable-ref'
-import { assertOwnerSttEnabled } from '@/lib/stt-gate'
 import { normalize } from '@/lib/text'
 import type { VoiceAside } from '@/lib/voice-aside'
-import { transcribeAudioClientDirect } from '@/lib/voice-client-direct'
 import {
   $composerAttachments,
   type ComposerAttachment,
@@ -73,15 +72,18 @@ import {
   applyBranchVisibility,
   applyReloadOptimistic,
   applyRewindOptimistic,
+  bindRewindTarget,
   deepCutConfirmRequest,
   durableRowIdsForRebind,
+  type EditOutcome,
   type EditPlan,
   failedRewindState,
   finalizeStoppedMessages,
+  hasRestoreAddress,
+  planBoundRestore,
   planConfirmedReload,
   planEdit,
   planEditAfterConfirm,
-  planRestore,
   rebindSurvivorRowIds,
   retryKeepsDeepConfirm,
   type RewindInterrupt,
@@ -106,7 +108,6 @@ import { captureSubmissionDestination } from './submission-destination'
 import { useSubmitPrompt } from './submit'
 import { uploadServerOwnedImage } from './upload-server-image'
 import {
-  blobToDataUrl,
   delay,
   friendlyRemoteAttachError,
   type GatewayRequest,
@@ -468,7 +469,11 @@ export function usePromptActions({
       role: ChatMessage['role'],
       text: string,
       storedSessionId?: string | null,
-      options: { appendAfterActiveReply?: boolean; voiceAside?: boolean } = {}
+      options: {
+        appendAfterActiveReply?: boolean
+        slashSegments?: ChatMessage['slashSegments']
+        voiceAside?: boolean
+      } = {}
     ) => {
       // Strip ANSI: slash-command output from the backend worker carries SGR
       // color codes (e.g. "Unknown command" in red). The ESC byte is invisible
@@ -489,6 +494,7 @@ export function usePromptActions({
             id: messageId,
             role,
             parts: [textPart(body)],
+            ...(options.slashSegments && { slashSegments: options.slashSegments }),
             // Said aloud to a voice chat: the row the backend stores carries the same flag.
             ...(options.voiceAside && { voiceAside: true as const })
           }
@@ -774,7 +780,7 @@ export function usePromptActions({
         return { ok: true }
       }
 
-      const deadline = Date.now() + 60_000
+      let deadline = Date.now() + 60_000
       let lastState = 'pending'
 
       while (Date.now() < deadline) {
@@ -783,14 +789,26 @@ export function usePromptActions({
         let record: HandoffStateResponse
 
         try {
-          record = await requestGateway<HandoffStateResponse>('handoff.state', { session_id: sid })
+          record = await requestGateway<HandoffStateResponse>('handoff.state', {
+            session_id: sid,
+            // Only a gateway that answered `waiting` knows this parameter.
+            ...(lastState === 'waiting' ? { wait: true } : {})
+          })
         } catch {
           continue
         }
 
-        const state = record.state || 'pending'
+        const state = record.waiting ? 'waiting' : record.state || 'pending'
+
+        if (state === 'waiting') {
+          deadline = Date.now() + 60_000 // the gateway ends this wait
+        }
 
         if (state !== lastState) {
+          if (state === 'waiting') {
+            notify({ kind: 'info', message: copy.handoff.waitingForLogin(target) })
+          }
+
           options?.onProgress?.(state)
           lastState = state
         }
@@ -900,27 +918,7 @@ export function usePromptActions({
         throw new Error(copy.sttDisabled)
       }
 
-      // The recording's own agent decides, read fresh for this take (fails closed).
-      await assertOwnerSttEnabled(owner, copy)
-
-      // Client-direct first: mic audio goes straight to the profile's STT
-      // provider (config + key fetched from the connected gateway), cutting
-      // the desktop→gateway audio hop. `null` = provider not client-callable
-      // (local whisper, command providers, older backend) → relay unchanged.
-      // Provider REJECTIONS surface — re-running the same request through
-      // the relay would fail identically, just slower. `owner` is the
-      // recording's owner, resolved when the mic opened: the config lookup and
-      // the relay decode on the backend its STT warm-up targeted.
-      const direct = await transcribeAudioClientDirect(audio, owner, handsFree)
-
-      if (direct !== null) {
-        return direct
-      }
-
-      const dataUrl = await blobToDataUrl(audio)
-      const result = await transcribeAudio(dataUrl, audio.type, owner, handsFree)
-
-      return result.transcript
+      return transcribeVoiceClip(audio, owner, handsFree)
     },
     [copy, sttEnabled]
   )
@@ -1264,7 +1262,6 @@ export function usePromptActions({
       truncateMessageId: string | undefined,
       interruptFirst: RewindInterrupt,
       truncateRowId?: number,
-      sourceText?: string,
       rebindRowIds?: readonly number[],
       confirmDeepTruncate?: boolean,
       submissionId?: string,
@@ -1296,7 +1293,6 @@ export function usePromptActions({
           }
         },
         truncateRowId,
-        sourceText,
         rebindRowIds,
         confirmDeepTruncate,
         submissionId,
@@ -1353,12 +1349,19 @@ export function usePromptActions({
       const confirmDeep = () => confirm(deepCutConfirmRequest(t.assistant.thread))
       // The user's answer to a 4033 covers only the transcript they answered for: any change asks again.
       const forceDeep = answeredFor !== undefined && answeredFor === messages
-      const planned = await planConfirmedReload(messages, parentId, forceDeep ? async () => true : confirmDeep)
-      const plan = planned && forceDeep ? { ...planned, confirmDeepTruncate: true } : planned
+      const planned = await planConfirmedReload(messages, parentId, confirmDeep, forceDeep)
+      const gateway = { requestGateway, sessionId, storedSessionId: selectedStoredSessionIdRef.current }
+      const plan = planned && (await bindRewindTarget(gateway, messages, planned.userIndex, planned))
 
       // The confirm is a wait of user length: a turn that started or output that landed meanwhile
       // makes the plan (and the rollback snapshot) stale, so drop it rather than cut a live turn.
-      if (!plan || activeSessionIdRef.current !== sessionId || isStaleAfterConfirm(sessionId, messages)) {
+      if (!planned || activeSessionIdRef.current !== sessionId || isStaleAfterConfirm(sessionId, messages)) {
+        return
+      }
+
+      if (!plan) {
+        notify({ kind: 'warning', message: copy.rewindTargetUnknown })
+
         return
       }
 
@@ -1380,7 +1383,6 @@ export function usePromptActions({
           plan.truncateMessageId,
           'never',
           plan.truncateRowId,
-          plan.sourceText,
           durableRowIdsForRebind(messages),
           plan.confirmDeepTruncate,
           plan.submissionId,
@@ -1405,6 +1407,8 @@ export function usePromptActions({
       activeSessionIdRef,
       applySurvivorRowIds,
       copy.regenerateFailed,
+      copy.rewindTargetUnknown,
+      requestGateway,
       selectedStoredSessionIdRef,
       settleFailedRewind,
       submitRewindPrompt,
@@ -1436,10 +1440,18 @@ export function usePromptActions({
         throw new Error('No active session to restore.')
       }
 
-      // Same dual-store read as reloadFromMessage (#68734).
-      const messages = (sessionId ? $sessionStates.get()[sessionId]?.messages : null) ?? $messages.get()
+      const gateway = { requestGateway, sessionId, storedSessionId: selectedStoredSessionIdRef.current }
+      const planned = await planBoundRestore(gateway, () => currentMessages(sessionId), messageId, target)
 
-      const plan = planRestore(messages, messageId, target)
+      if (activeSessionIdRef.current !== sessionId) {
+        return
+      }
+
+      if (!planned) {
+        throw new Error(copy.rewindTargetUnknown)
+      }
+
+      const { messages, plan } = planned
 
       // The turns we're discarding may have spawned todos and background
       // processes; they belong to the abandoned timeline, so wipe their status
@@ -1460,7 +1472,7 @@ export function usePromptActions({
       setBusy(true)
       setAwaitingResponse(true)
       updateSessionState(sessionId, state =>
-        applyRewindOptimistic({ ...state, messages }, plan.sourceIndex, plan.restoredMessage, plan.submissionId)
+        applyRewindOptimistic({ ...state, messages }, plan.sourceIndex, plan.restoredMessage)
       )
 
       try {
@@ -1471,7 +1483,6 @@ export function usePromptActions({
           plan.truncateMessageId,
           interruptFirst,
           plan.truncateRowId,
-          plan.sourceText,
           durableRowIdsForRebind(messages),
           true,
           plan.submissionId,
@@ -1489,8 +1500,7 @@ export function usePromptActions({
         // row-id remapping. Mirror edit's recovery: reload the selected stored
         // session, recompute the restore plan against fresh history, and retry
         // once instead of leaving Restore uniquely fail-closed (#107593).
-        if (activeSessionIdRef.current === sessionId &&
-          (plan.truncateMessageId || plan.truncateRowId !== undefined) && isStaleTargetError(err)) {
+        if (activeSessionIdRef.current === sessionId && hasRestoreAddress(plan) && isStaleTargetError(err)) {
           try {
             const storedId = selectedStoredSessionIdRef.current
 
@@ -1502,17 +1512,17 @@ export function usePromptActions({
               throw err
             }
 
-            const refreshed = $messages.get()
-
-            const retryPlan = planRestore(refreshed, messageId, {
+            const retried = await planBoundRestore(gateway, () => $messages.get(), messageId, {
               text: target?.text ?? plan.sourceText,
               userOrdinal: target?.userOrdinal ?? plan.truncateOrdinal
             })
 
-            if (retryPlan.truncateMessageId || retryPlan.truncateRowId !== undefined) {
+            if (activeSessionIdRef.current === sessionId && retried && hasRestoreAddress(retried.plan)) {
+              const { messages: refreshed, plan: retryPlan } = retried
+
               snapshot = { messages: refreshed, cutIndex: retryPlan.sourceIndex }
               updateSessionState(sessionId, state =>
-                applyRewindOptimistic({ ...state, messages: refreshed }, retryPlan.sourceIndex, undefined, retryPlan.submissionId)
+                applyRewindOptimistic({ ...state, messages: refreshed }, retryPlan.sourceIndex, retryPlan.restoredMessage)
               )
               const survivorRowIds = await submitRewindPrompt(
                 sessionId,
@@ -1521,7 +1531,6 @@ export function usePromptActions({
                 retryPlan.truncateMessageId,
                 false,
                 retryPlan.truncateRowId,
-                retryPlan.sourceText,
                 durableRowIdsForRebind(refreshed),
                 true,
                 retryPlan.submissionId,
@@ -1546,6 +1555,8 @@ export function usePromptActions({
       activeSessionIdRef,
       applySurvivorRowIds,
       busyRef,
+      copy.rewindTargetUnknown,
+      requestGateway,
       resumeStoredSession,
       selectedStoredSessionIdRef,
       settleFailedRewind,
@@ -1622,14 +1633,15 @@ export function usePromptActions({
           confirmDeep: () => confirm(deepCutConfirmRequest(t.assistant.thread)),
           current: () => currentMessages(sessionId),
           edited,
+          gateway: { requestGateway, sessionId, storedSessionId: storedId },
           planning: refreshed,
           stillOwned: () => activeSessionIdRef.current === sessionId
         })
 
-        if (planned === null || planned === 'moved') {
-          if (planned === 'moved') {
-            // The edited turn moved while the confirm was open: nothing was sent.
-            notify({ kind: 'warning', durationMs: 0, message: copy.editFailed })
+        if (planned === null || typeof planned === 'string') {
+          if (planned) {
+            // The edited turn moved while the confirm was open, or can't be identified: nothing was sent.
+            notify({ kind: 'warning', durationMs: 0, message: copy[planned] })
           }
 
           // Nothing was cut. A turn the backend accepted meanwhile (another window, a queued
@@ -1648,7 +1660,7 @@ export function usePromptActions({
         snapshot = { messages: target, cutIndex: retryPlan.sourceIndex }
         surfacedConfirmed = retryPlan.confirmDeepTruncate
         updateSessionState(sessionId, state =>
-          applyRewindOptimistic({ ...state, messages: target }, retryPlan.sourceIndex, retryPlan.editedMessage, retryPlan.submissionId)
+          applyRewindOptimistic({ ...state, messages: target }, retryPlan.sourceIndex, retryPlan.editedMessage)
         )
 
         const survivorRowIds = await submitRewindPrompt(
@@ -1658,7 +1670,6 @@ export function usePromptActions({
           retryPlan.truncateMessageId,
           false,
           retryPlan.truncateRowId,
-          retryPlan.sourceText,
           durableRowIdsForRebind(target),
           surfacedConfirmed,
           retryPlan.submissionId,
@@ -1681,7 +1692,8 @@ export function usePromptActions({
     [
       activeSessionIdRef,
       applySurvivorRowIds,
-      copy.editFailed,
+      copy,
+      requestGateway,
       resumeStoredSession,
       rollBackEdit,
       selectedStoredSessionIdRef,
@@ -1692,7 +1704,7 @@ export function usePromptActions({
   )
 
   const runEdit = useCallback(
-    async (edited: AppendMessage, answeredFor?: ChatMessage[]): Promise<void> => {
+    async (edited: AppendMessage, answeredFor?: ChatMessage[]): Promise<EditOutcome> => {
       // Ref, not the closure-captured prop — an edit rewinds and resubmits, so
       // a stale target rewrites the wrong session's history.
       const sessionId = activeSessionIdRef.current
@@ -1711,17 +1723,20 @@ export function usePromptActions({
         confirmDeep,
         current: () => currentMessages(sessionId),
         edited,
+        gateway: { requestGateway, sessionId, storedSessionId: selectedStoredSessionIdRef.current },
         planning,
         stillOwned: () => activeSessionIdRef.current === sessionId
       })
 
-      if (planned === 'moved') {
-        // The edited turn moved while the confirm was open: nothing was sent.
-        notify({ kind: 'warning', durationMs: 0, message: copy.editFailed })
+      if (!planned) {
+        return
       }
 
-      if (!planned || planned === 'moved') {
-        return
+      if (typeof planned === 'string') {
+        // Nothing was sent or changed: the target moved, or its stored row could not be identified.
+        notify({ kind: 'warning', durationMs: 0, message: copy[planned] })
+
+        return false
       }
 
       const { messages, plan } = planned
@@ -1745,7 +1760,7 @@ export function usePromptActions({
       setBusy(true)
       setAwaitingResponse(true)
       updateSessionState(sessionId, state =>
-        applyRewindOptimistic({ ...state, messages }, plan.sourceIndex, plan.editedMessage, plan.submissionId)
+        applyRewindOptimistic({ ...state, messages }, plan.sourceIndex, plan.editedMessage)
       )
 
       try {
@@ -1756,7 +1771,6 @@ export function usePromptActions({
           plan.truncateMessageId,
           interruptFirst,
           plan.truncateRowId,
-          plan.sourceText,
           durableRowIdsForRebind(messages),
           plan.confirmDeepTruncate,
           plan.submissionId,
@@ -1800,7 +1814,7 @@ export function usePromptActions({
           // Re-run from the top: the session is re-read and re-validated after this wait. The answer
           // belongs to this session (a switch during the dialog drops it) and to *planning*: after a
           // refresh the transcript differs, so the re-run asks once more.
-          await runEditRef.current(edited, planning)
+          return await runEditRef.current(edited, planning)
         }
       }
     },
@@ -1808,8 +1822,8 @@ export function usePromptActions({
       activeSessionIdRef,
       applySurvivorRowIds,
       busyRef,
-      copy.editFailed,
-      copy.editTurnUnavailable,
+      copy,
+      requestGateway,
       resumeStoredSession,
       selectedStoredSessionIdRef,
       retryStaleEdit,

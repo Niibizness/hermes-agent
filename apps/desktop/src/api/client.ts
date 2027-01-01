@@ -52,7 +52,8 @@ import {
   stopPin,
   USER_STOP
 } from './pending-stops'
-import { QuestionSets, reportAnswerReceipt } from './prompt-answers'
+import { QuestionSets, reportAnswerReceipt, trackReply } from './prompt-answers'
+import { localLineage } from './request-scope'
 
 // A dispatched cut can outlive its reply. Attach failures and typed refusals keep their retry semantics.
 function isUnconfirmedRewind(method: string, params: Record<string, unknown>, error: unknown): boolean {
@@ -248,9 +249,9 @@ export class HermesGateway extends JsonRpcGatewayClient {
             ? { answer: typeof result.answer === 'string' ? result.answer : '' }
             : { choice: result.choice, ...(Array.isArray(result.include) ? { include: result.include } : {}) }
 
-        void this.request(`${kind}.respond`, { session_id: sid, profile, request_id: id, ...answer }).catch(() =>
-          this.recoverCanonicalPrompt(id, sid, profile, generation)
-        )
+        const reply = this.request(`${kind}.respond`, { session_id: sid, profile, request_id: id, ...answer })
+        trackReply(id, reply)
+        void reply.catch(() => this.recoverCanonicalPrompt(id, sid, profile, generation))
 
         return true
       },

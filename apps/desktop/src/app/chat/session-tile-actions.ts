@@ -54,14 +54,16 @@ import {
   applyBranchVisibility,
   applyReloadOptimistic,
   applyRewindOptimistic,
+  bindRewindTarget,
   deepCutConfirmRequest,
   durableRowIdsForRebind,
+  type EditOutcome,
   failedRewindState,
-  planConfirmedEdit,
+  hasRestoreAddress,
+  planBoundRestore,
   planConfirmedReload,
-  planRestore,
+  planEditAfterConfirm,
   rebindSurvivorRowIds,
-  revalidateEditPlan,
   type RewindInterrupt,
   type RewindSnapshot,
   runRewindSubmit,
@@ -596,6 +598,15 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
     [bindRecoveredRuntime, copy.promptFailed, requestSessionGateway]
   )
 
+  const rewindGateway = useCallback(
+    () => ({
+      requestGateway: requestSessionGateway,
+      sessionId: runtimeIdRef.current,
+      storedSessionId: storedIdRef.current
+    }),
+    [requestSessionGateway]
+  )
+
   // Rewind primitive (interrupt-first for live turns, busy-retry) — shared with
   // the primary chat so the two can't diverge.
   const submitRewind = useCallback(
@@ -605,7 +616,6 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
       interruptFirst: RewindInterrupt,
       truncateMessageId?: string,
       truncateRowId?: number,
-      sourceText?: string,
       rebindRowIds?: readonly number[],
       confirmDeepTruncate?: boolean,
       submissionId?: string,
@@ -624,7 +634,6 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
           onSessionRecovered: bindRecoveredRuntime
         },
         truncateRowId,
-        sourceText,
         rebindRowIds,
         confirmDeepTruncate,
         submissionId,
@@ -670,13 +679,19 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
       const confirmDeep = () => confirm(deepCutConfirmRequest(t.assistant.thread))
       // The user's answer to a 4033 covers only the transcript they answered for: any change asks again.
       const forceDeep = answeredFor !== undefined && answeredFor === state.messages
-      const planned = await planConfirmedReload(state.messages, parentId, forceDeep ? async () => true : confirmDeep)
-      const plan = planned && forceDeep ? { ...planned, confirmDeepTruncate: true } : planned
+      const planned = await planConfirmedReload(state.messages, parentId, confirmDeep, forceDeep)
+      const plan = planned && (await bindRewindTarget(rewindGateway(), state.messages, planned.userIndex, planned))
       const after = readState()
 
       // The confirm is a wait of user length: a turn that started or output that landed meanwhile
       // makes the plan (and the rollback snapshot) stale, so drop it rather than cut a live turn.
-      if (!plan || !after || after.busy || after.messages !== state.messages) {
+      if (!planned || !after || after.busy || after.messages !== state.messages) {
+        return
+      }
+
+      if (!plan) {
+        notify({ kind: 'warning', message: copy.rewindTargetUnknown })
+
         return
       }
 
@@ -695,7 +710,6 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
             'never',
             plan.truncateMessageId,
             plan.truncateRowId,
-            plan.sourceText,
             durableRowIdsForRebind(messages),
             plan.confirmDeepTruncate,
             plan.submissionId,
@@ -715,7 +729,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         }
       }
     },
-    [applySurvivorRowIds, copy.regenerateFailed, readState, settleFailedRewind, submitRewind, t, update]
+    [applySurvivorRowIds, copy.regenerateFailed, copy.rewindTargetUnknown, readState, rewindGateway, settleFailedRewind, submitRewind, t, update]
   )
 
   const runReloadRef = useRef(runReload)
@@ -725,11 +739,22 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
   const restoreToMessage = useCallback(
     async (messageId: string, target?: { sessionId?: string | null; text?: string; userOrdinal?: number | null }) => {
       const sessionId = runtimeIdRef.current
+
       if (target?.sessionId !== undefined && target.sessionId !== sessionId) {
         throw new Error('No active session to restore.')
       }
-      const messages = readMessages()
-      const plan = planRestore(messages, messageId, target)
+
+      const planned = await planBoundRestore(rewindGateway(), readMessages, messageId, target)
+
+      if (runtimeIdRef.current !== sessionId) {
+        return
+      }
+
+      if (!planned) {
+        throw new Error(copy.rewindTargetUnknown)
+      }
+
+      const { messages, plan } = planned
 
       clearSessionTodos(sessionId)
       resetSessionBackground(sessionId)
@@ -740,7 +765,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         sessionId
       })
 
-      update(state => applyRewindOptimistic(state, plan.sourceIndex, plan.restoredMessage, plan.submissionId))
+      update(state => applyRewindOptimistic(state, plan.sourceIndex, plan.restoredMessage))
 
       try {
         applySurvivorRowIds(
@@ -750,7 +775,6 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
             interruptFirst,
             plan.truncateMessageId,
             plan.truncateRowId,
-            plan.sourceText,
             durableRowIdsForRebind(messages),
             true,
             plan.submissionId,
@@ -765,7 +789,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         // drift, or session.branch remapping, and the gateway refuses with 4018.
         // Mirror edit's recovery: refresh the transcript from the stored
         // session, recompute the restore plan against fresh history, retry once.
-        if ((plan.truncateMessageId || plan.truncateRowId !== undefined) && isStaleTargetError(err)) {
+        if (hasRestoreAddress(plan) && isStaleTargetError(err)) {
           try {
             const refreshed = await sessionTileDelegate()!.resumeTile(storedIdRef.current, {
               refreshTranscript: true
@@ -775,16 +799,16 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
               runtimeIdRef.current = refreshed
             }
 
-            const freshMessages = readMessages()
-
-            const retryPlan = planRestore(freshMessages, messageId, {
+            const retried = await planBoundRestore(rewindGateway(), readMessages, messageId, {
               text: target?.text ?? plan.sourceText,
               userOrdinal: target?.userOrdinal ?? plan.truncateOrdinal
             })
 
-            if (retryPlan.truncateMessageId || retryPlan.truncateRowId !== undefined) {
+            if (retried && hasRestoreAddress(retried.plan)) {
+              const { messages: freshMessages, plan: retryPlan } = retried
+
               snapshot = { messages: freshMessages, cutIndex: retryPlan.sourceIndex }
-              update(state => applyRewindOptimistic(state, retryPlan.sourceIndex, undefined, retryPlan.submissionId))
+              update(state => applyRewindOptimistic(state, retryPlan.sourceIndex, retryPlan.restoredMessage))
               applySurvivorRowIds(
                 await submitRewind(
                   retryPlan.text,
@@ -792,7 +816,6 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
                   interruptFirst,
                   retryPlan.truncateMessageId,
                   retryPlan.truncateRowId,
-                  retryPlan.sourceText,
                   durableRowIdsForRebind(freshMessages),
                   true,
                   retryPlan.submissionId,
@@ -815,35 +838,37 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         throw err
       }
     },
-    [applySurvivorRowIds, readMessages, readState, settleFailedRewind, submitRewind, update]
+    [applySurvivorRowIds, copy.rewindTargetUnknown, readMessages, readState, rewindGateway, settleFailedRewind, submitRewind, update]
   )
 
   const runEdit = useCallback(
-    async (edited: AppendMessage, answeredFor?: ChatMessage[]): Promise<void> => {
+    async (edited: AppendMessage, answeredFor?: ChatMessage[]): Promise<EditOutcome> => {
       const planning = readMessages()
       const runtimeAtPlan = runtimeIdRef.current
       const confirmDeep = () => confirm(deepCutConfirmRequest(t.assistant.thread))
-      const forceDeep = answeredFor !== undefined && answeredFor === planning
-      const planned = await planConfirmedEdit(planning, edited, forceDeep ? async () => true : confirmDeep)
-      const forced = planned && forceDeep ? { ...planned, confirmDeepTruncate: true } : planned
+      const planned = await planEditAfterConfirm({
+        answeredFor,
+        confirmDeep,
+        current: readMessages,
+        edited,
+        planning,
+        gateway: rewindGateway(),
+        stillOwned: () => runtimeIdRef.current === runtimeAtPlan
+      })
 
-      // A confirm is a wait of user length: an answer given after a runtime rebind is not for this one.
-      if (!forced || runtimeIdRef.current !== runtimeAtPlan) {
+      if (!planned) {
         return
       }
 
-      // Same re-aim as the primary edit: a stream may have grown the transcript during the confirm.
-      const messages = forced.confirmDeepTruncate ? readMessages() : planning
-      const plan = messages === planning ? forced : revalidateEditPlan(forced, planning, messages, edited)
+      if (typeof planned === 'string') {
+        // Nothing was sent or changed: the target moved, or its stored row could not be identified.
+        notify({ kind: 'warning', durationMs: 0, message: copy[planned] })
 
-      if (!plan) {
-        // The edited turn moved while the confirm was open: nothing was sent.
-        notify({ kind: 'warning', durationMs: 0, message: copy.editFailed })
-
-        return
+        return false
       }
 
-      const sessionId = runtimeIdRef.current
+      const { messages, plan } = planned
+      const sessionId = runtimeAtPlan
 
       clearSessionTodos(sessionId)
       resetSessionBackground(sessionId)
@@ -854,7 +879,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         sessionId
       })
 
-      update(state => applyRewindOptimistic(state, plan.sourceIndex, plan.editedMessage, plan.submissionId))
+      update(state => applyRewindOptimistic(state, plan.sourceIndex, plan.editedMessage))
 
       try {
         applySurvivorRowIds(
@@ -864,7 +889,6 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
             interruptFirst,
             plan.truncateMessageId,
             plan.truncateRowId,
-            plan.sourceText,
             durableRowIdsForRebind(messages),
             plan.confirmDeepTruncate,
             plan.submissionId,
@@ -880,11 +904,11 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         } else if ((await confirmDeep()) && runtimeIdRef.current === sessionId) {
           // Re-run from the top: the session is re-read and re-validated after this wait. The answer
           // belongs to this runtime: a rebind during the dialog drops it.
-          await runEditRef.current(edited, planning)
+          return await runEditRef.current(edited, planning)
         }
       }
     },
-    [applySurvivorRowIds, copy.editFailed, readMessages, readState, settleFailedRewind, submitRewind, t, update]
+    [applySurvivorRowIds, copy, readMessages, readState, rewindGateway, settleFailedRewind, submitRewind, t, update]
   )
 
   const runEditRef = useRef(runEdit)

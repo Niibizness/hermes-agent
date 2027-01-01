@@ -378,7 +378,7 @@ export interface SessionReadOwnerRoute {
 export type SessionOwnerResolver = (sessionId: string) => SessionReadOwnerRoute | null | string | undefined
 
 type LocalLineage = (id: string, profile: string) => string[]
-let localLineage: LocalLineage = id => [id]
+export let localLineage: LocalLineage = id => [id]
 export let _sessionOwnerResolver: SessionOwnerResolver | null = null
 
 export function setSessionOwnerResolver(resolver: SessionOwnerResolver | null, lineage?: LocalLineage): void {

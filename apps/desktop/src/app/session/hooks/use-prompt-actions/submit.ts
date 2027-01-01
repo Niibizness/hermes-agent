@@ -68,7 +68,7 @@ import { routeTargetFromToken, sessionContextDrift } from '../session-context-dr
 import type { CreateBackendSessionForSend } from '../use-session-actions/create-overrides'
 import { resolveSessionOwner, resolveSessionProfile } from '../use-session-actions/utils'
 
-import { buildContextText, contextTextFor } from './context-text'
+import { buildContextText } from './context-text'
 import { withFailedSendCard } from './failed-send-card'
 import {
   adoptPreparedSubmission,
@@ -914,8 +914,6 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // optimistic message with the pre-sync refs, then rewrite once synced.
       // Images paint a bounded preview and record their resend source (sentAttachmentRefs).
       let attachmentRefs = sentAttachmentRefs(attachments)
-
-      const buildContextText = (atts: ComposerAttachment[]) => contextTextFor(atts, visibleText)
 
       // Queue drains fire on the busy→false settle edge, where busyRef (synced
       // from $busy by a separate effect) may still read true — honoring it would
