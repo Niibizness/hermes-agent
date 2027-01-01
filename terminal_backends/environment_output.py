@@ -85,6 +85,9 @@ class _BoundedOutputCollector:
     # Longest control line held back (a path); past it the prefix is plain output.
     _CONTROL_SCAN_CHARS = 4096
 
+    # The drain stopped while a process the command left running still held the pipe.
+    pipe_held = False
+
     def __init__(self, max_chars: int, spill_path: Path | None = None, control_marker: str = "",
                  scrubber: ExactValueStreamScrubber | None = None, trailing_markers: tuple[str, ...] = (),
                  watch: RawTextWatch | None = None):
@@ -609,8 +612,8 @@ def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: th
     # holds it — so the drain thread never returns and the tool hangs for the full lifetime of the
     # grandchild (issue #8340: users reported indefinite hangs when restarting uvicorn with ``setsid ... &
     # disown``). The fix: select() with a short poll interval, and stop draining shortly after ``bash``
-    # exits even if the pipe hasn't EOF'd yet. Any output the grandchild writes after that point goes to an
-    # orphaned pipe (harmless — the kernel reaps it when our end closes). Decoding: we ``os.read()`` raw
+    # exits even if the pipe hasn't EOF'd yet. Any output the grandchild writes after that point is discarded
+    # (``leftover_pipe``): closing our end would kill it on its next write. Decoding: we ``os.read()`` raw
     # bytes in fixed-size chunks (4096) so a single multibyte UTF-8 character can split across reads. An
     # incremental decoder buffers partial sequences across chunks, and ``errors="replace"`` mirrors the
     # baseline ``TextIOWrapper`` (which was constructed with ``encoding="utf-8", errors="replace"`` on
@@ -627,7 +630,8 @@ def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: th
                 if piece is not None:
                     output.append(decoder.decode(piece) if isinstance(piece, bytes) else str(piece))
         elif os.name == "nt":
-            _drain_fd_windows(proc, fd, output.append, decoder, stop)
+            if _drain_fd_windows(proc, fd, output.append, decoder, stop):
+                output.pipe_held = True
         else:
             _drain_fd_select(proc, fd, output, decoder, stop)
     except Exception:
@@ -674,17 +678,19 @@ def _drain_fd_waiter(proc, fd: int, waiter, output: _BoundedOutputCollector, dec
             # for a buffered tail, then stop (a grandchild may hold the pipe).
             idle_after_exit += 1
             if idle_after_exit >= 3:
+                output.pipe_held = True
                 return
 
 
 def _drain_fd_windows(proc, fd: int, append: Callable[[str], None], decoder, stop=None,
-                      *, finish_requested: threading.Event | None = None) -> None:
+                      *, finish_requested: threading.Event | None = None) -> bool:
     """Windows drain: poll ``PeekNamedPipe`` because ``select`` cannot poll pipes.
 
     ``os.read`` on a Windows pipe blocks until data is available or every writer
     closes the pipe.  A backgrounded grandchild can retain a writer indefinitely,
     so use the Win32 pipe API to check availability before reading and apply the
-    same post-exit idle bound as the POSIX drain.
+    same post-exit idle bound as the POSIX drain. Return True if a leftover
+    writer still holds the pipe and the caller should keep draining it.
     """
     import ctypes
     import msvcrt
@@ -692,9 +698,9 @@ def _drain_fd_windows(proc, fd: int, append: Callable[[str], None], decoder, sto
     try:
         raw_handle = msvcrt.get_osfhandle(fd)
     except OSError:
-        return
+        return False
     if raw_handle in (-1, 0):
-        return
+        return False
 
     handle = ctypes.c_void_p(raw_handle)
     kernel32 = ctypes.windll.kernel32
@@ -703,27 +709,27 @@ def _drain_fd_windows(proc, fd: int, append: Callable[[str], None], decoder, sto
     remaining = None
     while True:
         if stop is not None and stop.is_set():
-            return
+            return False
         finishing = finish_requested is not None and finish_requested.is_set()
         try:
             ok = kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None)
         except OSError:
-            return
+            return False
         if not ok:
-            return
+            return False
         if finishing and remaining is None:
             # Only take bytes already queued after direct-child exit. A descendant
             # can keep the writer open and producing output indefinitely.
             remaining = available.value
         if remaining == 0:
-            return
+            return True
         if available.value:
             try:
                 chunk = os.read(fd, min(available.value, 4096, remaining or 4096))
             except (ValueError, OSError):
-                return
+                return False
             if not chunk:
-                return
+                return False
             if remaining is not None:
                 remaining -= len(chunk)
             append(decoder.decode(chunk))
@@ -732,7 +738,7 @@ def _drain_fd_windows(proc, fd: int, append: Callable[[str], None], decoder, sto
         if proc.poll() is not None:
             idle_after_exit += 1
             if idle_after_exit >= 3:
-                return
+                return True
         time.sleep(0.1)
 
 

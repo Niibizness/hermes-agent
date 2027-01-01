@@ -8,8 +8,8 @@ reconciling thread waits on the buffer lock the blocked read holds: the one-shot
 for hours, and its completion was never delivered.
 
 These cases drive the REAL Windows path - a real process tree, a real pipe, a real reader thread -
-so nothing about the host is faked: the finisher leaves the reader's pipe alone, and the reader
-releases it itself once its read ends.
+so nothing about the host is faked: the reader hands a leftover pipe to the drain thread,
+which releases it once the last writer exits.
 """
 
 from __future__ import annotations
@@ -79,9 +79,17 @@ def test_the_one_shot_linger_completes_with_a_reader_owned_pipe(tmp_path, monkey
 
     monkeypatch.setattr(registry, "_ingest_output", pause_after_pid)
     # The direct child exits at once and leaves a descendant holding the stdout pipe.
+    go, wrote = tmp_path / "go", tmp_path / "wrote"
+    descendant = (
+        "from pathlib import Path\n"
+        "from tests.waiting import wait_until\n"
+        f"wait_until(Path({str(go)!r}).exists, timeout=120)\n"
+        "print('x' * 300000, flush=True)\n"
+        f"Path({str(wrote)!r}).touch()\n"
+    )
     child = (
         "import subprocess, sys\n"
-        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        f"p = subprocess.Popen([sys.executable, '-c', {descendant!r}])\n"
         "print(p.pid, flush=True)\n"
     )
     proc = subprocess.Popen(
@@ -110,10 +118,13 @@ def test_the_one_shot_linger_completes_with_a_reader_owned_pipe(tmp_path, monkey
             "the one-shot linger blocked closing the reader-owned pipe (#142193)")
         assert session.id in result["value"]["completed"], "the linger must complete the session"
         assert session._completion_event.is_set(), "the completion must be published"
-        # The reader must release its handle even while the descendant still owns a writer.
+        # Completion must not wait for the descendant or break its stdout.
         reader.join(timeout=30)
         assert not reader.is_alive(), "the reader waited for the descendant"
-        assert proc.stdout.closed, "the reader's finish left the pipe open"
+        go.touch()
+        wait_until(wrote.exists, timeout=30, what="the descendant writes more than a pipe buffer")
+        wait_until(lambda: proc.stdout.closed, timeout=30, what="the drain releases the leftover pipe")
+        grandchild_pid = None
     finally:
         session._reader_finish_requested.set()
         if grandchild_pid:

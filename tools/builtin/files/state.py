@@ -108,6 +108,20 @@ def lock_targets(paths: Iterable[str | None]) -> list[str]:
     return [targets[k] for k in sorted(targets, key=lambda k: (isinstance(k, str), k))]
 
 
+def _verified_metadata(fd: int, before: os.stat_result, path: str) -> tuple | None:
+    """Match the hashed handle to the current path and return path-based metadata."""
+    after = os.stat(path)
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns
+    ):
+        return None
+    # Windows fstat can report change time where stat reports creation time.
+    # Compare like with like, then use the same timestamp as a path-based read.
+    if before.st_ctime_ns != (os.fstat(fd) if os.name == "nt" else after).st_ctime_ns:
+        return None
+    return after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+
+
 def _host_version_for_compat(resolved: str) -> Version | None:
     """Stat + hash *resolved* on the host for legacy module-level wrappers.
 
@@ -125,10 +139,8 @@ def _host_version_for_compat(resolved: str) -> Version | None:
             if not stat.S_ISREG(before.st_mode):
                 return None
             digest = hashlib.file_digest(stream, "sha256").digest()
-            after = os.stat(resolved)
-        fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
-        snap = tuple(getattr(before, name) for name in fields)
-        if snap == tuple(getattr(after, name) for name in fields):
+            snap = _verified_metadata(stream.fileno(), before, resolved)
+        if snap is not None:
             return version_from_snapshot((*snap, digest))
         return None
     except OSError:
@@ -141,6 +153,9 @@ class FileLedger:
     def __init__(self) -> None:
         self._views: dict[tuple[str, str], dict[_PathKey, View]] = defaultdict(dict)
         self._writers: dict[tuple[str, _PathKey], tuple[str, int, float]] = {}
+        # Versions seen in full in earlier turns of the same chat. They only ever allow a whole-file write.
+        self._carried: dict[tuple[str, str], dict[_PathKey, Version]] = {}
+        self._not_carried: dict[tuple[str, str], set[_PathKey]] = {}  # seen before the chat dropped history this turn
         self._seq = 0
         self._path_locks: dict[tuple[str, _PathKey], threading.Lock] = {}
         self._path_lock_users: dict[tuple[str, _PathKey], int] = {}
@@ -176,9 +191,9 @@ class FileLedger:
         self._seq += 1
         return self._seq
 
-    def _put_view(self, scope: str, task_id: str, path: str, view: View) -> None:
+    def _put_view(self, scope: str, task_id: str, key: _PathKey, view: View) -> None:
         agent_views = self._views[(scope, task_id)]
-        agent_views[_path_key(path, scope)] = view
+        agent_views[key] = view
         _evict_oldest(agent_views, _MAX_PATHS_PER_AGENT)
 
     def saw(
@@ -197,7 +212,8 @@ class FileLedger:
         s = self._scope(scope)
         now = time.time()
         with self._state_lock:
-            existing = self._views.get((s, task_id), {}).get(_path_key(path, s))
+            key = _path_key(path, s)
+            existing = self._views.get((s, task_id), {}).get(key)
             kept_complete = bool(complete) or (
                 existing is not None
                 and existing.complete
@@ -205,7 +221,9 @@ class FileLedger:
                 and existing.version == version
             )
             seq = self._next_seq()
-            self._put_view(s, task_id, path, View(version=version, complete=kept_complete, seq=seq, read_ts=now))
+            self._put_view(s, task_id, key, View(version=version, complete=kept_complete, seq=seq, read_ts=now))
+            if complete:
+                self._not_carried.get((s, task_id), set()).discard(key)
 
     def wrote(
         self,
@@ -214,15 +232,28 @@ class FileLedger:
         version: Version,
         *,
         scope: str | None = None,
+        patched: bool = False,
     ) -> None:
-        """Record a successful whole-file or vouched write: complete view + global writer claim."""
+        """Record a successful whole-file or vouched write: complete view + global writer claim.
+
+        A *patched* file known only from an earlier turn stays known that way, so dropping history forgets it.
+        """
         s = self._scope(scope)
         now = time.time()
         with self._state_lock:
             seq = self._next_seq()
-            self._writers[(s, _path_key(path, s))] = (task_id, seq, now)
+            key = _path_key(path, s)
+            self._writers[(s, key)] = (task_id, seq, now)
             _evict_oldest(self._writers, _MAX_GLOBAL_WRITERS)
-            self._put_view(s, task_id, path, View(version=version, complete=True, seq=seq, read_ts=now))
+            existing = self._views.get((s, task_id), {}).get(key)
+            carried = self._carried.get((s, task_id), {})
+            inherited = patched and key in carried and not (existing and existing.complete)
+            if inherited:
+                carried[key] = version
+            elif not patched:
+                self._not_carried.get((s, task_id), set()).discard(key)
+            self._put_view(s, task_id, key, View(
+                version=version, complete=not inherited, seq=seq, read_ts=now, blind_patch=inherited))
 
     def note_blind_patch(
         self,
@@ -237,12 +268,13 @@ class FileLedger:
         now = time.time()
         with self._state_lock:
             seq = self._next_seq()
-            self._writers[(s, _path_key(path, s))] = (task_id, seq, now)
+            key = _path_key(path, s)
+            self._writers[(s, key)] = (task_id, seq, now)
             _evict_oldest(self._writers, _MAX_GLOBAL_WRITERS)
             self._put_view(
                 s,
                 task_id,
-                path,
+                key,
                 View(version=version, complete=False, seq=seq, read_ts=now, blind_patch=True),
             )
 
@@ -282,13 +314,13 @@ class FileLedger:
         """``{path: sha256_hex}`` for each path whose complete view matches *current_versions*."""
         s = self._scope(scope)
         with self._state_lock:
-            views = dict(self._views.get((s, task_id), {}))
+            versions = dict(self._carried.get((s, task_id), {}))
+            versions.update({p: v.version for p, v in self._views.get((s, task_id), {}).items() if v.complete})
         known: dict[str, str] = {}
         for path, current in current_versions.items():
             if current is None or current == UNKNOWN:
                 continue
-            view = views.get(_path_key(path, s))
-            if view is not None and view.complete and view.version == current:
+            if versions.get(_path_key(path, s)) == current:
                 sha = version_sha256(current)
                 if sha is not None:
                     known[path] = sha
@@ -353,6 +385,15 @@ class FileLedger:
             key = _path_key(path, s)
             view = self._views.get((s, task_id), {}).get(key)
             writer = self._writers.get((s, key))
+            carried = self._carried.get((s, task_id), {}).get(key)
+        if whole_file and carried == current_version:
+            return None
+        changed = (
+            Refusal.CHANGED,
+            f"{path} was modified since you last read it "
+            "on disk (external edit or unrecorded writer). "
+            "Re-read the file before writing.",
+        )
 
         if writer is not None:
             writer_tid, writer_seq, writer_ts = writer
@@ -376,12 +417,7 @@ class FileLedger:
 
         if view is not None:
             if view.version != UNKNOWN and view.version != current_version:
-                return (
-                    Refusal.CHANGED,
-                    f"{path} was modified since you last read it "
-                    "on disk (external edit or unrecorded writer). "
-                    "Re-read the file before writing.",
-                )
+                return changed
             if whole_file and view.blind_patch:
                 return (
                     Refusal.BLIND_PATCH,
@@ -398,6 +434,8 @@ class FileLedger:
                 )
             return None
 
+        if whole_file and carried is not None:
+            return changed
         if whole_file:
             return (
                 Refusal.UNSEEN,
@@ -430,14 +468,35 @@ class FileLedger:
                     out[writer_tid].append(str(p))
         return dict(out)
 
-    def forget_task(self, task_id: str, *, scope: str | None = None) -> None:
+    def history_dropped(self, task_id: str) -> None:
+        """The chat lost earlier messages (compaction, undo, retry): what it saw before no longer lets a
+        later turn overwrite a file it cannot see any more."""
+        with self._state_lock:
+            for key in [k for k in self._carried if k[1] == task_id]:
+                del self._carried[key]
+            for key in [k for k in self._views if k[1] == task_id]:
+                self._not_carried.setdefault(key, set()).update(self._views[key])
+
+    def forget_task(self, task_id: str, *, scope: str | None = None, next_turn_reuses_id: bool = False) -> None:
         """Release read views and writer claims owned by *task_id*.
+
+        *next_turn_reuses_id* carries the versions it saw in full over to the chat's next turn.
 
         When called outside a hosted scope (``scope is None`` and no sandbox is bound),
         clears every scope's entries for *task_id* so cleanup never leaks hosted keys.
         """
         bound = _current_scope_key() if scope is None else scope
         with self._state_lock:
+            for key in [k for k in {*self._views, *self._carried}
+                        if k[1] == task_id and (k[0] == bound or (scope is None and not bound))]:
+                dropped = self._not_carried.pop(key, set())
+                carried = self._carried.pop(key, {})
+                if next_turn_reuses_id:
+                    carried.update({path: view.version for path, view in self._views.get(key, {}).items()
+                                    if view.complete and view.version != UNKNOWN and path not in dropped})
+                    _evict_oldest(carried, _MAX_PATHS_PER_AGENT)
+                    if carried:
+                        self._carried[key] = carried
             if scope is not None or bound:
                 self._views.pop((bound, task_id), None)
                 for key in [k for k, (wt, _s, _t) in self._writers.items() if k[0] == bound and wt == task_id]:
@@ -452,6 +511,8 @@ class FileLedger:
         """Reset all state. Intended for tests only."""
         with self._state_lock:
             self._views.clear()
+            self._carried.clear()
+            self._not_carried.clear()
             self._writers.clear()
             self._seq = 0
         with self._meta_lock:

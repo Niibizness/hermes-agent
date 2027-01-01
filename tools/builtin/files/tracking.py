@@ -29,7 +29,7 @@ from agent.coding_context import project_facts_for
 from agent.verification_evidence import mark_workspace_edited
 from terminal_backends.hosted_scope import current_sandbox_key, hosted_scope
 from terminal_backends.workspace_paths import _authoritative_workspace_root, _resolve_path_for_task
-from tools.builtin.files.state import _evict_oldest, _path_key
+from tools.builtin.files.state import _evict_oldest, _path_key, _verified_metadata, get_ledger
 
 logger = logging.getLogger("tools.builtin.files.tool")
 
@@ -235,7 +235,10 @@ def reset_file_dedup(task_id: str | None = None):
 
     Preserves ``dedup`` metadata and every ledger view. A view whose file changed since is what
     makes the next patch warn and write_file refuse; dropping it here would silence that patch.
+    Only what earlier turns saw stops allowing whole-file writes (``FileLedger.history_dropped``).
     """
+    if task_id:
+        get_ledger().history_dropped(task_id)
     with _read_tracker_lock:
         if task_id:
             targets = [_read_tracker[task_id]] if _read_tracker.get(task_id) else []
@@ -330,10 +333,8 @@ def _file_version(resolved: str, *, for_overwrite: bool = False) -> tuple | None
             if not stat.S_ISREG(before.st_mode):
                 raise OSError("the destination is no longer a regular file")
             digest = hashlib.file_digest(stream, "sha256").digest()
-            after = os.stat(resolved)
-        fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
-        version = tuple(getattr(before, name) for name in fields)
-        if version == tuple(getattr(after, name) for name in fields):
+            version = _verified_metadata(stream.fileno(), before, resolved)
+        if version is not None:
             return (*version, digest)
         raise OSError("the file changed while checking its contents")
     except OSError:
