@@ -34,6 +34,7 @@ from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_FATAL_CONFIG_EXIT_CODE,
     is_foreign_startup_conflict, is_global_startup_conflict,
 )
+from gateway.run_first_login import awaits_first_login, note_first_login_owed, send_start_warnings
 from gateway.run_shutdown import _log_suppressed, _send_error
 from gateway.run_startup_warmup import GatewayStartupWarmupMixin
 from hermes_cli.observability.shared_metrics_busy import note_running_chat_owner
@@ -365,15 +366,16 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
             sendable.append(row)
         return sendable
 
-    async def _claim_pending_obligations(self) -> list:
+    async def _claim_pending_obligations(self, only=None) -> list:
         """Clear matching interruptions before resume scheduling and the bounded boot sends.
         An adopted flood row also has its answer, even while the timer waits (#91969).
+        *only*: claim nothing but what that adapter serves (a claim spends an attempt).
         """
         try:
             from gateway.delivery_ledger import ledger_enabled, sweep_recoverable
             if not await asyncio.to_thread(ledger_enabled):
                 return []
-            _deliverable_targets = deliverable_targets(self)
+            _deliverable_targets = deliverable_targets(self, only=only)
             claimed = await asyncio.to_thread(
                 sweep_recoverable, None,
                 deliverable_platforms={platform for platform, _ in _deliverable_targets},
@@ -527,7 +529,10 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
                 # Cancelling this task cannot stop the worker thread committing the claim: shield it so
                 # a stop landing mid-claim still learns which rows it now owns.
                 targets: set[tuple[str, Optional[str]]] = set()
-                if not timer and claim_rows is None:
+                # A degraded first login has its own recovery pass once the bot can send.
+                if not timer and claim_rows is None and not awaits_first_login(
+                    self, profile, platform.value, shared=False, relay=False,
+                ):
                     eligible: set[tuple[str, Optional[str]]] = {target}
                     if target[1] == "default":
                         eligible.add((platform.value, None))
@@ -652,6 +657,7 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
 
     def _startup_retry_entry(self, platform, adapter, platform_config, *, queued: bool = True) -> dict:
         """``_failed_platforms`` entry for a platform that failed at startup (first retry in 30s)."""
+        note_first_login_owed(self, None, platform)
         return self._reconnect_queue_entry(platform, adapter, platform_config, attempts=1, delay=30, queued=queued)
 
     async def _abort_startup_if_shutdown_requested(
@@ -1557,6 +1563,8 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         # written first would get a lower row id than them for good.
         with _log_suppressed(logging.WARNING, "Pending-message recovery failed: %s"):
             recover_gateway_pending(self)
+        from gateway.early_attach import replayed
+        replayed(self)
         # Auto-resume restart-interrupted sessions (ledger-answered ones were cleared above); a failed
         # auto-resume stays visible on the next user message.
         self._schedule_resume_pending_sessions()
@@ -1565,9 +1573,7 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         await recover_gateway_native_sessions(self)
         # Surface state.db init failures to messaging platforms before the user loses data.
         # See #88235.
-        await self._send_session_db_warning_notifications()
-        from gateway.cron_store_notices import install_cron_store_notices
-        install_cron_store_notices(self, asyncio.get_running_loop())
+        await send_start_warnings(self)
         # Resume recovered process watchers. Detach the batch atomically (fresh list, not clear(): a
         # concurrent append during the yield must not be lost); yield every 100 to keep the loop live.
         with _log_suppressed(logging.ERROR, "Recovered watcher setup error: %s"):
@@ -1701,6 +1707,8 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         startup_retryable_errors: list[str] = []
         self._startup_parked_platforms = False  # fresh boot: no platform has failed yet
         self._startup_ownership_conflict = self._startup_secondary_retry_queued = False
+        from gateway.early_attach import open_window
+        open_window(self)
         (
             _aborted, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
         ) = await self._start_prefilter_platforms()

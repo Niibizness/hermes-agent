@@ -42,9 +42,14 @@ def relay_fronted_platforms(adapter):
     return platforms
 
 
-def deliverable_targets(runner) -> set[tuple[str, str | None]]:
+def deliverable_targets(runner, *, only=None) -> set[tuple[str, str | None]]:
     """Adapter identities eligible for dead-owner recovery at boot or after reconnect."""
-    primary = getattr(runner, "adapters", None) or {}
+    def selected(adapters):
+        if only is None:
+            return adapters
+        return {p: adapter for p, adapter in adapters.items() if adapter is only}
+
+    primary = selected(getattr(runner, "adapters", None) or {})
     profiles = getattr(runner, "_profile_adapters", None) or {}
     platforms = {getattr(p, "value", str(p)) for p in primary}
     platforms.update(p.value for p in relay_fronted_platforms(primary.get(Platform.RELAY))
@@ -54,7 +59,7 @@ def deliverable_targets(runner) -> set[tuple[str, str | None]]:
     if not profiles and not getattr(getattr(runner, "config", None), "multiplex_profiles", False):
         targets.update((p, None) for p in platforms)
     for profile, adapters in profiles.items():
-        targets.update((getattr(p, "value", str(p)), profile) for p in adapters)
+        targets.update((getattr(p, "value", str(p)), profile) for p in selected(adapters))
     return targets
 
 
