@@ -202,6 +202,7 @@ class _WebSocketSession(StreamingSession):
         self._open(ws)
         ready_by = time.monotonic() + _CONNECT_TIMEOUT_S
         ending_since: Optional[float] = None
+        ended = False
         while True:
             if self._cancelled.is_set():
                 return self._error("cancelled")
@@ -213,6 +214,11 @@ class _WebSocketSession(StreamingSession):
                 ending_since = self._drain_audio(ws)
             elif time.monotonic() - ending_since > _FINALIZE_TIMEOUT_S:
                 return self._error("provider never finalized the transcript")
+            if ending_since is not None and not ended and self._ready():
+                # Held audio goes out before the end signal; xAI holds it until transcript.created.
+                self._flush_backlog(ws)
+                self._end(ws)
+                ended = True
             try:
                 raw = ws.recv(timeout=0.02)
             except TimeoutError:
@@ -225,11 +231,10 @@ class _WebSocketSession(StreamingSession):
                 return result
 
     def _drain_audio(self, ws: Any) -> Optional[float]:
-        """Send queued audio; on end-of-audio send the provider's flush and return its time."""
+        """Send queued audio, or hold it until the provider is ready; on end-of-audio return its time."""
         while True:
             chunk = self._take_audio(block=False)
             if chunk is None:
-                self._end(ws)
                 return time.monotonic()
             if not chunk:
                 if self._audio.empty():
@@ -237,11 +242,19 @@ class _WebSocketSession(StreamingSession):
                 continue
             self._send_audio(ws, chunk)
 
+    _backlog: list[bytes]
+
     def _ready(self) -> bool:
         return True
 
+    def _flush_backlog(self, ws: Any) -> None:
+        backlog, self._backlog = self._backlog, []
+        for chunk in backlog:
+            self._send_audio(ws, chunk)
+
     def _open(self, ws: Any) -> None:
         """Send any provider-specific session setup before accepting audio."""
+        self._backlog = []
 
     def _send_audio(self, ws: Any, chunk: bytes) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
