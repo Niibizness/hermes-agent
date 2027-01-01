@@ -490,6 +490,9 @@ declare global {
       }) => Promise<string>
       savePastedText: (text: string) => Promise<string>
       saveClipboardImage: () => Promise<string>
+      /** The clipboard holds a copied file that is not on this computer (Remote Desktop). Native
+       *  app only: a browser cannot tell. */
+      clipboardHoldsPathlessFile?: () => Promise<boolean>
       getPathForFile: (file: File) => string
       /** Browser-hosted drag/drop stages File bytes in authenticated,
        *  profile-scoped host storage. Native shells already expose real paths. */
@@ -1678,12 +1681,16 @@ export interface DesktopRosterAgent {
   profile: string
   targetProfile?: string
   handle: string
-  /** Credential-free `/api/profiles` fields Electron enumerates for this row.
-   *  The only source of another machine's title/display name — the renderer's
-   *  own profile list answers for the active gateway alone. */
+  /** Credential-free `/api/profiles` fields Electron and Webapp enumerate for this row.
+   *  The only source of another machine's title, display name, description, avatar flag,
+   *  and Bot Mode ui_meta before a direct socket read — the renderer's own profile list
+   *  answers for the active gateway alone. */
   profileMetadata?: {
+    description?: string
     display_name?: string
+    has_avatar?: boolean
     title?: string
+    ui_meta?: Record<string, unknown>
   }
   // False when this source lists the profile but does not serve it.
   // Absent means the source's own reachable flag.
@@ -2108,6 +2115,8 @@ export interface HermesWorktreeAddOptions {
   existingBranch?: string
   /** Skip the free-disk-space check: the user chose "Create anyway". */
   ignoreDiskSpace?: boolean
+  /** Make a non-Git folder that already holds files a repo: the user agreed. */
+  initGit?: boolean
 }
 
 // A real git worktree as reported by `git worktree list` (source of truth for
