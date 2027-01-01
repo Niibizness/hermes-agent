@@ -32,7 +32,7 @@ export interface FetchedImage {
  * wait forever. Content-Length is checked before the body is read when present;
  * the streaming counter covers chunked responses and lying headers.
  */
-export function fetchImageUrl(rawUrl: string, options: ImageFetchOptions = {}): Promise<FetchedImage> {
+export async function fetchImageUrl(rawUrl: string, options: ImageFetchOptions = {}): Promise<FetchedImage> {
   const maxBytes = options.maxBytes ?? IMAGE_FETCH_MAX_BYTES
   const timeoutMs = options.timeoutMs ?? IMAGE_FETCH_TIMEOUT_MS
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS
@@ -41,13 +41,29 @@ export function fetchImageUrl(rawUrl: string, options: ImageFetchOptions = {}): 
   try {
     parsed = new URL(rawUrl)
   } catch {
-    return Promise.reject(new Error('Invalid image URL: ' + rawUrl))
+    throw new Error('Invalid image URL: ' + rawUrl)
   }
 
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return Promise.reject(new Error('Unsupported image URL scheme: ' + parsed.protocol))
+  // Keep the same redirect limit as fetch, with one deadline for the whole chain.
+  const deadline = performance.now() + timeoutMs
+  for (let redirects = 0; redirects <= 20; redirects++) {
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('Unsupported image URL scheme: ' + parsed.protocol)
+    }
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) {
+      throw new Error('Image fetch timed out after ' + timeoutMs + 'ms')
+    }
+    const result = await fetchImageHop(parsed, maxBytes, remaining, idleTimeoutMs)
+    if (!(result instanceof URL)) {
+      return result
+    }
+    parsed = result
   }
+  throw new Error('Too many image redirects')
+}
 
+function fetchImageHop(parsed: URL, maxBytes: number, timeoutMs: number, idleTimeoutMs: number): Promise<FetchedImage | URL> {
   const client = parsed.protocol === 'https:' ? https : http
 
   return new Promise((resolve, reject) => {
@@ -63,8 +79,16 @@ export function fetchImageUrl(rawUrl: string, options: ImageFetchOptions = {}): 
 
     const req = client.get(parsed, res => {
       const status = res.statusCode || 500
-      if (status >= 400) {
-        fail(new Error('Failed to fetch ' + rawUrl + ': ' + status))
+      const location = res.headers.location
+      if (location && [301, 302, 303, 307, 308].includes(status) && URL.canParse(location, parsed)) {
+        settled = true
+        clearTimeout(deadline)
+        res.destroy()
+        resolve(new URL(location, parsed))
+        return
+      }
+      if (status < 200 || status >= 300) {
+        fail(new Error('Failed to fetch ' + parsed.href + ': ' + status))
         req.destroy()
         return
       }

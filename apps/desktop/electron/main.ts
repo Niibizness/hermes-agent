@@ -242,7 +242,6 @@ import { withRouteOwner } from './connection-route-identity'
 import { liveWindowState, overlayWindowState } from './connection-window-state'
 import { describeCrashReason, installCrashForensics } from './crash-forensics'
 import { createCrashRecoveryTracker, fileRunStateStore } from './crash-recovery-notice'
-import { parseDataUrl } from './data-url'
 import { resolveDesktopUserData } from './data-paths'
 import { createDataUrlReadMaxSetting } from './data-url-read-max-setting'
 import { extractDeepLink, handleLaunchDeepLink, registerDeepLinkProtocol as registerDeepLinkProtocolWith } from './deep-link-protocol'
@@ -310,7 +309,7 @@ import {
 } from './find-in-page'
 import { createFirstRunSetupGate, type LocalSetupKind, reachesEveryWindow } from './first-run-setup-gate'
 import { registerFsIpc } from './fs-ipc'
-import { directoryExists, fileExists, isGitCheckout, resolveVersionRoot } from './fs-probes'
+import { directoryExists, fileExists, isGitCheckout, pathKind, resolveVersionRoot } from './fs-probes'
 import { type ConnectionsChange, createDesktopGatewayConnectionsStore, type RegistrySnapshots } from './gateway-connections-store'
 import { createGatewayDownloader, type GatewayFileConnection } from './gateway-download-router'
 import type {
@@ -324,7 +323,7 @@ import { gatewayFilePath, gatewayFileRequestPaths, resolveGatewayFileBackend, sa
 import { registerLocalGatewayService } from './gateway-service'
 import { stopGatewayBeforeUpdate } from './gateway-stop-before-update'
 import { resolveGatewayVersion } from './gateway-version'
-import { probeGatewayWebSocket } from './gateway-ws-probe'
+import { checkGatewayWebSocket } from './gateway-ws-probe'
 import { windowsGitCandidates, windowsGitEnv } from './git-binary-candidates'
 import { registerGitIpc } from './git-ipc'
 import {
@@ -363,7 +362,6 @@ import { snapHudBounds } from './hud-snap'
 import { createHudSnapShortcut } from './hud-snap-shortcut'
 import { buildHudWindowUrl } from './hud-url'
 import { linuxOzoneBackend, resolveHudWindowing } from './hud-windowing'
-import { fetchImageUrl } from './image-fetch'
 import { assertLocalBackendAllowed, INSTALL_STAMP, installShape, isLightVariant } from './install-stamp'
 import type { InstallStamp } from './install-stamp'
 import { createKeepAwakeController } from './keep-awake-controller'
@@ -493,6 +491,7 @@ import { readPreUpdateBackupEnabled } from './pre-update-backup-config'
 import { pendingSubmissionWrites, registerPreparedSubmissions } from './prepared-submissions'
 import { attachPresenceSource, sendToEveryWindow } from './presence'
 import { capturePreviewContents } from './preview-capture'
+import { previewFileMetadata, TEXT_PREVIEW_MAX_BYTES } from './preview-file-metadata'
 import { installPreviewFileScope } from './preview-file-scope'
 import { previewWatchDocument, sendPreviewFileChangedToOwner } from './preview-file-watch'
 import { guestHoldsScreen, handBackScreen, previewGuestInputAction, trackGuestFullscreen } from './preview-guest-escape'
@@ -504,7 +503,7 @@ import { allPreviewGuests, guardBrowserWindowClose } from './preview-guest-unsav
 import { installPreviewPageZoom, reassertPageZooms } from './preview-page-zoom'
 import { PreviewReachPool } from './preview-reach'
 import { registerPreviewSignins, runSigninExport } from './preview-signins'
-import { previewHttpUrlTarget } from './preview-url-target'
+import { normalizePreviewTarget } from './preview-url-target'
 import { FirstRunSetupResetError, runPrimaryBackendStartup } from './primary-backend-startup'
 import { joinPrimaryBoot, primaryBootRequest, primaryProfileRestorable } from './primary-boot-join'
 import { rehomePrimaryConnection } from './primary-connection-rehome'
@@ -552,7 +551,7 @@ import {
   shouldIncludeLocalRegistrySessionSource,
   tagAppWideResponse,
   tagRegistrySessionResponse,
-  uncoveredRegistryConnections,
+  uncoveredRegistryConnections, unreadAgents,
   withUncoveredConnections
 } from './profile-session-routing'
 import {
@@ -648,7 +647,7 @@ import {
   SESSION_WINDOW_MIN_HEIGHT,
   SESSION_WINDOW_MIN_WIDTH
 } from './session-windows'
-import { writeSettingFile } from './setting-file'
+import { writeSettingFile, writeSettingFileIfChanged } from './setting-file'
 import { ensureLoginShellPath } from './shell-path'
 import { adoptShellPreference, shellMessages } from './shell-wording'
 import { registerSignInAnnouncements } from './sign-in-announce'
@@ -657,10 +656,10 @@ import { resolveSourcePython } from './source-python'
 import { registerSpellcheckDictionaryIpc } from './spellcheck-dictionary-ipc'
 import { resolveSshBinary, windowsSshEnv } from './ssh-binary'
 import { createBootstrapCoordinator, sshConfigFingerprint } from './ssh-bootstrap-coordinator'
-import { collectSshConfigHosts, parseSshGOutput } from './ssh-config'
 import { SshConfigProbe } from './ssh-config-probe'
 import { assertBootstrapNotSuperseded, createSshProbeConnection, pickLocalPort, redactSecrets, SshConnection } from './ssh-connection'
 import { connectPosixSshGateway, discardDeadSshState, releaseSshGatewayState, sshGatewayAttachErrorKind, sshGatewayBootstrapResult, sshGatewayConnectionDescriptor, withSshGatewayAttachKind } from './ssh-gateway-attach'
+import { registerSshIpc } from './ssh-ipc'
 import { createSshIsolatedKeepaliveRegistry } from './ssh-isolated-keepalive'
 import { answerUpdateStatus, assertMachineNotUpdating, sshBootstrapFailure, startFailureProgress } from './ssh-machine-updating'
 import { createSshProfileInventory, profileNamesFromApi } from './ssh-profile-inventory'
@@ -751,7 +750,6 @@ import {
 import { startUpdateRelaunchWaiter } from './updater/relaunch-waiter'
 import { applyFailed, localUpdateAllRow, runningWorkRefusal } from './updater/running-work'
 import { preflightStateDb } from './updater/state-db-preflight'
-import { filenameFromUrl } from './url-filename'
 import { dialedRoute, dialedSource, registerUserDeviceIpc } from './user-device/ipc'
 import { isExternalVenvHolder, isHermesOwnedVenvDaemon } from './venv-holder-select'
 import { createWakeIndicatorWindowController } from './wake-indicator-window'
@@ -815,7 +813,7 @@ import {
   shouldSurfaceErrorForRendererStackCookieCrashLoop,
   writeGpuStackCookieMarker
 } from './windows-stack-cookie-fallback'
-import { isPackagedInstallPath as isPackagedInstallPathUnderRoots } from './workspace-cwd'
+import { firstWorkspaceDir, isPackagedInstallPath as isPackagedInstallPathUnderRoots } from './workspace-cwd'
 import { readWslWindowsClipboardImage } from './wsl-clipboard-image'
 import { resolvePickerDefaultPath, setActiveGatewayProfile, setWslBridgeProfileState } from './wsl-path-bridge'
 
@@ -1537,8 +1535,7 @@ function readPersistedTranslucency() {
 
 function writePersistedTranslucency(state) {
   try {
-    fs.mkdirSync(path.dirname(TRANSLUCENCY_CONFIG_PATH), { recursive: true })
-    fs.writeFileSync(TRANSLUCENCY_CONFIG_PATH, JSON.stringify(state, null, 2), 'utf8')
+    writeSettingFileIfChanged(TRANSLUCENCY_CONFIG_PATH, state)
   } catch (error) {
     rememberLog(`[translucency] write failed: ${errorMessage(error)}`)
   }
@@ -1729,7 +1726,6 @@ const MEDIA_MIME_TYPES = {
 const PREVIEW_HTML_EXTENSIONS = new Set(['.html', '.htm'])
 const PREVIEW_PDF_EXTENSIONS = new Set(['.pdf'])
 const PREVIEW_WATCH_DEBOUNCE_MS = 120
-const TEXT_PREVIEW_MAX_BYTES = 8 * 1024 * 1024
 
 const PREVIEW_LANGUAGE_BY_EXT = {
   '.c': 'c',
@@ -1764,36 +1760,6 @@ const PREVIEW_LANGUAGE_BY_EXT = {
   '.yaml': 'yaml',
   '.yml': 'yaml',
   '.zsh': 'shell'
-}
-
-function previewFileMetadata(filePath, mimeType, metadataOnly: boolean) {
-  let byteSize = 0
-  let binary = false
-
-  try {
-    const stat = fs.statSync(filePath)
-    byteSize = stat.size
-
-    if (!metadataOnly && !mimeType.startsWith('image/')) {
-      const fd = fs.openSync(filePath, 'r')
-
-      try {
-        const sample = Buffer.alloc(Math.min(byteSize, 4096))
-        const bytesRead = fs.readSync(fd, sample, 0, sample.length, 0)
-        binary = looksBinary(sample.subarray(0, bytesRead))
-      } finally {
-        fs.closeSync(fd)
-      }
-    }
-  } catch {
-    // Metadata is best-effort; the read handlers surface hard errors later.
-  }
-
-  return {
-    binary,
-    byteSize,
-    large: byteSize > TEXT_PREVIEW_MAX_BYTES
-  }
 }
 
 app.setName(APP_NAME)
@@ -4543,39 +4509,34 @@ function isPackagedInstallPath(dir) {
   })
 }
 
-function resolveHermesCwd(automatic = false) {
-  // Keep the configured base for resolution without probing a share or
-  // silently rebasing relative links onto a different local directory.
-  const usable = (dir: string) => (automatic && isNetworkShare(dir)) || directoryExists(dir)
-
-  // In a packaged build, `process.cwd()` resolves to the install root (e.g.
-  // `…/win-unpacked` on Windows or `/Applications/Hermes.app/Contents/...`
-  // on macOS). Sessions spawned there leave files inside the app bundle
-  // and bewilder users when "where did my files go?" is the install dir.
-  // The user-configurable default project directory wins over everything,
-  // followed by env hints (only honored when packaged if they point at a
-  // real directory), then the home dir.
-  const candidates = [
-    readDefaultProjectDir(usable),
+// In a packaged build, `process.cwd()` resolves to the install root (e.g.
+// `…/win-unpacked` on Windows or `/Applications/Hermes.app/Contents/...`
+// on macOS). Sessions spawned there leave files inside the app bundle
+// and bewilder users when "where did my files go?" is the install dir.
+// The user-configurable default project directory wins over everything,
+// followed by env hints (only honored when packaged if they point at a
+// real directory), then the home dir.
+function hermesCwdCandidates() {
+  return [
+    configuredProjectDir(),
     process.env.HERMES_DESKTOP_CWD,
     IS_PACKAGED ? null : process.env.INIT_CWD,
     IS_PACKAGED ? null : process.cwd(),
     !IS_PACKAGED ? SOURCE_REPO_ROOT : null,
     app.getPath('home')
   ]
+}
 
-  for (const candidate of candidates) {
+/** For starting a backend; anything a window waits for asks `findHermesCwd`. */
+function resolveHermesCwd() {
+  for (const candidate of hermesCwdCandidates()) {
     if (!candidate) {
       continue
     }
 
     const resolved = path.resolve(String(candidate))
 
-    if (isPackagedInstallPath(resolved)) {
-      continue
-    }
-
-    if (usable(resolved)) {
+    if (!isPackagedInstallPath(resolved) && directoryExists(resolved)) {
       return resolved
     }
   }
@@ -4583,24 +4544,33 @@ function resolveHermesCwd(automatic = false) {
   return app.getPath('home')
 }
 
-function sanitizeWorkspaceCwd(cwd) {
+async function findHermesCwd(automatic = false): Promise<string> {
+  // Keep the configured base for resolution without probing a share or
+  // silently rebasing relative links onto a different local directory.
+  const usable = async (dir: string) =>
+    !isPackagedInstallPath(dir) && ((automatic && isNetworkShare(dir)) || (await pathKind(dir)) === 'directory')
+
+  return (await firstWorkspaceDir(hermesCwdCandidates(), usable)) ?? app.getPath('home')
+}
+
+async function sanitizeWorkspaceCwd(cwd) {
   const trimmed = typeof cwd === 'string' ? cwd.trim() : ''
 
   if (!trimmed || isPackagedInstallPath(trimmed)) {
-    return { cwd: resolveHermesCwd(), sanitized: Boolean(trimmed) }
+    return { cwd: await findHermesCwd(), sanitized: Boolean(trimmed) }
   }
 
   try {
     const resolved = path.resolve(trimmed)
 
-    if (directoryExists(resolved)) {
+    if ((await pathKind(resolved)) === 'directory') {
       return { cwd: resolved, sanitized: false }
     }
   } catch {
     // Fall through to the resolved default.
   }
 
-  return { cwd: resolveHermesCwd(), sanitized: Boolean(trimmed) }
+  return { cwd: await findHermesCwd(), sanitized: Boolean(trimmed) }
 }
 
 // Persisted "Default project directory" — surfaced as a setting in the
@@ -4613,24 +4583,23 @@ function defaultProjectDirConfigPath() {
   return path.join(app.getPath('userData'), DEFAULT_PROJECT_DIR_CONFIG_FILENAME)
 }
 
-function readDefaultProjectDir(usable = directoryExists) {
+function configuredProjectDir(): null | string {
   try {
-    const raw = fs.readFileSync(defaultProjectDirConfigPath(), 'utf8')
-    const parsed = JSON.parse(raw)
+    const parsed = JSON.parse(fs.readFileSync(defaultProjectDirConfigPath(), 'utf8'))
 
-    if (parsed && typeof parsed.dir === 'string' && parsed.dir.trim()) {
-      const resolved = path.resolve(parsed.dir)
-
-      if (usable(resolved)) {
-        return resolved
-      }
-    }
+    return parsed && typeof parsed.dir === 'string' && parsed.dir.trim() ? path.resolve(parsed.dir) : null
   } catch {
     // Missing / unreadable / malformed → fall through to the rest of the
     // candidate chain.
+    return null
   }
+}
 
-  return null
+/** The configured folder while it is really there. */
+async function readDefaultProjectDir(): Promise<null | string> {
+  const dir = configuredProjectDir()
+
+  return dir && (await pathKind(dir)) === 'directory' ? dir : null
 }
 
 const installedRuntimeGate = createInstalledRuntimeGate(process.env, rememberLog)
@@ -5114,79 +5083,6 @@ function mimeTypeForPath(filePath) {
   return MEDIA_MIME_TYPES[ext] || 'application/octet-stream'
 }
 
-function extensionForMimeType(mimeType) {
-  const type = String(mimeType || '')
-    .split(';')[0]
-    .trim()
-    .toLowerCase()
-
-  return {
-    'image/png': '.png',
-    'image/jpeg': '.jpg',
-    'image/gif': '.gif',
-    'image/webp': '.webp',
-    'image/bmp': '.bmp',
-    'image/svg+xml': '.svg',
-  }[type] || ''
-}
-
-async function resourceBufferFromUrl(rawUrl) {
-  if (!rawUrl) {
-    throw new Error('Missing URL')
-  }
-
-  if (rawUrl.startsWith('data:')) {
-    return parseDataUrl(rawUrl)
-  }
-
-  if (/^file:/i.test(rawUrl)) {
-    const { resolvedPath } = await resolveReadableFileForIpc(rawUrl, { purpose: 'Image file' })
-    const buffer = await fs.promises.readFile(resolvedPath)
-
-    return { buffer, mimeType: mimeTypeForPath(resolvedPath) }
-  }
-
-  if (/^https?:/i.test(rawUrl)) {
-    return fetchImageUrl(rawUrl)
-  }
-
-  throw new Error('Unsupported image URL: ' + rawUrl)
-}
-
-async function saveImageFromUrl(rawUrl) {
-  const { buffer, mimeType } = (await resourceBufferFromUrl(rawUrl)) as any
-  const extension = extensionForMimeType(mimeType) || '.png'
-  // Generated-image URLs (fal.media etc.) usually end in an extensionless
-  // content hash. Keep the name but always guarantee an extension — without
-  // one Windows saves an unopenable "All Files" blob (#image18 report).
-  const baseName = filenameFromUrl(rawUrl, `image${extension}`)
-  const fallbackName = path.extname(baseName) ? baseName : `${baseName}${extension}`
-
-  let downloadsDir = ''
-
-  try {
-    downloadsDir = app.getPath('downloads')
-  } catch {
-    // Leave the dialog at its last-used location when the OS has no
-    // Downloads directory to offer.
-  }
-
-  const saveOpts = {
-    title: 'Save Image',
-    defaultPath: downloadsDir ? path.join(downloadsDir, fallbackName) : fallbackName,
-    filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'] }, { name: 'All Files', extensions: ['*'] }]
-  }
-  const result = await (mainWindow ? dialog.showSaveDialog(mainWindow, saveOpts) : dialog.showSaveDialog(saveOpts))
-
-  if (result.canceled || !result.filePath) {
-    return false
-  }
-
-  await fs.promises.writeFile(result.filePath, buffer)
-
-  return true
-}
-
 async function writeComposerImage(buffer, ext = '.png', name = '') {
   const rawExt = String(ext || '.png')
     .trim()
@@ -5230,17 +5126,14 @@ function expandUserPath(filePath) {
   return value
 }
 
-async function previewFileTarget(rawTarget: string, baseDir: string, automatic: boolean) {
-  const raw = String(rawTarget || '').trim()
-  const base = baseDir ? path.resolve(expandUserPath(baseDir)) : resolveHermesCwd(automatic)
-
+async function previewFileTarget(raw: string, baseDir: string, automatic: boolean) {
   // A plain backend target is a WSL/POSIX path; bridge it to a Windows-
   // accessible form before resolving so the existence checks below (and the
   // final read) hit the real file rather than a drive-relative C:\home\... miss.
-  let resolved = resolvePreviewFilePath(
+  let resolved = await resolvePreviewFilePath(
     raw,
     await resolvePreviewTargetPath(raw, expandUserPath),
-    base,
+    baseDir ? path.resolve(expandUserPath(baseDir)) : () => findHermesCwd(automatic),
     app.getPath('home'),
     HERMES_HOME,
     automatic
@@ -5252,7 +5145,9 @@ async function previewFileTarget(rawTarget: string, baseDir: string, automatic: 
   // Answer with a typed non-previewable result so the card can offer the
   // native folder action, and a typed `missing` result so a dead link reports
   // instead of previewing.
-  if (directoryExists(resolved)) {
+  const target = await pathKind(resolved)
+
+  if (target === 'directory') {
     return {
       kind: 'file',
       label: path.basename(resolved) || resolved,
@@ -5263,7 +5158,7 @@ async function previewFileTarget(rawTarget: string, baseDir: string, automatic: 
     }
   }
 
-  if (!fileExists(resolved)) {
+  if (target !== 'file') {
     return {
       kind: 'file',
       label: path.basename(resolved) || raw,
@@ -5279,7 +5174,7 @@ async function previewFileTarget(rawTarget: string, baseDir: string, automatic: 
   ;({ resolvedPath: resolved } = await resolveReadableFileForIpc(resolved, { purpose: 'Preview target' }))
 
   const mimeType = mimeTypeForPath(resolved)
-  const metadata = previewFileMetadata(resolved, mimeType, automatic)
+  const metadata = await previewFileMetadata(resolved, mimeType, automatic)
   const isHtml = PREVIEW_HTML_EXTENSIONS.has(ext)
   const isImage = mimeType.startsWith('image/')
   const isPdf = PREVIEW_PDF_EXTENSIONS.has(ext) || mimeType === 'application/pdf'
@@ -5297,24 +5192,6 @@ async function previewFileTarget(rawTarget: string, baseDir: string, automatic: 
     previewKind,
     source: raw,
     url: pathToFileURL(resolved).toString()
-  }
-}
-
-async function normalizePreviewTarget(rawTarget: string, baseDir: string, automatic: boolean) {
-  const raw = String(rawTarget || '').trim()
-
-  if (!raw) {
-    return null
-  }
-
-  try {
-    if (/^https?:\/\//i.test(raw)) {
-      return previewHttpUrlTarget(raw)
-    }
-
-    return await previewFileTarget(raw, baseDir, automatic)
-  } catch {
-    return null
   }
 }
 
@@ -5348,8 +5225,8 @@ async function watchPreviewFile(owner, rawUrl) {
   if (lifetime.aborted || owner.isDestroyed()) { return { id, path: filePath } }
   let timer: ReturnType<typeof setTimeout> | null = null
 
-  const emit = () => {
-    if (!fileExists(filePath)) {
+  const emit = async () => {
+    if ((await pathKind(filePath)) !== 'file') {
       return
     }
 
@@ -5375,7 +5252,7 @@ async function watchPreviewFile(owner, rawUrl) {
 
       timer = setTimeout(() => {
         timer = null
-        emit()
+        void emit()
       }, PREVIEW_WATCH_DEBOUNCE_MS)
     },
     snapshot: () => fileWatchSnapshot(filePath),
@@ -8429,7 +8306,7 @@ async function rollbackSshBootstrapResult(ssh, result, profile, sshConfig, bound
 
 // The connect phase of an SSH bootstrap: the host's own gateway when attaching is on and the host
 // supports it, else this app's private serve (Linux/macOS lifecycle or the Windows twin).
-async function connectSshRemote(ssh, profile, sshConfig, reuseToken, lease) {
+async function connectSshRemote(ssh, profile, sshConfig, reuseToken, lease, connectionId) {
   const platform = await detectRemotePlatform(ssh, sshConfig.remoteHermesPath || '')
 
   // A Linux/macOS host whose Hermes has `gateway tickets` is reached through its own gateway
@@ -8439,6 +8316,7 @@ async function connectSshRemote(ssh, profile, sshConfig, reuseToken, lease) {
     SSH_GATEWAY_ATTACH && platform.os !== 'Windows'
       ? await connectPosixSshGateway({
           ssh,
+          connectionId,
           profile: resolveRemoteSshDashboardProfile(sshConfig.remoteProfile, profile),
           remoteHermesPath: sshConfig.remoteHermesPath || '',
           openForward: (remotePort, remoteHost) =>
@@ -8530,7 +8408,7 @@ async function bootstrapSshConnectionInner(profile, sshConfig, reuseToken, sourc
       managedConnectionUpdateGate.assertCanDial(metadata.registryConnectionId, metadata.managedUpdateCorrelation || '')
     }
 
-    result = await connectSshRemote(ssh, profile, sshConfig, reuseToken, lease)
+    result = await connectSshRemote(ssh, profile, sshConfig, reuseToken, lease, metadata.registryConnectionId || readDesktopConnectionsRegistry().primary)
   } catch (cause: any) {
     const machine = readDesktopConnectionsRegistry().connections.find(c => c.id === metadata.registryConnectionId)?.label || hostLabel
     const error = await sshBootstrapFailure(cause, ssh, machine)
@@ -8990,19 +8868,7 @@ async function testDesktopConnectionConfig(input: any = {}) {
     mintTicket: url => mintGatewayWsTicket(url, testHeaders)
   })
 
-  // Skip the WS leg only when the runtime genuinely lacks a WebSocket (so an
-  // older Electron/Node never fails the test spuriously); Electron's main
-  // process ships a global WebSocket on every supported version.
-  if (wsUrl && typeof globalThis.WebSocket === 'function') {
-    const probe = await probeGatewayWebSocket(wsUrl, { WebSocketImpl: globalThis.WebSocket, headers: testHeaders })
-
-    if (!probe.ok) {
-      throw new Error(
-        `Reached the gateway over HTTP, but the live WebSocket (/api/ws) connection failed: ${probe.reason} ` +
-          'The HTTP check can pass while the WebSocket is blocked by a proxy, firewall, or gateway auth/origin guard.'
-      )
-    }
-  }
+  await checkGatewayWebSocket(wsUrl, testHeaders)
 
   return {
     ok: true,
@@ -12836,7 +12702,7 @@ ipcMain.handle('hermes:window:openInTerminal', async (_event, sessionId, opts) =
       return { ok: false, error: 'Hermes is not installed yet' }
     }
 
-    const { cwd } = sanitizeWorkspaceCwd(opts?.cwd)
+    const { cwd } = await sanitizeWorkspaceCwd(opts?.cwd)
     const scriptDir = path.join(app.getPath('userData'), 'open-in-terminal')
     await fs.promises.mkdir(scriptDir, { recursive: true })
 
@@ -13147,47 +13013,7 @@ ipcMain.handle('hermes:plugin-profile-routes', async (_event, rawProfileNames, c
     sources: registry.connections
   })
 })
-ipcMain.handle('hermes:ssh-config:hosts', async () => ({ hosts: collectSshConfigHosts() }))
-ipcMain.handle('hermes:ssh-config:resolve', async (_event, host) => {
-  const value = String(host || '').trim()
-
-  if (!value) {
-    throw new Error('SSH host is required.')
-  }
-
-  const ssh = desktopSshBinary()
-
-  return new Promise((resolve, reject) => {
-    const child = spawn(ssh, ['-G', '--', value], hiddenWindowsChildOptions({ stdio: ['ignore', 'pipe', 'pipe'] }))
-    let stdout = ''
-    let stderr = ''
-
-    const timer = setTimeout(() => {
-      child.kill()
-      reject(new Error('SSH config resolution timed out.'))
-    }, 10_000)
-
-    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
-      stdout += chunk
-    })
-    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
-      stderr += chunk
-    })
-    child.once('error', error => {
-      clearTimeout(timer)
-      reject(error)
-    })
-    child.once('close', code => {
-      clearTimeout(timer)
-
-      if (code !== 0) {
-        reject(new Error(stderr.trim() || 'Could not resolve SSH host.'))
-      } else {
-        resolve(parseSshGOutput(stdout))
-      }
-    })
-  })
-})
+registerSshIpc(desktopSshBinary)
 ipcMain.handle('hermes:connection-config:test', async (_event, payload) => testDesktopConnectionConfig(payload))
 
 // ── Opt-in keychain encryption for stored secrets ───────────────────────────
@@ -13329,16 +13155,7 @@ ipcMain.handle('hermes:connections:test', async (_event, id) => {
     mintTicket: url => mintGatewayWsTicket(url, testHeaders)
   })
 
-  if (wsUrl && typeof globalThis.WebSocket === 'function') {
-    const probe = await probeGatewayWebSocket(wsUrl, { WebSocketImpl: globalThis.WebSocket, headers: testHeaders })
-
-    if (!probe.ok) {
-      throw new Error(
-        `Reached the gateway over HTTP, but the live WebSocket (/api/ws) connection failed: ${probe.reason} ` +
-          'The HTTP check can pass while the WebSocket is blocked by a proxy, firewall, or gateway auth/origin guard.'
-      )
-    }
-  }
+  await checkGatewayWebSocket(wsUrl, testHeaders)
 
   return { ok: true, baseUrl, version: status?.version || null }
 })
@@ -14341,12 +14158,12 @@ async function mergeRemoteProfileSessions(searchParams, remoteProfiles, registry
   // trap). Reads omit include_hidden, so Bot Mode's hidden canonical chats
   // stay out of the global list, same as local sessions.
   const registrySources = registrySourcesOverride || (await pooledRegistrySessionSources())
-  const answered = new Set<string>(primaryOwner && !base?.errors?.length ? [primaryOwner] : [])
+  const [missed, answered] = [new Map<string, string[]>(), new Set<string>(primaryOwner && !base?.errors?.length ? [primaryOwner] : [])]
   if (registrySources.length) {
     const getRegistryJson = (descriptor, path) => fetchJsonForBackend(descriptor, path, { timeoutMs: 10_000 })
     // RT-42: count each backend (install_id) once; remote-override profiles are another backend.
     const identity = { primaryBackendId: await primaryBackendInstallId(), unknownPrimaryProfiles: remoteProfiles }
-    total += await mergeRegistrySessionRows(registrySources, remoteParams, getRegistryJson, merged, profileTotals, identity, answered, registryTotals, await primaryRowsPerConnection(searchParams, rowsOf(base), globalRemoteSessions.aggregateBackend))
+    total += await mergeRegistrySessionRows(registrySources, remoteParams, getRegistryJson, merged, profileTotals, identity, answered, registryTotals, await primaryRowsPerConnection(searchParams, rowsOf(base), globalRemoteSessions.aggregateBackend), missed)
   }
 
   const recency = s => s?.[order] ?? s?.started_at ?? 0
@@ -14354,7 +14171,7 @@ async function mergeRemoteProfileSessions(searchParams, remoteProfiles, registry
   const archivedOnly = searchParams.get('archived') === 'only'
   const ownerScope = ownerSessionScope(primaryProfileTotals, remoteOutcomes, pinned, primaryOwner, registryTotals)
 
-  return { ...composeUnifiedSessionResponse(base, merged, offset, limit, total, profileTotals, remoteErrors, { archivedOnly, perConnectionWindow: !archivedOnly && offset === 0, ownerProfileTotals: ownerScope.profileTotals, ownerConnectionId: ownerScope.ownerConnectionId, requireOwnerTag: Boolean(pinned && pinned !== primaryOwner), agentTotals: ownerScope.agentTotals }), uncovered_connections: uncoveredRegistryConnections(readDesktopConnectionsRegistry().connections, answered, !globalRemoteActive()) }
+  return { ...composeUnifiedSessionResponse(base, merged, offset, limit, total, profileTotals, remoteErrors, { archivedOnly, perConnectionWindow: !archivedOnly && offset === 0, ownerProfileTotals: ownerScope.profileTotals, ownerConnectionId: ownerScope.ownerConnectionId, requireOwnerTag: Boolean(pinned && pinned !== primaryOwner), agentTotals: ownerScope.agentTotals }), uncovered_connections: uncoveredRegistryConnections(readDesktopConnectionsRegistry().connections, answered, !globalRemoteActive()), ...unreadAgents(missed, answered, primaryOwner, base) }
 }
 
 // A URL/cloud registry primary is never pooled; see canAggregatePinnedRegistryRead.
@@ -14933,7 +14750,9 @@ ipcMain.handle('hermes:saveClipboardImage', async () => {
 })
 
 ipcMain.handle('hermes:normalizePreviewTarget', (_event, target, baseDir, mode) =>
-  normalizePreviewTarget(String(target || ''), baseDir ? String(baseDir) : '', mode === 'automatic')
+  normalizePreviewTarget(String(target || ''), baseDir ? String(baseDir) : '', (raw, dir) =>
+    previewFileTarget(raw, dir, mode === 'automatic')
+  )
 )
 
 ipcMain.handle('hermes:watchPreviewFile', (event, url) => watchPreviewFile(event.sender, String(url || '')))
@@ -15302,8 +15121,7 @@ ipcMain.on('hermes:devtools:disable-f12', (_event, on) => {
   f12Blocked = Boolean(on)
 
   try {
-    fs.mkdirSync(path.dirname(DISABLE_F12_CONFIG_PATH), { recursive: true })
-    fs.writeFileSync(DISABLE_F12_CONFIG_PATH, JSON.stringify({ on: f12Blocked }, null, 2), 'utf8')
+    writeSettingFileIfChanged(DISABLE_F12_CONFIG_PATH, { on: f12Blocked })
   } catch (error) {
     rememberLog(`[disable-f12] write failed: ${errorMessage(error)}`)
   }
@@ -15397,9 +15215,9 @@ ipcMain.handle('hermes:openPreviewInBrowser', async (_event, url) => {
 // it via writeSettingFile so resolveHermesCwd picks it up on the next
 // session spawn (no app restart needed).
 ipcMain.handle('hermes:setting:defaultProjectDir:get', async () => ({
-  dir: readDefaultProjectDir(),
+  dir: await readDefaultProjectDir(),
   defaultLabel: app.getPath('home'),
-  resolvedCwd: resolveHermesCwd()
+  resolvedCwd: await findHermesCwd()
 }))
 
 ipcMain.handle('hermes:workspace:sanitize', async (_event, cwd) => sanitizeWorkspaceCwd(cwd))
@@ -15424,7 +15242,7 @@ ipcMain.handle('hermes:setting:defaultProjectDir:pick', async () => {
   const result = await dialog.showOpenDialog({
     title: 'Choose default project directory',
     properties: ['openDirectory', 'createDirectory'],
-    defaultPath: readDefaultProjectDir() || app.getPath('home')
+    defaultPath: (await readDefaultProjectDir()) || app.getPath('home')
   })
 
   if (result.canceled || result.filePaths.length === 0) {
@@ -15531,7 +15349,7 @@ registerFsIpc({
   readActiveDesktopProfile,
   expandUserPath,
   resolveRequestedPathForIpc,
-  directoryExists,
+  directoryExists: async dir => (await pathKind(dir)) === 'directory',
   resolveGitBinary,
   unpackGit: () => userDeviceIpc.unpackGit()
 })

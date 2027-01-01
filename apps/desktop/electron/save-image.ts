@@ -5,6 +5,7 @@ import { realSaveTarget, writeBufferFileSafe } from './atomic-text-write'
 import { parseDataUrl } from './data-url'
 import { sniffImageMime } from './favicon'
 import { composerImageBufferFromIpc, resolveReadableFileForIpc } from './hardening'
+import { fetchImageUrl } from './image-fetch'
 import { filenameFromUrl } from './url-filename'
 
 interface SaveImageDeps {
@@ -104,19 +105,7 @@ async function resourceBufferFromUrl(
     return { buffer, mimeType: mimeTypeForPath(resolvedPath) }
   }
 
-  const parsed = new URL(rawUrl)
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error('Unsupported image URL')
-  }
-
-  // Node's Fetch follows relative HTTP redirects with a finite hop limit.
-  const response = await fetch(parsed, { redirect: 'follow' })
-  if (!response.ok) {
-    await response.body?.cancel()
-    throw new Error(`Expected an image, received HTTP ${response.status}`)
-  }
-
-  const buffer = Buffer.from(await response.arrayBuffer())
+  const { buffer } = await fetchImageUrl(rawUrl)
   if (!buffer.length) {
     throw new Error('Empty image response')
   }

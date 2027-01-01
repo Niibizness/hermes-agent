@@ -76,11 +76,11 @@ it.each(process.platform === 'win32' ? ['\u00a0'] : [' ', '\u00a0'])(
     const { entries } = await readDirForIpc(dir)
     const entry = entries.find(item => item.name === path.basename(selected))
     const preview = await normalizePreviewTarget(entry.path, dir, async (raw, baseDir) =>
-      resolveRequestedPathForIpc(resolvePreviewTargetPath(raw, value => value), { baseDir })
+      resolveRequestedPathForIpc(await resolvePreviewTargetPath(raw, value => value), { baseDir })
     )
     expect(preview).toBe(selected)
     const read = async () => {
-      const { resolvedPath } = await resolveReadableFileForIpc(resolveIpcFileReadPath(preview))
+      const { resolvedPath } = await resolveReadableFileForIpc(await resolveIpcFileReadPath(preview))
 
       return fs.promises.readFile(resolvedPath, 'utf8')
     }

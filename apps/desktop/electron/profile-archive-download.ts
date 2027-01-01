@@ -55,6 +55,7 @@ export function createProfileArchiveDownloader({
     const picked = await showSaveDialog({
       defaultPath: filename,
       filters: ARCHIVE_FILTERS,
+      properties: ['showOverwriteConfirmation'],
       title: String(request.title || 'Save')
     })
 

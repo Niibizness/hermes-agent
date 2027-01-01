@@ -34,7 +34,7 @@ export interface FsIpcDeps {
   readActiveDesktopProfile: () => null | string
   expandUserPath: (value: string) => string
   resolveRequestedPathForIpc: (value: string, options: { purpose: string; preserveWhitespace?: boolean }) => string
-  directoryExists: (value: string) => boolean
+  directoryExists: (value: string) => boolean | Promise<boolean>
   resolveGitBinary: () => Promise<string | null>
   /** Ready the Git this build carries, if any; false when there is none to run. */
   unpackGit?: () => Promise<boolean>
@@ -315,7 +315,7 @@ export function registerFsIpc({
       preserveWhitespace: true
     })
 
-    if (!directoryExists(path.dirname(resolved))) {
+    if (!(await directoryExists(path.dirname(resolved)))) {
       throw new Error('Parent directory does not exist')
     }
 
