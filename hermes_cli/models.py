@@ -231,7 +231,6 @@ def _union_with_portal_recommendations(
     *, force_refresh: bool, synthesize_free_pricing: bool, cached_only: bool,
 ) -> tuple[list[str], dict[str, dict[str, str]]]:
     """Append the Portal's ``<tier_key>`` recommendations missing from ``curated_ids``.
-
     Curated models show first, Portal-only picks follow. Failures (network, parse, missing field)
     silently return the inputs unchanged — never block the picker on a Portal-side hiccup.
     """
@@ -404,8 +403,7 @@ def fetch_nous_recommended_models(
         data, age = disk
         _nous_recommended_cache[cache_key] = (data, now - age)
         return data
-    if cached_only:
-        return disk[0] if disk is not None else {}
+    if cached_only: return disk[0] if disk is not None else {}
     parts = urllib.parse.urlsplit(base)
     mirror = [] if is_loopback_host(parts.hostname) else [
         (f"{NOUS_RECOMMENDED_MODELS_MIRROR}/{parts.netloc}", min(timeout, _NOUS_MIRROR_TIMEOUT))]
@@ -1774,9 +1772,12 @@ def _ollama_native_probe_reachable() -> bool:
 
 
 def _spawn_swr_refresh(cache_key: str, refresh_fn=None) -> None:
-    """Run one background refresh per profile and key. A callback can return a cache entry
-    or update its own cache and return None. Failures leave the stale entry available."""
-    # Routed profiles have separate credentials and disk caches, even for the same provider.
+    """Fire-and-forget daemon refresh of *cache_key*'s cache entry, at most one in flight per key.
+    Failures are swallowed — the stale entry stays served until a later refresh succeeds.
+    ``refresh_fn`` (no-args → fresh entry dict or None) lets ``custom:<base_url>`` keys from
+    :func:`cached_fetch_api_models` reuse the same inflight-dedupe scaffolding."""
+    # Under a routed profile the inflight key includes the home (its own disk cache and credentials), so
+    # one profile's refresh never suppresses another's. Unscoped keeps the bare key (tests inspect it).
     from hermes_constants import get_hermes_home_override, hermes_home_key
     inflight_key = cache_key if get_hermes_home_override() is None else (hermes_home_key(), cache_key)
     with _swr_refresh_lock:
@@ -1789,17 +1790,16 @@ def _spawn_swr_refresh(cache_key: str, refresh_fn=None) -> None:
         drop_outdated_catalog_memo(cache_key, _load_provider_models_cache().get(cache_key), fp)
         live = provider_model_ids(cache_key, force_refresh=True)
         if live or (cache_key == "ollama" and _ollama_native_probe_reachable()):
-            if fp != _credential_fingerprint(cache_key):
-                return None
-            return _live_result_entry(fp, live or [], _load_provider_models_cache().get(cache_key), route=route)
+            return _live_result_entry(fp, live or [], _load_provider_models_cache().get(cache_key), route=route) if fp == _credential_fingerprint(cache_key) else None
         return None
 
     def _refresh() -> None:
         try:
+            from hermes_cli.codex_models import CATALOG_BACKGROUND_TIMEOUT, CATALOG_TIMEOUT
+            CATALOG_TIMEOUT.set(CATALOG_BACKGROUND_TIMEOUT)  # nobody waits here; this copied context ends with the thread
             entry = (refresh_fn or _default_refresh)()
             if entry:
-                # _store_cache_entry re-reads under the write lock: the GUI read path spawns one of these
-                # per stale provider, so a plain load-modify-save would let concurrent warms drop rows.
+                # Re-reads under the write lock: a plain load-modify-save would let concurrent warms drop rows.
                 _store_cache_entry(cache_key, entry)
         except Exception:
             logger.debug("SWR refresh failed for %s", cache_key, exc_info=True)

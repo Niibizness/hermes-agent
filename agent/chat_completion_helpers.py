@@ -2205,7 +2205,7 @@ def cleanup_task_resources(agent, task_id: str) -> None:
         return defer_browser_cleanup(task_id, headed=is_headed_mode())
 
     for label, skip, skip_what, cleanup in (
-        ("VM", is_persistent_env, "cleanup_vm for persistent env", lambda: cleanup_vm(task_id)),
+        ("VM", is_persistent_env, "cleanup_vm for persistent env", lambda: cleanup_vm(task_id, **({"keep_write_baselines": True} if task_id == getattr(agent, "session_id", None) else {}))),
         ("browser", lambda _tid: _defer_browser(), "browser kept until idle", lambda: cleanup_browser(task_id)),
     ):
         try:
@@ -2458,7 +2458,6 @@ class _BedrockStream:
 
             def _stream_created(_stream: Any) -> None:
                 writer_token["value"] = claim_stream_writer(agent)
-
             def _accept_event(_event: Any) -> bool:
                 token = writer_token["value"]
                 return token is None or stream_writer_is_current(agent, token)
