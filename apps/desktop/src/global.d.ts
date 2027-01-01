@@ -380,9 +380,13 @@ declare global {
       }
       api: <T>(request: HermesApiRequest) => Promise<T>
       notify: (payload: HermesNotification) => Promise<boolean>
+      /** The chat of this runtime session is on screen: close its OS notifications. Missing on older shells. */
+      notifySeen?: (sessionId: string) => Promise<void>
       /** Whether main can show an OS notification at all (`hermes:notify` answers false when not). Missing
        *  on an older preload and in a browser. */
       notifySupported?: () => Promise<boolean>
+      /** Whether the desktop is in Do Not Disturb. Linux app only. */
+      doNotDisturb?: () => Promise<boolean>
       /** Launch -> ready ms for the first caller per app launch, null afterwards. Absent on older shells. */
       claimStartupLatency?: () => Promise<null | number>
       gatewayConnected?: () => void
@@ -2104,6 +2108,8 @@ export interface HermesWorktreeAddOptions {
   existingBranch?: string
   /** Skip the free-disk-space check: the user chose "Create anyway". */
   ignoreDiskSpace?: boolean
+  /** Make a non-Git folder that already holds files a repo: the user agreed. */
+  initGit?: boolean
 }
 
 // A real git worktree as reported by `git worktree list` (source of truth for
