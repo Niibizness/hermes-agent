@@ -474,7 +474,7 @@ class _Request:
     def record_stall_backoff(self, messages: list) -> bool:
         return _record_stall_interrupted_backoff(
             self.agent, commit_fence=self.commit_fence, started_at=self.attempt.started_at, messages=messages,
-            approx_tokens=self.approx_tokens,
+            approx_tokens=self.approx_tokens, attempt_generation=self.attempt.generation,
         )
 
 
@@ -1189,6 +1189,7 @@ def _commit_compaction(
         from agent.agent_init_session import agent_interface
         from agent.compaction.context_compressor import PROACTIVE_PRUNE_MODEL_CONFIG_CLEAR, stamp_db_persisted_markers
         from agent.compaction.persistence.store import commit_compaction, coverage_for_commit
+        from agent.session_persistence import durable_turn_view
         if (builtin := _builtin_compressor(agent.context_compressor)) is not None:
             # The transcript, not this compressor, owns the newest handoff: re-read it next pass.
             builtin.forget_transcript_summary()
@@ -1205,8 +1206,9 @@ def _commit_compaction(
         covered_ids, unresolved_held = (lease.covered_ids, []) if lease.covered_ids else coverage_for_commit(
             agent._session_db, agent.session_id, before, verbatim_tail, persistence=store)
         # Soft-archives the old turns (active=0, still searchable) and inserts ``persisted`` atomically.
+        # The turn's row is stored as the flush stores it (persist override), never the API-only bytes.
         commit_compaction(
-            agent._session_db, store, agent.session_id, persisted,
+            agent._session_db, store, agent.session_id, persisted, durable_view=durable_turn_view(agent, persisted),
             model_config_patch=dict(PROACTIVE_PRUNE_MODEL_CONFIG_CLEAR),
             watermark=held_watermark(agent, lease.watermark, messages, verbatim_tail),
             lock_holder=lease.holder, tail_count=tail_count,
