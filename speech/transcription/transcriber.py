@@ -21,7 +21,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Optional, Dict, Any
 
-from hermes_cli.config_version_stamp import without_seeded_whisper
+from hermes_cli.config_version_stamp import without_seeded_nous_stt, without_seeded_whisper
 from tools.tool_backend_helpers import read_selection
 from utils import is_truthy_value
 from speech.transcription.settings import (
@@ -36,7 +36,8 @@ from speech.transcription.audio import (
 from speech.transcription.chunking import exceeds_upload_limit, transcribe_oversized, upload_limit
 from speech.transcription.local import (
     _get_idle_unload_seconds, _has_local_command, _join_confident_segments,
-    _load_local_whisper_model, _looks_like_cuda_lib_error, _normalize_local_model, mark_cuda_unusable,
+    _load_local_whisper_model, _normalize_local_model, cuda_failure_falls_back_to_cpu, keep_faulted_model,
+    mark_cuda_unusable, refuse_faulted_model,
     _normalize_local_stt_language, _transcribe_local_command, _try_lazy_install_stt,
     _whisper_model, build_local_transcribe_kwargs, lazy_install_failure)
 from speech.transcription import speech_check, tinyasr, whisper_cpp
@@ -90,9 +91,12 @@ _IDLE_UNLOAD_CHECK_INTERVAL = 30  # seconds between idle checks
 
 # ---- Config helpers -----------------------------------------------------
 def runtime_stt_config(stt: dict) -> dict:
-    """*stt* as this machine runs it: a seeded Whisper `base` stays while Whisper is installed and TinyASR
+    """*stt* as this machine runs it, old defaults a migration has yet to unset left out. A seeded Whisper `base` stays while Whisper is installed and TinyASR
     can neither run nor be installed. Never save the result, or that fallback becomes a choice."""
     effective = without_seeded_whisper(stt)
+    local = without_seeded_nous_stt(effective)
+    if local is not effective:
+        return local  # only where TinyASR takes over
     if effective is stt or not _HAS_FASTER_WHISPER:
         return effective
     try:
@@ -410,25 +414,36 @@ def _touch_transcription_time() -> None:
 
 
 def _get_or_load_local_model(model_name: str, local_cfg: dict[str, Any]):
-    """Read the model and its requested settings together, even on a cache hit."""
+    """Cached faster-whisper model keyed by name and device settings, (re)loaded under a double-checked
+    lock when needed. The returned strong reference stays valid even if the idle watcher nulls the
+    global mid-transcription."""
     global _local_model, _local_model_name, _local_model_settings
     settings = local_cfg.get("device", "auto"), local_cfg.get("compute_type", "auto")
-    with _local_model_lock:
-        if _local_model is None or _local_model_name != model_name or _local_model_settings != settings:
-            logger.info("Loading faster-whisper model '%s' (first load downloads the model)...", model_name)
-            _local_model = _load_local_whisper_model(model_name, device=settings[0], compute_type=settings[1])
-            _local_model_name, _local_model_settings = model_name, settings
-        return _local_model
+    model = _local_model
+    # Lazy-load the model (downloads on first use, ~150 MB for 'base'). Double-checked lock: concurrent
+    # voice messages must not both download/load the model (#24767). A settings change (stt.local.device /
+    # compute_type pin a configuration where ``auto`` mis-detects) reloads too. ``model`` is a strong local
+    # reference bound under the lock: the idle watcher may null the module global at any time, but this
+    # transcription keeps using the instance it grabbed.
+    if model is None or _local_model_name != model_name or _local_model_settings != settings:
+        with _local_model_lock:
+            if _local_model is None or _local_model_name != model_name or _local_model_settings != settings:
+                logger.info("Loading faster-whisper model '%s' (first load downloads the model)...", model_name)
+                _local_model = _load_local_whisper_model(model_name, device=settings[0], compute_type=settings[1])
+                _local_model_name, _local_model_settings = model_name, settings
+            model = _local_model
+    return model
 
 
-def _replace_cached_model_on_cpu(model_name: str, failed_model: object):
-    """Keep the request's cache key for fallback, unless another profile already replaced it."""
-    global _local_model
+def _replace_cached_model_on_cpu(failed: object, model_name: str):
+    """Evict *failed* along with its settings key; the cached CPU/int8 model replaces it (loaded once
+    when recordings fail together)."""
+    global _local_model, _local_model_name, _local_model_settings
     with _local_model_lock:
-        model = _load_local_whisper_model(model_name, device="cpu", compute_type="int8")
-        if _local_model is failed_model:
-            _local_model = model
-        return model
+        if _local_model is failed:
+            _local_model = _local_model_name = None
+            _local_model_settings = ("auto", "auto")
+    return _get_or_load_local_model(model_name, {"device": "cpu", "compute_type": "int8"})
 
 
 def _transcribe_local(
@@ -470,6 +485,7 @@ def _transcribe_local(
         if prompt:
             transcribe_kwargs["initial_prompt"] = prompt
         try:
+            refuse_faulted_model(model)
             segments, info = model.transcribe(file_path, **transcribe_kwargs)
             # faster-whisper's transcribe() is lazy: the decode (and with it the
             # dlopen-on-first-use of the CUDA runtime on Windows) happens while
@@ -478,12 +494,13 @@ def _transcribe_local(
             # retries on CPU exactly like a load-time failure does.
             segments = list(segments)
         except Exception as exc:
-            # CUDA libs can fail at dlopen-on-first-use, AFTER loading: evict the poisoned
-            # cached model, reload on CPU and retry once, else every later message fails.
-            if not _looks_like_cuda_lib_error(exc):
+            # CUDA libs can fail at dlopen-on-first-use, AFTER loading, and a CUDA fault poisons the
+            # model: evict it, reload on CPU and retry once, else every later message fails.
+            keep_faulted_model(model, exc)
+            if not cuda_failure_falls_back_to_cpu(exc, local_cfg.get("device", "auto")):
                 raise
             mark_cuda_unusable(exc)
-            model = _replace_cached_model_on_cpu(model_name, model)
+            model = _replace_cached_model_on_cpu(model, model_name)
             segments, info = model.transcribe(file_path, **transcribe_kwargs)
             segments = list(segments)
         transcript = _join_confident_segments(segments, local_cfg)
